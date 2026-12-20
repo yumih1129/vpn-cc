@@ -1,2 +1,188 @@
-# vpn-cc
-本地代理控制台：Rust + Ratatui 的终端 TUI 与命令行，统一管理 mihomo / xray / sing-box 的订阅、节点、流量与系统代理。
+<div align="center">
+  <img src="assets/illustrations/banner.svg" alt="VPN-CC 本地代理控制台" width="100%">
+  <p>
+    <img alt="version" src="https://img.shields.io/badge/version-0.2.0-38bdf8?style=flat-square">
+    <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
+    <img alt="rust" src="https://img.shields.io/badge/rust-1.80%2B-fbbf24?style=flat-square">
+    <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
+  </p>
+  <p><b>终端里的本地代理控制台</b> —— 一个可执行文件，管理订阅、节点、分流与流量，附带完整命令行。</p>
+</div>
+
+## 特性
+
+- **一条订阅，全部节点** —— 导入订阅地址即解析出节点与出口，自动去重并避开核心保留名。
+- **多核心可选** —— mihomo（默认）/ xray / sing-box，界面内下载、校验、切换。
+- **全局 / 规则两种模式** —— 内置 13 条分流规则，界面内直接编辑，一键恢复默认。
+- **实时看流量** —— 上下行速率、累计总量、活动连接与进程，只统计经过代理节点的流量。
+- **系统代理自动接管** —— 启动时写入，停止或退出时还原；不支持的环境自动降级。
+- **界面与命令行同一份设置** —— 一处修改，另一处立即可见。
+
+## 界面预览
+
+| <img src="assets/screenshots/01.运行总览.png" alt="运行总览" width="100%"> | <img src="assets/screenshots/02.代理节点.png" alt="代理节点" width="100%"> |
+| :---: | :---: |
+| **运行总览** · 速率、总量、核心与订阅信息、运行日志 | **代理节点** · 搜索、筛选、排序、测速与切换出口 |
+| <img src="assets/screenshots/03.连接监控.png" alt="连接监控" width="100%"> | <img src="assets/screenshots/04.核心管理.png" alt="订阅管理" width="100%"> |
+| **连接监控** · 目标、进程、代理链路与流量 | **订阅管理** · 订阅地址、代理模式、分流规则、刷新周期 |
+| <img src="assets/screenshots/05.核心管理.png" alt="核心管理" width="100%"> | <img src="assets/screenshots/06.VPN-CC的CLI.png" alt="命令行" width="100%"> |
+| **核心管理** · 核心类型与目录、CDN 线路、下载与更新 | **命令行** · `vpn-cc --help` 分组命令 |
+
+> 截图位于 `assets/screenshots/`，设计插画位于 `assets/illustrations/`；其中 `04.核心管理.png` 的实际画面为「订阅管理」，文件名沿用原素材。
+
+## 三步上手
+
+<img src="assets/illustrations/flow.svg" alt="三步上手：装核心、导订阅、开代理" width="100%">
+
+1. **装核心** —— `vpn-cc core install`，或在界面「5 核心管理」选中后按 `Enter`
+2. **导订阅** —— `vpn-cc subscription import <订阅地址>`，或在界面「4 订阅管理」填写地址
+3. **开代理** —— `vpn-cc start`，或在界面按 `s`
+
+首次运行会在可执行文件同级建好空骨架：
+
+```
+bin/   core/   config/.env   data/runtime/
+```
+
+启动后把客户端指向本地端口即可：`127.0.0.1:7890`（默认，HTTP / SOCKS 混合端口）。系统代理由程序自动接管，无需手动设置。
+
+## 工作原理
+
+<img src="assets/illustrations/architecture.svg" alt="运行架构：数据平面与控制平面" width="100%">
+
+- **数据面**：应用 → 本地入口 `127.0.0.1:7890` → 代理核心 → 出口节点。
+- **控制面**：界面与命令行读写 `data/settings.json`，为核心生成运行配置到 `data/runtime/`；mihomo、sing-box 通过控制 API 热切换，xray 重启核心生效。
+- **系统代理**：macOS 用 `networksetup`，Linux 用 `gsettings`，Windows 写注册表；接管失败只记日志，不阻断核心运行。
+- **多实例保护**：核心会话与系统代理备份都带属主 PID，同一份数据目录只允许一个核心实例，不会互相抢占或误杀。
+
+## 多核心
+
+| 能力 | mihomo（默认） | xray | sing-box |
+| --- | --- | --- | --- |
+| 全局 / 规则模式 | ✓ | ✓ | ✓ |
+| 控制接口 | 有 | 无 | Clash API |
+| 切换出口 | 热切换 | 重启核心 | 热切换 |
+| 连接监控 | 实时 | 最近 60 秒 | 实时 |
+| 节点测速 | 控制 API | 临时实例端到端探测 | 控制 API |
+| 规则类型 | 全部 | 部分（其余忽略并提示） | 部分（其余忽略并提示） |
+
+## 界面操作
+
+全局按键：
+
+| 按键 | 作用 |
+| --- | --- |
+| `1`–`5` | 切换视图 |
+| `Tab` / `Shift+Tab` | 下一 / 上一视图 |
+| `↑↓` 或 `j` `k` | 移动选择 |
+| `Enter` | 确认 / 编辑 / 切换 |
+| `Esc` | 取消 / 关闭编辑 |
+| `r` | 刷新 |
+| `s` | 启动 / 停止核心 |
+| `T` | 切换明暗主题 |
+| `q` / `Ctrl+C` | 退出（停止核心并还原系统代理） |
+
+各视图操作：
+
+| 视图 | 操作 |
+| --- | --- |
+| 运行总览 | `r` 刷新、`s` 启停核心 |
+| 代理节点 | `/` 搜索、`Enter` 切换出口、`t` 测速、`a` 全部测速、`p` 协议、`o` 排序、`f` 状态、`c` 清除筛选 |
+| 连接监控 | `r` 刷新、`s` 启停核心 |
+| 订阅管理 | `←→` / `Enter` 切换代理模式与刷新周期（15 / 30 / 60 分钟）、`Enter` 编辑订阅地址或分流规则、`Ctrl+S` 保存规则、`x` 恢复默认规则 |
+| 核心管理 | `←→` 切换核心类型、`Enter` 编辑目录 / 端口、`s` 启停核心；「CDN 加速」中 `a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」中 `Enter` 下载 / 更新、`u` 检查更新、`Esc` 取消下载 |
+
+窗口最小 72×22，过小时会提示放大；每个视图底部都有当前可用按键提示。
+
+## 命令行
+
+全局选项：`--json`（机器可读输出）、`--port <端口>`（覆盖端口并写入设置）、`--core-path <路径>`（指定 mihomo 可执行文件）、`--data-dir <目录>`。
+
+| 命令 | 说明 |
+| --- | --- |
+| `vpn-cc` / `vpn-cc tui` | 打开界面 |
+| `vpn-cc start` / `stop` | 启动核心并常驻（`Ctrl+C` 停止并还原）/ 停止核心 |
+| `vpn-cc status` | 运行状态总览 |
+| `vpn-cc connections`（别名 `conn`） | 活动连接 |
+| `vpn-cc logs` | 运行日志 |
+| `vpn-cc subscription`（别名 `sub`） | `import <地址>` 导入、`refresh` 刷新、`show` 摘要 |
+| `vpn-cc node` | `list` 列表、`use <名称>` 切换、`test [名称] [--all]` 测速 |
+| `vpn-cc config` | `show` 摘要、`mode [global\|rule]`、`port [端口]`、`refresh-minutes [15\|30\|60]`（别名 `refresh`） |
+| `vpn-cc rules` | `show` 查看、`set [文件]` 写入（省略或 `-` 读标准输入）、`reset` 恢复默认 |
+| `vpn-cc core` | `install [类型…] [--force]`、`use <类型>`、`path`、`version`、`dir [路径]` |
+| `vpn-cc geo` | `install [geosite\|mmdb\|geoip\|all] [--force]`、`status` |
+| `vpn-cc mirror` | `list`、`add <地址>`、`remove <序号\|地址>`、`mode [mixed\|direct\|mirror]` |
+| `vpn-cc cli` | `install` 注册到 PATH、`remove` 取消、`show` 状态 |
+
+```bash
+vpn-cc status --json
+vpn-cc core install mihomo
+vpn-cc subscription import "https://example.com/sub"
+vpn-cc node test --all
+vpn-cc config mode rule
+vpn-cc rules set ./rules.txt
+vpn-cc mirror add https://mirror.example.com/
+vpn-cc geo install
+vpn-cc cli install
+```
+
+完整说明见 `vpn-cc --help` 与 `vpn-cc <分组> --help`。
+
+## 目录与配置
+
+所有内容都放在可执行文件同级目录，整体移动或备份即可：
+
+```
+dist/vpn-cc          可执行文件（Windows: vpn-cc.exe）
+core/                核心程序（mihomo / xray / sing-box）
+data/
+  settings.json      订阅、节点、端口、模式、规则、镜像
+  runtime/           运行配置、运行日志、Geo 数据、会话文件
+config/.env          可选环境变量
+bin/                 预留目录
+```
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `CORE_DIR` | 核心目录（相对可执行文件或绝对路径），等同 `core dir` |
+| `MIHOMO_PATH` | 指定 mihomo 可执行文件，等同 `--core-path` |
+| `RELAYSCOPE_DATA_DIR` | 数据目录，等同 `--data-dir` |
+| `CORE_MIRROR` | 自定义 CDN 镜像前缀（`,` 分隔），`direct` 仅直连 |
+| `CORE_MIRROR_MODE` | CDN 模式：`mixed` / `direct` / `mirror` |
+
+默认值：代理端口 `7890`、代理模式 `全局`、刷新周期 `30 分钟`、CDN 模式 `混合探索`、内置 5 条镜像线路。
+
+## 安装与打包
+
+需要 Rust 1.80 及以上（`rust-toolchain.toml` 指定 stable）。产物落在 `build/`，由 `.cargo/config.toml` 指定。
+
+```bash
+cargo build --release
+bash scripts/package-mac.sh      # macOS  → dist/vpn-cc
+bash scripts/package-linux.sh    # Linux  → dist/vpn-cc
+scripts\package.ps1              # Windows → dist\vpn-cc.exe（scripts\package.cmd 等价）
+```
+
+再加一步，让任何目录都能直接敲 `vpn-cc`：
+
+```bash
+./dist/vpn-cc cli install        # Unix：在 PATH 建符号链接
+.\dist\vpn-cc.exe cli install    # Windows：写入用户 PATH
+```
+
+开发构建（`build/` 下）不可注册；`cli remove` 只撤销自己写入的项。
+
+## 注意事项
+
+- 界面不会自动启动核心：按 `s`，或执行 `vpn-cc start`。
+- 退出即停：`q` 或 `Ctrl+C` 会停止核心并还原系统代理。
+- 切换核心类型、修改核心目录、修改端口前先停止核心；新端口在下次启动生效。
+- 规则代理依赖 Geo 数据，首次在后台自动下载；缺失时对应的 `GEOSITE` / `GEOIP` 规则临时不生效。
+- xray 无控制接口：切换节点与修改规则会重启核心，连接列表只覆盖最近 60 秒。
+- 同一数据目录同时只允许一个核心实例运行。
+- Windows 执行 `cli install` 后需重开终端；移动或删除可执行文件后要重新注册。
+- macOS 提示文件已损坏或被隔离：`xattr -d com.apple.quarantine dist/vpn-cc`。
+
+## 开源协议
+
+[Apache-2.0](LICENSE)（署名声明见 [NOTICE](NOTICE)）

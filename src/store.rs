@@ -1,0 +1,341 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::mihomo::{restrict_dir, restrict_file};
+use crate::config::{
+    default_rules, normalize_rules, public_proxy, validate_port, Proxy, ProxyMode, PublicNode,
+    SkippedNode,
+};
+use crate::error::{AppError, AppResult};
+use crate::subscription::SubResult;
+use crate::core::CoreKind;
+
+pub fn now_iso() -> String {
+    chrono::Local::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string()
+}
+
+pub const REFRESH_MINUTE_OPTIONS: [u32; 3] = [15, 30, 60];
+pub const DEFAULT_REFRESH_MINUTES: u32 = 30;
+pub const SETTINGS_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub version: u32,
+    pub subscription_url: String,
+    pub updated_at: Option<String>,
+    pub proxies: Vec<Proxy>,
+    pub selected_node: String,
+    pub mixed_port: u16,
+    pub proxy_mode: ProxyMode,
+    pub rules: Vec<String>,
+    pub skipped: Vec<SkippedNode>,
+    pub core_type: CoreKind,
+    pub refresh_minutes: u32,
+    pub mirrors: Vec<String>,
+    pub mirror_mode: crate::install::MirrorMode,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            subscription_url: String::new(),
+            updated_at: None,
+            proxies: Vec::new(),
+            selected_node: String::new(),
+            mixed_port: crate::paths::default_mixed_port(),
+            proxy_mode: ProxyMode::Global,
+            rules: default_rules(),
+            skipped: Vec::new(),
+            core_type: CoreKind::default(),
+            refresh_minutes: DEFAULT_REFRESH_MINUTES,
+            mirrors: crate::install::default_mirrors(),
+            mirror_mode: crate::install::MirrorMode::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionSummary {
+    pub configured: bool,
+    pub origin: Option<String>,
+    pub updated_at: Option<String>,
+    pub skipped: Vec<SkippedNode>,
+}
+
+pub struct Store {
+    settings: Settings,
+    file_path: PathBuf,
+    migrated_mirrors: bool,
+}
+
+impl Store {
+    pub fn load(root_dir: Option<&Path>, external_dir: Option<&Path>) -> AppResult<Self> {
+        let legacy_path = root_dir
+            .map(|root| root.join("data").join("settings.json"))
+            .unwrap_or_default();
+        let file_path = match external_dir {
+            Some(dir) => dir.join("settings.json"),
+            None => legacy_path.clone(),
+        };
+        let mut store = Self {
+            settings: Settings::default(),
+            file_path: file_path.clone(),
+            migrated_mirrors: false,
+        };
+        if file_path != legacy_path && !legacy_path.as_os_str().is_empty() {
+            if legacy_path.is_file() && !file_path.is_file() {
+                if let Some(parent) = file_path.parent() {
+                    fs::create_dir_all(parent).map_err(|_| {
+                        AppError::internal("无法创建数据目录，请检查路径权限".to_string())
+                    })?;
+                    restrict_dir(parent);
+                }
+                let _ = fs::copy(&legacy_path, &file_path);
+            }
+        }
+        store.read()?;
+        Ok(store)
+    }
+
+    pub fn in_directory(dir: &Path) -> AppResult<Self> {
+        Self::load(None, Some(dir))
+    }
+
+    fn read(&mut self) -> AppResult<()> {
+        let content = match fs::read_to_string(&self.file_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.settings = Settings::default();
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let parsed: Settings = serde_json::from_str(&content).map_err(|_| {
+            AppError::internal(
+                "本地设置文件损坏，请备份用户数据目录中的 settings.json 后重试",
+            )
+        })?;
+        let mut settings = parsed;
+        if settings.rules.is_empty() {
+            settings.rules = default_rules();
+        }
+        if settings.mixed_port == 0 {
+            settings.mixed_port = crate::paths::default_mixed_port();
+        }
+        if !REFRESH_MINUTE_OPTIONS.contains(&settings.refresh_minutes) {
+            settings.refresh_minutes = DEFAULT_REFRESH_MINUTES;
+        }
+        if crate::install::is_prior_default_mirrors(&settings.mirrors) {
+            settings.mirrors = crate::install::default_mirrors();
+            self.migrated_mirrors = true;
+        }
+        let mut migrated = self.migrated_mirrors;
+        self.migrated_mirrors = false;
+        if settings.version < SETTINGS_VERSION {
+            if settings.version < 2 && settings.refresh_minutes == 60 {
+                settings.refresh_minutes = DEFAULT_REFRESH_MINUTES;
+            }
+            settings.version = SETTINGS_VERSION;
+            migrated = true;
+        }
+        self.settings = settings;
+        if migrated {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn file_path(&self) -> &Path {
+        &self.file_path
+    }
+
+    pub fn save(&self) -> AppResult<()> {
+        atomic_write_json(&self.file_path, &self.settings)
+    }
+
+    pub fn set_subscription(&mut self, url: &str, result: &SubResult) -> AppResult<()> {
+        self.settings.subscription_url = url.to_string();
+        self.settings.updated_at = Some(now_iso());
+        self.settings.proxies = result.proxies.clone();
+        self.settings.skipped = result.skipped.clone();
+        if !result
+            .proxies
+            .iter()
+            .any(|proxy| proxy.name == self.settings.selected_node)
+        {
+            self.settings.selected_node = result
+                .proxies
+                .first()
+                .map(|proxy| proxy.name.clone())
+                .unwrap_or_default();
+        }
+        self.save()
+    }
+
+    pub fn set_selected_node(&mut self, name: &str) -> AppResult<()> {
+        self.settings.selected_node = name.to_string();
+        self.save()
+    }
+
+    pub fn set_proxy_mode(&mut self, mode: ProxyMode) -> AppResult<()> {
+        self.settings.proxy_mode = mode;
+        self.save()
+    }
+
+    pub fn set_mixed_port(&mut self, port: u16) -> AppResult<()> {
+        validate_port(port as u32, "本地代理端口")?;
+        self.settings.mixed_port = port;
+        self.save()
+    }
+
+    pub fn set_rules(&mut self, raw: &[String]) -> AppResult<Vec<String>> {
+        let rules = normalize_rules(raw)?;
+        self.settings.rules = rules.clone();
+        self.save()?;
+        Ok(rules)
+    }
+
+    pub fn reset_rules(&mut self) -> AppResult<Vec<String>> {
+        self.settings.rules = default_rules();
+        self.save()?;
+        Ok(self.settings.rules.clone())
+    }
+
+    pub fn set_core_kind(&mut self, kind: CoreKind) -> AppResult<()> {
+        self.settings.core_type = kind;
+        self.save()
+    }
+
+    pub fn set_refresh_minutes(&mut self, minutes: u32) -> AppResult<()> {
+        if !REFRESH_MINUTE_OPTIONS.contains(&minutes) {
+            return Err(AppError::conflict(format!(
+                "不支持的刷新周期：{minutes} 分钟"
+            )));
+        }
+        self.settings.refresh_minutes = minutes;
+        self.save()
+    }
+
+    pub fn set_mirrors(&mut self, mirrors: &[String]) -> AppResult<Vec<String>> {
+        let mut normalized: Vec<String> = Vec::new();
+        for raw in mirrors {
+            let prefix = crate::install::normalize_mirror_prefix(raw)
+                .map_err(AppError::conflict)?;
+            if !normalized.iter().any(|item| item == &prefix) {
+                normalized.push(prefix);
+            }
+        }
+        if normalized.len() > crate::install::MAX_MIRRORS {
+            return Err(AppError::conflict(format!(
+                "自定义镜像最多 {} 条",
+                crate::install::MAX_MIRRORS
+            )));
+        }
+        self.settings.mirrors = normalized.clone();
+        self.save()?;
+        Ok(normalized)
+    }
+
+    pub fn set_mirror_mode(&mut self, mode: crate::install::MirrorMode) -> AppResult<()> {
+        self.settings.mirror_mode = mode;
+        self.save()
+    }
+
+    pub fn summary(&self) -> SubscriptionSummary {
+        let mut origin = None;
+        if !self.settings.subscription_url.is_empty() {
+            origin = Some(
+                url::Url::parse(&self.settings.subscription_url)
+                    .map(|parsed| parsed.origin().ascii_serialization())
+                    .unwrap_or_else(|_| "已保存订阅".to_string()),
+            );
+        }
+        SubscriptionSummary {
+            configured: !self.settings.subscription_url.is_empty(),
+            origin,
+            updated_at: self.settings.updated_at.clone(),
+            skipped: self.settings.skipped.clone(),
+        }
+    }
+
+    pub fn public_nodes(&self) -> Vec<PublicNode> {
+        self.settings
+            .proxies
+            .iter()
+            .map(|proxy| public_proxy(proxy, &self.settings.selected_node))
+            .collect()
+    }
+}
+
+pub fn lock_store(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
+    store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn temp_path_for(target: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
+pub fn replace_file(temporary: &Path, target: &Path) -> AppResult<()> {
+    if let Err(error) = fs::rename(temporary, target) {
+        if !cfg!(windows) {
+            let _ = fs::remove_file(temporary);
+            return Err(error.into());
+        }
+    } else {
+        return Ok(());
+    }
+    let backup = temp_path_for(target);
+    let had_target = fs::rename(target, &backup).is_ok();
+    match fs::rename(temporary, target) {
+        Ok(()) => {
+            if had_target {
+                let _ = fs::remove_file(&backup);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if had_target {
+                let _ = fs::rename(&backup, target);
+            }
+            let _ = fs::remove_file(temporary);
+            Err(error.into())
+        }
+    }
+}
+
+pub fn atomic_write_text(file_path: &Path, body: &str, private: bool) -> AppResult<()> {
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent)?;
+        restrict_dir(parent);
+    }
+    let temporary = temp_path_for(file_path);
+    fs::write(&temporary, body)?;
+    if private {
+        restrict_file(&temporary);
+    }
+    replace_file(&temporary, file_path)?;
+    Ok(())
+}
+
+pub fn atomic_write_json<T: Serialize>(file_path: &Path, value: &T) -> AppResult<()> {
+    let mut body = serde_json::to_string_pretty(value)?;
+    body.push('\n');
+    atomic_write_text(file_path, &body, true)
+}

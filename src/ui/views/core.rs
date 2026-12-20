@@ -1,0 +1,789 @@
+use std::path::Path;
+
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
+use ratatui::Frame;
+
+use crate::app::{App, CdnRow, CoreField, InstallTarget, MirrorProbeState, UpdateState};
+use crate::core::CoreKind;
+use crate::paths;
+use crate::store::lock_store;
+use crate::ui::layout::display_width;
+use crate::ui::widgets::{info_grid, tail_fit, truncate_width};
+
+pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let avail = area.height.saturating_sub(11);
+    let cdn_want = 6 + app.mirrors().len() as u16;
+    let cdn_height = cdn_want.min(avail.saturating_sub(5)).max(3);
+    let chunks = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Length(3),
+        Constraint::Length(4),
+        Constraint::Length(cdn_height),
+        Constraint::Min(5),
+    ])
+    .split(area);
+    info_block(frame, chunks[0], app);
+    runtime_block(frame, chunks[1], app);
+    platform_block(frame, chunks[2], app);
+    cdn_block(frame, chunks[3], app);
+    core_list_block(frame, chunks[4], app);
+}
+
+fn block_style(focused: bool, app: &App) -> Style {
+    let theme = app.theme;
+    Style::default().fg(if focused { theme.accent } else { theme.border })
+}
+
+fn display_path(path: &Path) -> String {
+    let root = paths::layout_root();
+    match path.strip_prefix(&root) {
+        Ok(relative) if !relative.as_os_str().is_empty() => relative.display().to_string(),
+        _ => path.display().to_string(),
+    }
+}
+
+fn fit(text: String, limit: usize) -> String {
+    truncate_width(&text, limit)
+}
+
+fn pad(text: &str, width: usize) -> String {
+    let shown = truncate_width(text, width);
+    let used = display_width(&shown);
+    format!("{shown}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+fn info_block(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme;
+    let focused = matches!(app.core_focus, CoreField::Kind | CoreField::Dir);
+    let block = Block::bordered()
+        .title(" 核心信息 ")
+        .border_style(block_style(focused, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 {
+        return;
+    }
+    let padded = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+        ..inner
+    };
+    if padded.width == 0 {
+        return;
+    }
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(padded);
+    let kind = {
+        let store = lock_store(&app.store);
+        store.settings().core_type
+    };
+    let dir = paths::core_dir();
+    let file_path = dir.join(kind.file_name());
+    let ready = file_path.is_file();
+    let file_label = display_path(&file_path);
+
+    let version = if app.core_version.is_empty() {
+        "—".to_string()
+    } else {
+        app.core_version.clone()
+    };
+    let cells = |row: Rect| {
+        let columns = Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .spacing(1)
+            .split(row);
+        (columns[0], columns[1])
+    };
+    let (kind_cell, status_cell) = cells(rows[0]);
+    let (dir_cell, file_cell) = cells(rows[1]);
+
+    let label = "核心类型：";
+    let chips: Vec<(bool, String)> = CoreKind::ALL
+        .iter()
+        .map(|item| (*item == kind, format!(" {} {} ", if *item == kind { "●" } else { "○" }, item.label())))
+        .collect();
+    let chips_width: usize = chips.iter().map(|(_, text)| display_width(text)).sum::<usize>()
+        + chips.len().saturating_sub(1);
+    let mut spans: Vec<Span> = vec![Span::styled(label, Style::default().fg(theme.muted))];
+    let available = kind_cell.width as usize;
+    if display_width(label) + chips_width <= available {
+        for (index, (selected, text)) in chips.into_iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw(" "));
+            }
+            spans.push(chip_span(selected, text, theme));
+        }
+    } else {
+        let mut used = display_width(label);
+        let mut clipped = false;
+        for (index, (selected, text)) in chips.into_iter().enumerate() {
+            let gap = usize::from(index > 0);
+            if used + gap + display_width(&text) > available {
+                clipped = true;
+                break;
+            }
+            if gap > 0 {
+                spans.push(Span::raw(" "));
+                used += gap;
+            }
+            used += display_width(&text);
+            spans.push(chip_span(selected, text, theme));
+        }
+        if clipped && used + 1 <= available {
+            spans.push(Span::styled("…", Style::default().fg(theme.muted)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), kind_cell);
+    let (version_value, version_style) = if app.core_version.is_empty() {
+        (version.clone(), Style::default().fg(theme.muted))
+    } else {
+        (version.clone(), Style::default().fg(theme.fg))
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("核心版本：", Style::default().fg(theme.muted)),
+            Span::styled(
+                truncate_width(
+                    &version_value,
+                    (status_cell.width as usize).saturating_sub(display_width("核心版本：")),
+                ),
+                version_style,
+            ),
+        ])),
+        status_cell,
+    );
+
+    let editing = app.core_dir_editing;
+    let dir_width = (dir_cell.width as usize).saturating_sub(display_width("存放目录："));
+    let (dir_value, dir_style) = if editing {
+        let tail = tail_fit(&app.core_dir_input, dir_width.saturating_sub(1));
+        (
+            format!("{tail}▏"),
+            Style::default().fg(theme.accent),
+        )
+    } else {
+        (
+            truncate_width(&display_path(&dir), dir_width),
+            Style::default().fg(theme.fg),
+        )
+    };
+    if editing && dir_cell.width > 0 {
+        let offset = display_width("存放目录：") + display_width(&dir_value).saturating_sub(1);
+        let limit = dir_cell.width.saturating_sub(1) as usize;
+        let cursor_x = dir_cell.x + offset.min(limit) as u16;
+        frame.set_cursor_position(Position::new(cursor_x, dir_cell.y));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("存放目录：", Style::default().fg(theme.muted)),
+            Span::styled(dir_value, dir_style),
+        ])),
+        dir_cell,
+    );
+    let file_width = (file_cell.width as usize).saturating_sub(display_width("识别文件："));
+    let (file_value, file_style) = if ready {
+        (
+            truncate_width(&file_label, file_width),
+            Style::default().fg(theme.success),
+        )
+    } else {
+        ("--".to_string(), Style::default().fg(theme.danger))
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("识别文件：", Style::default().fg(theme.muted)),
+            Span::styled(file_value, file_style),
+        ])),
+        file_cell,
+    );
+}
+
+fn chip_span(selected: bool, text: String, theme: crate::ui::theme::Theme) -> Span<'static> {
+    if selected {
+        Span::styled(
+            text,
+            Style::default()
+                .fg(theme.ink)
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(text, Style::default().fg(theme.muted))
+    }
+}
+
+fn runtime_block(frame: &mut Frame, area: Rect, app: &App) {
+    let kind = {
+        let store = lock_store(&app.store);
+        store.settings().core_type
+    };
+    let ready = paths::core_dir().join(kind.file_name()).is_file();
+    let status = &app.status;
+    let port_focused = app.core_focus == CoreField::Port;
+    let port_value = if app.port_editing {
+        app.port_input.clone()
+    } else {
+        status.mixed_port.to_string()
+    };
+    let cells = [
+        info_grid::InfoCell::new("核心状态", if ready { "已就绪" } else { "未就绪" })
+            .short_label("状态"),
+        info_grid::InfoCell::new("代理端口", port_value)
+            .short_label("端口")
+            .focused(port_focused)
+            .editing(app.port_editing),
+        info_grid::InfoCell::new(
+            "进程号",
+            status
+                .pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+        )
+        .short_label("PID"),
+    ];
+    info_grid::row(frame, area, app.theme, &cells);
+}
+
+fn platform_block(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme;
+    let block = Block::bordered()
+        .title(" 系统平台 ")
+        .border_style(block_style(false, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 {
+        return;
+    }
+    let padded = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+        ..inner
+    };
+    if padded.width == 0 {
+        return;
+    }
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(padded);
+    let cells = |row: Rect| {
+        let columns = Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .spacing(1)
+            .split(row);
+        (columns[0], columns[1])
+    };
+    let info = &app.platform_info;
+    let pairs = [
+        (
+            rows[0],
+            ("平台类型：", info.platform.as_str()),
+            ("处理器：", info.cpu.as_str()),
+        ),
+        (
+            rows[1],
+            ("运行内存：", info.memory.as_str()),
+            ("检测时间：", info.detected_at.as_str()),
+        ),
+    ];
+    for (row, (left_label, left_value), (right_label, right_value)) in pairs {
+        let (left_cell, right_cell) = cells(row);
+        for (cell, label, value) in [
+            (left_cell, left_label, left_value),
+            (right_cell, right_label, right_value),
+        ] {
+            let width = (cell.width as usize).saturating_sub(display_width(label));
+            let value_style = if value == "—" {
+                Style::default().fg(theme.muted)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(label, Style::default().fg(theme.muted)),
+                    Span::styled(truncate_width(value, width), value_style),
+                ])),
+                cell,
+            );
+        }
+    }
+}
+
+fn mode_line(app: &App, selected: bool, width: usize) -> Vec<Span<'static>> {
+    let theme = app.theme;
+    let mode = app.mirror_mode();
+    let compact_chips = width < 56;
+    let caret = if selected { "›" } else { " " };
+    let mut spans: Vec<Span> = vec![
+        Span::styled(caret, Style::default().fg(theme.accent)),
+        Span::styled(
+            "CDN模式：",
+            if selected {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            },
+        ),
+    ];
+    for (index, item) in crate::install::MirrorMode::ALL.iter().enumerate() {
+        if index > 0 && !compact_chips {
+            spans.push(Span::raw(" "));
+        }
+        let mark = if *item == mode { "●" } else { "○" };
+        let text = if compact_chips {
+            format!("{mark}{}", item.label())
+        } else {
+            format!(" {mark} {} ", item.label())
+        };
+        spans.push(chip_span(*item == mode, text, theme));
+    }
+    spans
+}
+
+fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme;
+    let focused = app.core_focus == CoreField::Cdn;
+    let block = Block::bordered()
+        .title(" CDN 加速 ")
+        .border_style(block_style(focused, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width <= 2 {
+        return;
+    }
+    let body = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width.saturating_sub(1),
+        height: inner.height,
+    };
+    let width = body.width as usize;
+    let caret_w = 1usize;
+    let gap = 2usize;
+    let label_w = width
+        .saturating_sub(caret_w + 4 + gap)
+        .saturating_sub(12)
+        .clamp(10, 30);
+    let mirror_status_w = width.saturating_sub(caret_w + label_w + 4 + gap);
+
+    let mirrors = app.mirrors();
+    let selected_row = app.cdn_rows().get(app.cdn_selected).copied();
+
+    let mode_selected = focused && selected_row == Some(CdnRow::Mode);
+    let mode_spans = mode_line(app, mode_selected, width);
+    let mode_rect = Rect {
+        x: body.x,
+        y: body.y,
+        width: body.width,
+        height: 1,
+    };
+    frame.render_widget(Paragraph::new(Line::from(mode_spans)), mode_rect);
+    let list_rect = Rect {
+        x: body.x,
+        y: body.y + 2,
+        width: body.width,
+        height: body.height.saturating_sub(2),
+    };
+    if list_rect.height == 0 {
+        return;
+    }
+
+    let mut items: Vec<(Option<CdnRow>, Line)> = Vec::new();
+    let mut edit_pos: Option<usize> = None;
+    if width >= 60 {
+        items.push((
+            None,
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    pad("下载线路", label_w),
+                    Style::default().fg(theme.muted),
+                ),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(pad("类型", 4), Style::default().fg(theme.muted)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(
+                    pad("延迟", mirror_status_w),
+                    Style::default().fg(theme.muted),
+                ),
+            ]),
+        ));
+    }
+    let edit_line = |input: &str| -> Line<'static> {
+        let shown = tail_fit(&format!("{input}▏"), width.saturating_sub(caret_w).max(1));
+        Line::from(vec![
+            Span::styled("›", Style::default().fg(theme.accent)),
+            Span::styled(shown, Style::default().fg(theme.accent)),
+        ])
+    };
+    for (index, prefix) in mirrors.iter().enumerate() {
+        let row = CdnRow::Mirror(index);
+        if let Some(edit) = app
+            .mirror_edit
+            .as_ref()
+            .filter(|edit| !edit.is_new && edit.index == index)
+        {
+            edit_pos = Some(items.len());
+            items.push((Some(row), edit_line(&edit.input)));
+            continue;
+        }
+        let selected = focused && selected_row == Some(row);
+        let (status_text, status_style) = probe_text(app, prefix);
+        items.push((
+            Some(row),
+            row_line(
+                app,
+                selected,
+                &crate::install::mirror_label(prefix),
+                "镜像",
+                &status_text,
+                status_style,
+                label_w,
+                mirror_status_w,
+                gap,
+            ),
+        ));
+    }
+    if let Some(edit) = app.mirror_edit.as_ref().filter(|edit| edit.is_new) {
+        edit_pos = Some(items.len());
+        items.push((None, edit_line(&edit.input)));
+    }
+    {
+        let row = CdnRow::Direct;
+        let selected = focused && selected_row == Some(row);
+        let (status_text, status_style) = probe_text(app, "");
+        items.push((
+            Some(row),
+            row_line(
+                app,
+                selected,
+                "github 直连",
+                "直连",
+                &status_text,
+                status_style,
+                label_w,
+                mirror_status_w,
+                gap,
+            ),
+        ));
+    }
+
+    let visible = list_rect.height as usize;
+    let selected_pos = selected_row
+        .and_then(|row| items.iter().position(|(item_row, _)| *item_row == Some(row)));
+    let selected_pos = selected_pos.or_else(|| edit_pos);
+    let offset = match selected_pos {
+        Some(pos) if pos >= visible => pos + 1 - visible,
+        _ => 0,
+    };
+    let mut lines: Vec<Line> = items
+        .iter()
+        .skip(offset)
+        .take(visible)
+        .map(|(_, line)| line.clone())
+        .collect();
+    if let Some(pos) = selected_pos {
+        if pos >= offset && pos - offset < lines.len() {
+            let index = pos - offset;
+            lines[index] = fill_selection(lines[index].clone(), inner.width as usize, theme);
+        }
+    }
+    let row_rect = Rect {
+        x: inner.x,
+        y: list_rect.y,
+        width: inner.width,
+        height: list_rect.height,
+    };
+    frame.render_widget(Paragraph::new(lines), row_rect);
+    if let Some(pos) = edit_pos {
+        if pos >= offset && pos - offset < visible {
+            let input = app
+                .mirror_edit
+                .as_ref()
+                .map(|edit| edit.input.clone())
+                .unwrap_or_default();
+            let shown = tail_fit(&format!("{input}▏"), width.saturating_sub(caret_w).max(1));
+            let cursor_x = list_rect.x + (caret_w + display_width(&shown).saturating_sub(1)) as u16;
+            let cursor_y = list_rect.y + (pos - offset) as u16;
+            frame.set_cursor_position(Position::new(
+                cursor_x.min(list_rect.x + list_rect.width.saturating_sub(1)),
+                cursor_y,
+            ));
+        }
+    }
+}
+
+fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme;
+    let focused = app.core_focus == CoreField::Download;
+    let block = Block::bordered()
+        .title(" 核心列表 ")
+        .border_style(block_style(focused, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let name_w = 10usize;
+    let gap = 2usize;
+    let status_w = 10usize;
+    let progress_w = 26usize;
+    let wide = width >= 1 + name_w + gap + status_w + gap + 11 + gap + progress_w;
+    let (status_w, tail_w) = if wide {
+        let rest = width.saturating_sub(1 + name_w + gap + status_w + gap + gap + progress_w);
+        (status_w, rest)
+    } else {
+        (width.saturating_sub(1 + name_w + gap), 0usize)
+    };
+    let mut items: Vec<(Option<usize>, Line)> = Vec::new();
+    if wide {
+        items.push((
+            None,
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(pad("软件", name_w), Style::default().fg(theme.muted)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(pad("状态", status_w), Style::default().fg(theme.muted)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(pad("路径 / 操作", tail_w), Style::default().fg(theme.muted)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(pad("进度", progress_w), Style::default().fg(theme.muted)),
+            ]),
+        ));
+    }
+    let core_dir = paths::core_dir();
+    let runtime_dir = paths::runtime_dir();
+    for (index, target) in InstallTarget::ALL.iter().enumerate() {
+        let selected = focused && app.list_selected == index;
+        let installed = match target {
+            InstallTarget::Core(kind) => core_dir.join(kind.file_name()).is_file(),
+            InstallTarget::Geo => crate::core::geo::is_ready(&runtime_dir),
+        };
+        let installing = app
+            .install_task
+            .as_ref()
+            .filter(|task| task.target == *target);
+        let tail_text = match target {
+            InstallTarget::Core(kind) => display_path(&core_dir.join(kind.file_name())),
+            InstallTarget::Geo => display_path(&runtime_dir.join("GeoSite.dat")),
+        };
+        let failed_reason = app
+            .install_failed
+            .as_ref()
+            .filter(|(failed_target, _)| failed_target == target)
+            .map(|(_, reason)| reason.clone());
+        let mut tail_is_error = false;
+        let tail_text = if installing.is_some() {
+            if selected {
+                "Esc 取消".to_string()
+            } else {
+                "下载中…".to_string()
+            }
+        } else if let Some(reason) = failed_reason {
+            tail_is_error = true;
+            if reason.is_empty() {
+                "下载失败".to_string()
+            } else {
+                format!("下载失败：{reason}")
+            }
+        } else if installed {
+            if selected {
+                match app.update_state.get(target) {
+                    Some(UpdateState::Newer { latest, .. }) => {
+                        format!("按 u 更新 → {latest}")
+                    }
+                    Some(UpdateState::UpToDate(version)) => {
+                        format!("已是最新 {version}")
+                    }
+                    Some(UpdateState::Checking) => "检查中…".to_string(),
+                    Some(UpdateState::Unavailable(_)) => "版本未知（按 u 重试）".to_string(),
+                    Some(UpdateState::NoVersion) => "按 u 更新（无版本号）".to_string(),
+                    None if *target == InstallTarget::Geo => "按 u 更新 Geo 数据".to_string(),
+                    None => "按 u 检查更新".to_string(),
+                }
+            } else {
+                tail_text
+            }
+        } else if selected {
+            "Enter 下载".to_string()
+        } else {
+            String::new()
+        };
+        let (status_text, status_style) = if installed {
+            ("✓ 已安装".to_string(), status_style(app, true))
+        } else {
+            ("↓ 未安装".to_string(), status_style(app, false))
+        };
+        let name_style = if selected {
+            Style::default()
+                .fg(theme.fg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let caret_style = if selected {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        let tail_style = if tail_is_error {
+            Style::default().fg(theme.danger)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        let mut spans = vec![
+            Span::styled(if selected { "›" } else { " " }, caret_style),
+            Span::styled(pad(target.label(), name_w), name_style),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(pad(&status_text, status_w), status_style),
+        ];
+        if wide {
+            let (percent, progress_style) = match installing {
+                Some(task) => (
+                    task.percent.unwrap_or(0),
+                    Style::default().fg(theme.accent),
+                ),
+                None if installed => (100u8, Style::default().fg(theme.success)),
+                None => (0u8, Style::default().fg(theme.muted)),
+            };
+            let filled = ((percent as usize * 10 + 50) / 100).clamp(0, 10);
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+            let speed = installing
+                .filter(|_| percent < 100)
+                .and_then(|task| task.speed.as_deref())
+                .filter(|speed| !speed.is_empty());
+            let progress_text = match speed {
+                Some(speed) => format!("{bar} {percent:>3}% {speed}"),
+                None => format!("{bar} {percent:>3}%"),
+            };
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(pad(&tail_text, tail_w), tail_style));
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(
+                pad(&progress_text, progress_w),
+                progress_style,
+            ));
+        } else if !tail_text.is_empty() {
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(
+                fit(tail_text, width.saturating_sub(1 + name_w + gap + status_w + gap)),
+                tail_style,
+            ));
+        }
+        let line = Line::from(spans);
+        let line = if selected {
+            fill_selection(line, inner.width as usize, theme)
+        } else {
+            line
+        };
+        items.push((Some(index), line));
+    }
+    let visible = inner.height as usize;
+    let selected_pos = items
+        .iter()
+        .position(|(row, _)| *row == Some(app.list_selected));
+    let offset = match selected_pos {
+        Some(pos) if pos >= visible => pos + 1 - visible,
+        _ => 0,
+    };
+    let lines: Vec<Line> = items
+        .iter()
+        .skip(offset)
+        .take(visible)
+        .map(|(_, line)| line.clone())
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_line(
+    app: &App,
+    selected: bool,
+    label: &str,
+    kind: &str,
+    status_text: &str,
+    status_style: Style,
+    label_w: usize,
+    status_w: usize,
+    gap: usize,
+) -> Line<'static> {
+    let theme = app.theme;
+    let name_style = if selected {
+        Style::default()
+            .fg(theme.fg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.fg)
+    };
+    let caret_style = if selected {
+        Style::default().fg(theme.accent)
+    } else {
+        Style::default().fg(theme.muted)
+    };
+    let line = Line::from(vec![
+        Span::styled(if selected { "›" } else { " " }, caret_style),
+        Span::styled(pad(label, label_w), name_style),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(pad(kind, 4), Style::default().fg(theme.muted)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(fit(status_text.to_string(), status_w), status_style),
+    ]);
+    if selected {
+        line.style(Style::default().bg(theme.highlight_bg).fg(theme.fg))
+    } else {
+        line
+    }
+}
+
+fn fill_selection(
+    line: Line<'static>,
+    width: usize,
+    theme: crate::ui::theme::Theme,
+) -> Line<'static> {
+    let used: usize = line
+        .spans
+        .iter()
+        .map(|span| display_width(&span.content))
+        .sum();
+    let rest = width.saturating_sub(used);
+    let mut spans = line.spans;
+    if rest > 0 {
+        spans.push(Span::styled(
+            " ".repeat(rest),
+            Style::default().bg(theme.highlight_bg),
+        ));
+    }
+    Line::from(spans).style(Style::default().bg(theme.highlight_bg))
+}
+
+fn status_style(app: &App, installed: bool) -> Style {
+    let theme = app.theme;
+    if installed {
+        Style::default().fg(theme.success)
+    } else {
+        Style::default().fg(theme.muted)
+    }
+}
+
+fn probe_text(app: &App, prefix: &str) -> (String, Style) {
+    let theme = app.theme;
+    match app.mirror_probe.get(prefix) {
+        Some(MirrorProbeState::Probing) => {
+            ("探测中…".to_string(), Style::default().fg(theme.accent))
+        }
+        Some(MirrorProbeState::Ok(millis)) => (
+            format!("✓ {millis} ms"),
+            Style::default().fg(theme.success),
+        ),
+        Some(MirrorProbeState::Failed(error)) => {
+            (format!("✗ {error}"), Style::default().fg(theme.danger))
+        }
+        None => ("—".to_string(), Style::default().fg(theme.muted)),
+    }
+}

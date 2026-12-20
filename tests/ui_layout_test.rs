@@ -1,0 +1,2254 @@
+use std::sync::{Arc, Mutex};
+
+use ratatui::backend::{Backend, TestBackend};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Color;
+use ratatui::Terminal;
+
+use vpn_cc::app::{
+    App, AppCommand, ConfirmAction, SortMode, StatusFilter, SubscriptionField, ToastLevel, View,
+};
+use vpn_cc::config::{ProxyMode, PublicNode};
+use vpn_cc::core::{ConnectionRow, Connections, CoreOptions, LogEntry, MihomoCore};
+use vpn_cc::paths;
+use vpn_cc::store::Store;
+use vpn_cc::subscription::parse_subscription;
+use vpn_cc::ui::layout;
+use vpn_cc::ui::theme::{Theme, ThemeKind};
+
+fn render(app: &mut App) -> Terminal<TestBackend> {
+    render_sized(app, 100, 32)
+}
+static CORE_LAYOUT_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_core_layout() -> std::sync::MutexGuard<'static, ()> {
+    CORE_LAYOUT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct CoreFileGuard {
+    path: std::path::PathBuf,
+    backup: Option<Vec<u8>>,
+}
+
+impl CoreFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        let backup = std::fs::read(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        Self { path, backup }
+    }
+}
+
+impl Drop for CoreFileGuard {
+    fn drop(&mut self) {
+        match &self.backup {
+            Some(bytes) => {
+                if let Some(parent) = self.path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&self.path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+
+fn render_sized(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("创建测试终端");
+    terminal
+        .draw(|frame| layout::render(frame, app))
+        .expect("绘制界面");
+    terminal
+}
+
+fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area;
+    let mut text = String::new();
+    for y in 0..area.height {
+        for x in 0..area.width {
+            text.push_str(buffer[(x, y)].symbol());
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn compact(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn display_width_in_test(text: &str) -> u16 {
+    text.chars()
+        .map(|ch| if (ch as u32) >= 0x2E80 { 2u16 } else { 1u16 })
+        .sum()
+}
+
+fn row_text(terminal: &Terminal<TestBackend>, y: u16) -> String {
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area;
+    (0..area.width)
+        .map(|x| buffer[(x, y)].symbol().to_string())
+        .collect()
+}
+
+fn locate(terminal: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area;
+    let target: Vec<char> = needle
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    for y in 0..area.height {
+        let mut cells: Vec<(char, u16)> = Vec::new();
+        for x in 0..area.width {
+            for ch in buffer[(x, y)].symbol().chars() {
+                if !ch.is_whitespace() {
+                    cells.push((ch, x));
+                }
+            }
+        }
+        if cells.len() < target.len() {
+            continue;
+        }
+        for start in 0..=cells.len() - target.len() {
+            if cells[start..start + target.len()]
+                .iter()
+                .map(|(ch, _)| *ch)
+                .eq(target.iter().copied())
+            {
+                return Some((cells[start].1, y));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn renders_two_column_layout_with_all_panels() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+
+    let terminal = render(&mut app);
+    let text = buffer_text(&terminal);
+    let compact_text = compact(&text);
+    for expected in [
+        "导航",
+        "VPN-CC操作台",
+        "配置",
+        "运行总览1",
+        "代理节点2",
+        "连接监控3",
+        "订阅管理4",
+        "核心管理5",
+        "状态",
+        "代理模式：",
+        "全局代理",
+        "运行状态：",
+        "未运行",
+        "启动/停止核心",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "缺少内容：{expected}\n{text}"
+        );
+    }
+    assert!(
+        !compact_text.contains(concat!("v", env!("CARGO_PKG_VERSION"))),
+        "左上不应显示版本号\n{text}"
+    );
+    assert!(
+        !compact_text.contains("Mihomo本地代理控制台"),
+        "左上不应显示副标题\n{text}"
+    );
+    assert!(
+        !compact_text.contains('█'),
+        "左上不应显示块状 Logo\n{text}"
+    );
+    {
+        let buffer = terminal.backend().buffer();
+        let mut left_text = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..28u16 {
+                left_text.push_str(buffer[(x, y)].symbol());
+            }
+        }
+        let left_compact = compact(&left_text);
+        assert!(
+            left_compact.contains("代理入口："),
+            "状态面板应显示代理入口\n{left_text}"
+        );
+        assert!(
+            !left_compact.contains("系统代理"),
+            "状态面板不应显示系统代理\n{left_text}"
+        );
+        assert!(
+            !left_compact.contains("核心版本"),
+            "状态面板不应显示核心版本\n{left_text}"
+        );
+    }
+    let cells = terminal.backend().buffer();
+    assert_eq!(cells[(2, 1)].symbol(), " ");
+    assert_eq!(cells[(2, 2)].symbol(), "V");
+    assert_eq!(
+        cells[(2, 2)].fg,
+        app.theme.accent,
+        "操作台标识应为强调色"
+    );
+    assert_eq!(cells[(2, 3)].symbol(), " ");
+    for (expected, y) in [("1", 5u16), ("2", 6), ("3", 7), ("4", 10), ("5", 11)] {
+        assert_eq!(
+            cells[(25, y)].symbol(),
+            expected,
+            "序号应距面板右缘缩进一格：{expected}"
+        );
+        assert_eq!(cells[(1, y)].symbol(), " ");
+        assert_eq!(cells[(10, y)].symbol(), " ");
+        assert_eq!(cells[(24, y)].symbol(), " ");
+        assert_eq!(cells[(26, y)].symbol(), " ");
+    }
+    assert_eq!(cells[(2, 4)].symbol(), "运");
+    assert_eq!(cells[(2, 9)].symbol(), "配");
+    assert_eq!(
+        cells[(20, 5)].bg,
+        app.theme.highlight_bg,
+        "激活导航行应整行铺选中背景色"
+    );
+    assert_eq!(
+        cells[(26, 5)].bg,
+        app.theme.highlight_bg,
+        "激活导航行序号列也应铺选中背景色"
+    );
+    assert_ne!(
+        cells[(20, 6)].bg,
+        app.theme.highlight_bg,
+        "未激活导航行不应整行高亮"
+    );
+
+    for view in [
+        View::Nodes,
+        View::Connections,
+        View::Subscription,
+        View::Core,
+    ] {
+        app.view = view;
+        let terminal = render(&mut app);
+        let text = buffer_text(&terminal);
+        let compact_text = compact(&text);
+        let title = compact(view.title());
+        assert!(
+            compact_text.contains(&title),
+            "视图标题缺失：{}",
+            view.title()
+        );
+        let hint = match view {
+            View::Overview => "启动/停止核心",
+            View::Nodes => "全部测速",
+            View::Connections => "刷新",
+            View::Subscription => "恢复默认规则",
+            View::Core => "编辑目录/端口",
+        };
+        assert!(
+            compact_text.contains(hint),
+            "视图框内操作提示缺失：{}",
+            view.title()
+        );
+        assert!(compact_text.contains("状态"), "状态区缺失：{}", view.title());
+        if view == View::Subscription {
+            for expected in [
+                "订阅地址",
+                "代理模式",
+                "分流规则",
+                "刷新周期",
+                "15分钟",
+                "30分钟",
+                "1小时",
+            ] {
+                assert!(
+                    compact_text.contains(expected),
+                    "订阅管理缺少：{expected}\n{text}"
+                );
+            }
+        }
+        if view == View::Core {
+            for expected in [
+                "核心信息",
+                "核心类型：",
+                "核心版本：",
+                "存放目录：",
+                "识别文件：",
+                "核心状态",
+                "代理端口",
+                "进程号",
+                "mihomo",
+                "xray",
+                "sing-box",
+                "系统平台",
+                "平台类型：",
+                "检测时间：",
+                "处理器：",
+                "运行内存：",
+                "核心列表",
+                "CDN加速",
+            ] {
+                assert!(
+                    compact_text.contains(expected),
+                    "核心管理缺少：{expected}\n{text}"
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renders_formal_confirm_dialog() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-dialog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+
+    app.confirm = Some(ConfirmAction::StopCore);
+    let terminal = render(&mut app);
+    let text = buffer_text(&terminal);
+    let compact_text = compact(&text);
+    for expected in [
+        "停止核心",
+        "确认停止本地代理服务？",
+        "系统代理将恢复为接管前的设置，正在进行的连接会中断。",
+        "确认停止[Y/Enter]",
+        "取消[N/Esc]",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "确认弹窗缺少：{expected}\n{text}"
+        );
+    }
+
+    app.confirm = Some(ConfirmAction::ResetRules);
+    let terminal = render(&mut app);
+    let text = buffer_text(&terminal);
+    let compact_text = compact(&text);
+    for expected in [
+        "恢复默认规则",
+        "确认恢复内置默认规则？",
+        "当前自定义的分流规则将被丢弃，且无法自动恢复。",
+        "确认恢复[Y/Enter]",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "确认弹窗缺少：{expected}\n{text}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn node(name: &str, delay: Option<u32>) -> PublicNode {
+    PublicNode {
+        name: name.to_string(),
+        kind: "vmess".to_string(),
+        server: "example.com".to_string(),
+        port: 443,
+        network: "tcp".to_string(),
+        tls: false,
+        selected: false,
+        delay,
+        alive: delay.map(|_| true),
+    }
+}
+
+#[test]
+fn renders_nodes_condition_box_and_latency_sort() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-nodes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.nodes = vec![
+        node("无延迟", None),
+        node("慢节点", Some(320)),
+        node("快节点", Some(80)),
+    ];
+    app.sort = SortMode::Latency;
+    let ordered: Vec<String> = app
+        .filtered_nodes()
+        .iter()
+        .map(|index| app.nodes[*index].name.clone())
+        .collect();
+    assert_eq!(ordered, vec!["快节点", "慢节点", "无延迟"]);
+
+    app.view = View::Nodes;
+    let terminal = render(&mut app);
+    let text = buffer_text(&terminal);
+    let compact_text = compact(&text);
+    for expected in [
+        "搜索条件",
+        "节点：/搜索",
+        "协议：全部",
+        "排序：延迟升序",
+        "状态：全部",
+        "2/3",
+        "p切换协议",
+        "o切换排序",
+        "›快节点",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "节点视图缺少：{expected}\n{text}"
+        );
+    }
+    assert!(
+        !text.contains('▶'),
+        "节点选择箭头应与 CDN 加速列表一致使用 ›：{text}"
+    );
+    assert!(
+        text.contains("›快"),
+        "节点选择箭头应紧贴节点名（箭头与节点之间不留空格）：{text}"
+    );
+    let wide = render_sized(&mut app, 140, 32);
+    let (node_x, node_y) = locate(&wide, "节点：").expect("未找到节点列");
+    let protocol_x = locate(&wide, "协议：")
+        .map(|(x, _)| x)
+        .expect("未找到协议列");
+    assert_eq!(
+        protocol_x - node_x,
+        20,
+        "节点列应固定 19 列（含 1 列间距）"
+    );
+    let buffer = wide.backend().buffer();
+    assert_eq!(
+        buffer[(node_x - 1, node_y)].symbol(),
+        " ",
+        "条件框左侧应留 1 列空隙"
+    );
+    assert_eq!(buffer[(node_x - 2, node_y)].symbol(), "│", "条件框左边框");
+    let borders: Vec<u16> = (0..buffer.area.width)
+        .filter(|x| buffer[(*x, node_y)].symbol() == "│")
+        .collect();
+    let cond_right = borders[borders.len() - 2];
+    assert_eq!(
+        buffer[(cond_right - 1, node_y)].symbol(),
+        " ",
+        "条件框右侧应留 1 列空隙"
+    );
+    assert!(
+        buffer[(cond_right - 2, node_y)].symbol() != " "
+            || buffer[(cond_right - 3, node_y)].symbol() != " ",
+        "右侧计数应贴到内边界"
+    );
+    let wide_text = compact(&buffer_text(&wide));
+    assert!(
+        wide_text.contains("可用2个·共3个"),
+        "宽终端下搜索条件最右侧应显示「可用 N 个 · 共 M 个」\n{wide_text}"
+    );
+
+    app.search_active = true;
+    let terminal = render(&mut app);
+    let text = buffer_text(&terminal);
+    assert!(
+        compact(&text).contains("节点：Enter确认"),
+        "搜索聚焦且无内容时应提示 Enter 确认\n{text}"
+    );
+    app.node_search = "jp".to_string();
+    let mut terminal = render(&mut app);
+    let cursor = terminal
+        .backend_mut()
+        .get_cursor_position()
+        .expect("读取光标位置");
+    let (search_x, search_y) = locate(&terminal, "节点：").expect("未找到节点列");
+    assert_eq!(
+        (cursor.x, cursor.y),
+        (search_x + 8, search_y),
+        "搜索聚焦时光标应停在输入文本末尾（节点： 6 列 + jp 2 列）"
+    );
+    app.node_search.clear();
+    app.search_active = false;
+
+    app.status_filter = StatusFilter::Alive;
+    let alive_only: Vec<String> = app
+        .filtered_nodes()
+        .iter()
+        .map(|index| app.nodes[*index].name.clone())
+        .collect();
+    assert_eq!(alive_only, vec!["快节点", "慢节点"]);
+    app.status_filter = StatusFilter::Untested;
+    let untested: Vec<String> = app
+        .filtered_nodes()
+        .iter()
+        .map(|index| app.nodes[*index].name.clone())
+        .collect();
+    assert_eq!(untested, vec!["无延迟"]);
+    app.status_filter = StatusFilter::All;
+
+    let mut dead = node("超时节点", None);
+    dead.delay = Some(0);
+    dead.alive = Some(false);
+    app.nodes.push(dead);
+    app.sort = SortMode::Latency;
+    let ordered: Vec<String> = app
+        .filtered_nodes()
+        .iter()
+        .map(|index| app.nodes[*index].name.clone())
+        .collect();
+    assert_eq!(
+        ordered,
+        vec!["快节点", "慢节点", "无延迟", "超时节点"],
+        "延迟升序应先列有值节点（升序），超时/无值节点排末尾"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renders_normalized_action_hints() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-hint-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    let hints = [
+        (View::Overview, "r 刷新 s 启动/停止核心"),
+        (
+            View::Nodes,
+            "↑↓ 选择 / 搜索 Enter 切换出口 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速",
+        ),
+        (View::Connections, "r 刷新 s 启动/停止核心"),
+        (
+            View::Subscription,
+            "↑↓ 选择设置项 Enter 确认/编辑 ←→ 切换选项 x 恢复默认规则",
+        ),
+        (
+            View::Core,
+            "↑↓ 选择 ←→/Enter 切换类型 Enter 编辑目录/端口 s 启动/停止核心",
+        ),
+    ];
+    for (view, hint) in hints {
+        app.view = view;
+        let terminal = render_sized(&mut app, 140, 32);
+        let text = buffer_text(&terminal);
+        assert!(
+            compact(&text).contains(&compact(hint)),
+            "底部提示未规范化：{}\n期望：{}\n实际：{text}",
+            view.title(),
+            hint
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aligns_log_messages_after_chain_tags() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    let mk = |chain: Option<&str>, msg: &str| LogEntry {
+        timestamp: "2026-01-01T01:33:41+08:00".to_string(),
+        level: "info".to_string(),
+        message: msg.to_string(),
+        chain: chain.map(|c| c.to_string()),
+    };
+    app.logs.push_back(mk(Some("PROXY"), "TCP] proxy-line"));
+    app.logs.push_back(mk(Some("DIRECT"), "TCP] direct-line"));
+    app.logs.push_back(mk(None, "TCP] plain-line"));
+    app.view = View::Overview;
+    let terminal = render(&mut app);
+    let text = buffer_text(&terminal);
+    let width = 100usize;
+    let cols: Vec<usize> = ["proxy-line", "direct-line", "plain-line"]
+        .iter()
+        .map(|needle| {
+            let idx = text.find(needle).expect("日志行存在");
+            let row_start = text[..idx].chars().filter(|c| *c == '\n').count() * (width + 1);
+            let pos = text[..idx].chars().count();
+            (pos - row_start).saturating_sub("TCP] ".chars().count())
+        })
+        .collect();
+    assert_eq!(cols[0], cols[1], "PROXY 与 DIRECT 正文起始列应一致：{cols:?}");
+    assert_eq!(
+        cols[0] - cols[2],
+        9,
+        "无链路标签的行不占 9 列标签位，正文应比带标签行提前 9 列：{cols:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renders_connections_columns_and_process_width() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-conns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.conns = Connections {
+        connections: vec![ConnectionRow {
+            id: "1".to_string(),
+            network: "tcp".to_string(),
+            host: "example.com".to_string(),
+            port: "443".to_string(),
+            process: "microsoft-edge-helper-renderer-x64".to_string(),
+            chains: vec!["DIRECT".to_string()],
+            upload: 1000,
+            download: 2000,
+            start: "2026-12-19T02:07:42".to_string(),
+        }],
+        upload_total: 1000,
+        download_total: 2000,
+    };
+    app.view = View::Connections;
+    let terminal = render_sized(&mut app, 200, 32);
+    let text = buffer_text(&terminal);
+    let compact_text = compact(&text);
+    assert!(
+        compact_text.contains("代理链路下载上传开始时间"),
+        "列顺序应为下载在上传之前\n{text}"
+    );
+    assert!(
+        compact_text.contains("DIRECT2.0KB1000B"),
+        "下载列显示下载流量、上传列显示上传流量\n{text}"
+    );
+    assert!(
+        compact_text.contains("microsoft-edge-helper"),
+        "进程列应按实际列宽截断，宽终端下不应固定截到 18 字符\n{text}"
+    );
+    {
+        let list_buffer = terminal.backend().buffer();
+        for (needle, first) in [("目标地址", "目"), ("example.com", "e")] {
+            let y = (0..32u16)
+                .find(|y| compact(&row_text(&terminal, *y)).contains(needle))
+                .unwrap_or_else(|| panic!("未找到 {needle} 行"));
+            let borders: Vec<u16> = (28..199u16)
+                .filter(|x| list_buffer[(*x, y)].symbol() == "│")
+                .collect();
+            let left = borders
+                .iter()
+                .copied()
+                .find(|x| list_buffer[(*x + 1, y)].symbol() != "│")
+                .expect("未找到连接列表左边框");
+            let right = borders
+                .iter()
+                .rev()
+                .copied()
+                .find(|x| list_buffer[(*x - 1, y)].symbol() != "│")
+                .expect("未找到连接列表右边框");
+            assert_eq!(
+                list_buffer[(left + 1, y)].symbol(),
+                " ",
+                "{needle} 行左侧应留 1 个空格"
+            );
+            assert_eq!(
+                list_buffer[(left + 2, y)].symbol(),
+                first,
+                "{needle} 行内容应从左侧 1 个空格之后开始"
+            );
+            assert_eq!(
+                list_buffer[(right - 1, y)].symbol(),
+                " ",
+                "{needle} 行右侧应留 1 个空格"
+            );
+        }
+    }
+    let (_, info_y) = locate(&terminal, "活动会话").expect("未找到活动会话信息格");
+    let buffer = terminal.backend().buffer();
+    let top = (0..buffer.area.width)
+        .filter(|x| buffer[(*x, info_y - 1)].symbol() == "┌")
+        .count();
+    let bottom = (0..buffer.area.width)
+        .filter(|x| buffer[(*x, info_y + 1)].symbol() == "└")
+        .count();
+    assert_eq!(
+        (top, bottom),
+        (3, 3),
+        "统计行应为一颗三列信息格（与运行总览核心信息格同款）\n{text}"
+    );
+    assert!(
+        compact_text.contains("活动会话1"),
+        "统计格应显示活动会话数\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn renders_overview_alive_metric_colors() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-metric-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.nodes = vec![
+        node("快节点", Some(80)),
+        node("慢节点", Some(320)),
+        node("未测速", None),
+    ];
+    app.view = View::Overview;
+    let terminal = render(&mut app);
+    let (label_x, y) = locate(&terminal, "可用节点").expect("未找到可用节点指标");
+    let buffer = terminal.backend().buffer();
+    let right_border = (label_x..buffer.area.width)
+        .find(|x| buffer[(*x, y)].symbol() == "│")
+        .expect("未找到指标格右边框");
+    let total_x = right_border - 2;
+    let alive_x = total_x - 4;
+    assert_eq!(buffer[(alive_x, y)].symbol(), "2");
+    assert_eq!(buffer[(total_x, y)].symbol(), "3");
+    assert_eq!(
+        buffer[(alive_x, y)].fg,
+        app.theme.success,
+        "可用数应为绿色"
+    );
+    assert_eq!(
+        buffer[(total_x, y)].fg,
+        app.theme.fg,
+        "总数应保持默认前景色"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn themes_use_transparent_surfaces() {
+    let dark = Theme::dark();
+    assert_eq!(dark.kind, ThemeKind::Dark);
+    assert_eq!(dark.ink, Color::Rgb(0, 0, 0), "暗色反色文字色应为纯黑");
+    assert_eq!(dark.surface, Color::Reset, "暗色面板底色应透明");
+    assert_eq!(
+        Theme::light().surface,
+        Color::Reset,
+        "亮色面板底色应透明"
+    );
+    let Color::Rgb(r, g, b) = dark.highlight_bg else {
+        panic!("选中背景应为混合后的 RGB 常量");
+    };
+    assert!(
+        r + g + b < 90,
+        "暗色选中背景应为向纯黑混合后的深色：{:?}",
+        dark.highlight_bg
+    );
+    let light = Theme::light();
+    let Color::Rgb(r, g, b) = light.highlight_bg else {
+        panic!("选中背景应为混合后的 RGB 常量");
+    };
+    assert!(
+        r + g + b > 700,
+        "亮色选中背景应为向浅色混合后的淡色：{:?}",
+        light.highlight_bg
+    );
+    assert_ne!(dark.highlight_bg, dark.ink, "选中背景应与反色文字色区分");
+    assert_ne!(
+        dark.highlight_bg, dark.accent,
+        "选中背景不应直接使用强调色"
+    );
+    assert_ne!(dark.overlay, dark.ink, "暗色弹窗底色应与反色文字色区分");
+    assert_ne!(light.overlay, light.ink, "亮色弹窗底色应与反色文字色区分");
+}
+
+#[test]
+fn toast_shows_full_wide_message() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-toast-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+
+    let message = "核心已停止，系统代理已恢复原设置";
+    app.push_toast(ToastLevel::Success, message.to_string());
+    let terminal = render_sized(&mut app, 100, 32);
+    let text = buffer_text(&terminal);
+    assert!(
+        compact(&text).contains(&compact(message)),
+        "中文提示条被裁切：{text}"
+    );
+    let long = "这是一条用于验证提示条按显示宽度而不是字符数进行截断的长中文提示消息内容补充文字";
+    app.push_toast(ToastLevel::Error, long.to_string());
+    let terminal = render_sized(&mut app, 72, 22);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains('…'),
+        "超宽提示应按显示宽度截断并补省略号"
+    );
+    assert!(
+        !compact_text.contains(&compact(long)),
+        "超宽提示不应整条塞入窄终端"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_address_row_matches_nodes_search_style() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-sub-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let parsed = parse_subscription("trojan://pass@tr.example.com:443#NodeA").expect("解析订阅");
+    {
+        let mut guard = store.lock().expect("锁定设置");
+        guard
+            .set_subscription("https://b.bbydy.org/sub?token=secret", &parsed)
+            .expect("保存订阅");
+    }
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Subscription;
+
+    let terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("地址：https://b.bbydy.org"),
+        "地址标签应为「地址」：{compact_text}"
+    );
+    assert!(!compact_text.contains("来源："), "不应再显示「来源」标签");
+    let (addr_x, addr_y) = locate(&terminal, "地址：").expect("未找到地址标签");
+    assert_eq!(
+        terminal.backend().buffer()[(addr_x - 1, addr_y)].symbol(),
+        " ",
+        "地址行左侧应留 1 列空白"
+    );
+    let (updated_x, updated_y) = locate(&terminal, "更新时间：").expect("未找到更新时间");
+    assert!(updated_x > 50, "更新时间应靠右显示，实际 x={updated_x}");
+    let updated_row = row_text(&terminal, updated_y);
+    let updated_end = updated_x + display_width_in_test("更新时间：") + 16;
+    assert_eq!(
+        terminal.backend().buffer()[(updated_end, updated_y)].symbol(),
+        " ",
+        "地址行右侧应留 1 列空白"
+    );
+    assert!(
+        !updated_row.contains('T'),
+        "更新时间不应保留 ISO 里的 T：{updated_row}"
+    );
+    let date: String = compact(&updated_row)
+        .split("更新时间：")
+        .nth(1)
+        .unwrap_or_default()
+        .chars()
+        .take(15)
+        .collect();
+    assert!(
+        date.len() == 15
+            && date.chars().enumerate().all(|(index, ch)| match index {
+                4 | 7 => ch == '-',
+                12 => ch == ':',
+                _ => ch.is_ascii_digit(),
+            }),
+        "更新时间应为 yyyy-MM-dd HH:mm，实际：{date:?}"
+    );
+
+    app.subscription_editing = true;
+    app.subscription_input = "https://b.bbydy.org/sub?token=secret".to_string();
+    let terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("token=secret▏"),
+        "编辑态应在地址行内联显示输入与光标"
+    );
+    assert!(
+        compact_text.contains("地址："),
+        "编辑态仍应保留「地址」标签"
+    );
+    for removed in ["Enter编辑订阅地址", "Enter导入并保存"] {
+        assert!(
+            !compact_text.contains(removed),
+            "订阅地址框内不应再显示提示行：{removed}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_rules_block_pads_both_sides() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+    app.rules_text = "DOMAIN-SUFFIX,example.com,DIRECT\nIP-CIDR,10.0.0.0/8,REJECT".to_string();
+    let terminal = render_sized(&mut app, 120, 32);
+    let buffer = terminal.backend().buffer();
+    let y = (0..32u16)
+        .find(|y| compact(&row_text(&terminal, *y)).contains("DOMAIN-SUFFIX"))
+        .expect("未找到分流规则内容行");
+    let borders: Vec<u16> = (28..120u16)
+        .filter(|x| buffer[(*x, y)].symbol() == "│")
+        .collect();
+    let left = borders
+        .iter()
+        .copied()
+        .find(|x| buffer[(*x + 1, y)].symbol() != "│")
+        .expect("未找到分流规则左边框");
+    let right = borders
+        .iter()
+        .rev()
+        .copied()
+        .find(|x| buffer[(*x - 1, y)].symbol() != "│")
+        .expect("未找到分流规则右边框");
+    assert_eq!(
+        buffer[(left + 1, y)].symbol(),
+        " ",
+        "分流规则内容行左侧应留 1 个空格"
+    );
+    assert_eq!(
+        buffer[(left + 2, y)].symbol(),
+        "D",
+        "分流规则内容应从左侧 1 个空格之后开始"
+    );
+    assert_eq!(
+        buffer[(right - 1, y)].symbol(),
+        " ",
+        "分流规则内容行右侧应留 1 个空格"
+    );
+    let hint_y = (y + 1..32u16)
+        .find(|y| compact(&row_text(&terminal, *y)).contains("分流规则仅在规则代理下生效"))
+        .expect("未找到分流规则提示行");
+    assert_eq!(
+        buffer[(left + 1, hint_y)].symbol(),
+        " ",
+        "分流规则提示行左侧也应留 1 个空格"
+    );
+    assert_eq!(
+        buffer[(left + 2, hint_y)].symbol(),
+        "分",
+        "分流规则提示行从左侧 1 个空格之后开始"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_mode_block_lists_options_vertically() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+    let terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("●全局代理全部流量经由所选出口节点转发"),
+        "全局代理选项应与含义之间只空 1 列、无冒号：{compact_text}"
+    );
+    assert!(
+        compact_text.contains("○规则代理按分流规则匹配，未命中流量走所选出口"),
+        "规则代理选项应与含义之间只空 1 列、无冒号：{compact_text}"
+    );
+    assert!(
+        !compact_text.contains("规则分流"),
+        "代理模式名称应统一为「规则代理」"
+    );
+    for colon in ["全局代理：", "规则代理："] {
+        assert!(
+            !compact_text.contains(colon),
+            "选项与含义之间不应再有冒号：{colon}"
+        );
+    }
+    let (selected_x, selected_y) = locate(&terminal, "●").expect("未找到选中标签");
+    let (_, unselected_y) = locate(&terminal, "○").expect("未找到未选中标签");
+    assert_eq!(
+        (selected_y as i32 - unselected_y as i32).abs(),
+        1,
+        "两个模式选项应垂直相邻排列"
+    );
+    let (_, global_y) = locate(&terminal, "全局代理").expect("未找到全局代理选项");
+    let (_, rule_y) = locate(&terminal, "规则代理").expect("未找到规则代理选项");
+    assert!(global_y < rule_y, "全局代理应在上、规则代理在下");
+    assert_eq!(
+        selected_y, global_y,
+        "默认代理模式为全局代理，选中标记应落在全局代理行"
+    );
+    let buffer = terminal.backend().buffer();
+    assert_eq!(
+        buffer[(selected_x, selected_y)].bg,
+        app.theme.accent,
+        "选中标签应为强调色底"
+    );
+    assert_eq!(
+        buffer[(selected_x, selected_y)].fg,
+        app.theme.ink,
+        "选中标签文字应反色"
+    );
+    let (meaning_x, meaning_y) = locate(&terminal, "全部流量经由").expect("未找到含义文本");
+    assert_eq!(
+        buffer[(meaning_x, meaning_y)].bg,
+        app.theme.surface,
+        "含义文本应保持透明面板底色（不参与选中样式）"
+    );
+    assert_eq!(
+        buffer[(meaning_x - 1, meaning_y)].symbol(),
+        " ",
+        "选中标签与含义之间应留 1 列空隙"
+    );
+    assert_eq!(
+        buffer[(meaning_x - 1, meaning_y)].bg,
+        app.theme.surface,
+        "空隙列应保持透明面板底色（不被选中底色覆盖）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_address_edit_scrolls_to_tail_with_cursor() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-tail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let parsed = parse_subscription("trojan://pass@tr.example.com:443#NodeA").expect("解析订阅");
+    {
+        let mut guard = store.lock().expect("锁定设置");
+        guard
+            .set_subscription("https://b.bbydy.org/sub?token=secret", &parsed)
+            .expect("保存订阅");
+    }
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Subscription;
+    app.subscription_editing = true;
+    app.subscription_input =
+        "https://b.bbydy.org/sub?token=abcdefghijklmnopqrstuvwxyz0123456789".to_string();
+    let mut terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        !compact_text.contains("https://b.bbydy.org/sub?token="),
+        "超宽地址应裁掉头部，只显示尾部：{compact_text}"
+    );
+    assert!(
+        compact_text.contains("efghijklmnopqrstuvwxyz0123456789▏"),
+        "超宽地址应保留尾部与光标：{compact_text}"
+    );
+    let cursor = terminal
+        .backend_mut()
+        .get_cursor_position()
+        .expect("读取光标位置");
+    let (caret_x, caret_y) = locate(&terminal, "▏").expect("未找到光标符");
+    assert_eq!(
+        (cursor.x, cursor.y),
+        (caret_x, caret_y),
+        "终端光标应停在地址行末尾的 ▏ 上"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_mode_block_small_terminal_and_meaning_color() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-mode2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+
+    let terminal = render_sized(&mut app, 72, 22);
+    let compact_text = compact(&buffer_text(&terminal));
+    for expected in [
+        "●全局代理全部",
+        "○规则代理按",
+        "尚未配置订阅",
+        "更新时间：—",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "72x22 下订阅管理缺少：{expected}\n{compact_text}"
+        );
+    }
+    let (meaning_x, meaning_y) = locate(&terminal, "全部流量经由").expect("未找到含义文本");
+    assert_eq!(
+        terminal.backend().buffer()[(meaning_x, meaning_y)].fg,
+        app.theme.muted,
+        "未聚焦时含义文字应为次要色"
+    );
+
+    app.subscription_focus = SubscriptionField::Mode;
+    let terminal = render_sized(&mut app, 72, 22);
+    let (meaning_x, meaning_y) = locate(&terminal, "全部流量经由").expect("未找到含义文本");
+    assert_eq!(
+        terminal.backend().buffer()[(meaning_x, meaning_y)].fg,
+        app.theme.muted,
+        "含义文字固定为与选项文字一致的次要色（不随聚焦变色）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_refresh_block_lists_three_options_without_description() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-refresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+
+    let terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    for expected in ["○15分钟", "●30分钟", "○1小时"] {
+        assert!(
+            compact_text.contains(expected),
+            "刷新周期应列出 15/30/60 分钟三选项（默认 30 分钟）：缺少 {expected}\n{compact_text}"
+        );
+    }
+    assert!(
+        !compact_text.contains("可用节点延迟的周期测速间隔"),
+        "刷新周期块不应再显示底部说明\n{compact_text}"
+    );
+    let (first_x, first_y) = locate(&terminal, "○15分钟").expect("未找到 15 分钟选项");
+    let (_, third_y) = locate(&terminal, "○1小时").expect("未找到 1 小时选项");
+    assert_eq!(first_y, third_y, "三个刷新周期选项应在同一行");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(
+        buffer[(first_x, first_y)].bg,
+        app.theme.surface,
+        "未选中选项应保持透明面板底色（无选中底色）"
+    );
+    let (selected_x, selected_y) =
+        locate(&terminal, "●30分钟").expect("默认选中的应为 30 分钟选项");
+    assert_eq!(
+        buffer[(selected_x, selected_y)].bg,
+        app.theme.accent,
+        "选中选项应为强调色底"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn core_info_block_layout_and_inline_dir_edit() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-coreinfo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let _layout = lock_core_layout();
+    let mut app = App::new(core, store);
+    app.view = View::Core;
+
+    let core_dir = paths::core_dir();
+    let expected_file = vpn_cc::core::CoreKind::Mihomo.file_name();
+    let core_file = core_dir.join(expected_file);
+    let core_guard = CoreFileGuard::new(core_file.clone());
+
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    for expected in [
+        "核心信息",
+        "核心类型：●mihomo○xray○sing-box",
+        "核心版本：—",
+        "存放目录：core",
+        "识别文件：--",
+        "核心状态",
+        "代理端口",
+        "7890",
+        "进程号",
+        "未就绪",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "核心信息缺少：{expected}\n{compact_text}"
+        );
+    }
+    assert!(
+        !compact_text.contains("核心选择"),
+        "标题应改为「核心信息」"
+    );
+    let (missing_x, missing_y) = locate(&terminal, "--").expect("未找到 --");
+    assert_eq!(
+        terminal.backend().buffer()[(missing_x, missing_y)].fg,
+        app.theme.danger,
+        "未识别到文件时「--」应为红色"
+    );
+    let (kind_x, kind_y) = locate(&terminal, "核心类型：").expect("未找到核心类型标签");
+    assert_eq!(
+        terminal.backend().buffer()[(kind_x - 1, kind_y)].symbol(),
+        " ",
+        "核心信息内容左侧应留 1 列空白"
+    );
+    let (version_x, _) = locate(&terminal, "核心版本：").expect("未找到核心版本标签");
+    assert!(
+        version_x > kind_x + 20,
+        "核心版本应位于等宽右列（x={version_x}，左列起点 {kind_x}）"
+    );
+    let buffer = terminal.backend().buffer();
+    let mut borders: Vec<u16> = (0..buffer.area.width)
+        .filter(|x| buffer[(*x, kind_y)].symbol() == "│")
+        .collect();
+    borders.sort_unstable();
+    borders.dedup();
+    let inner_border = borders[borders.len() - 2];
+    assert_eq!(
+        buffer[(inner_border - 1, kind_y)].symbol(),
+        " ",
+        "核心信息内容右侧应留 1 列空白"
+    );
+
+    std::fs::create_dir_all(&core_dir).expect("创建核心目录");
+    std::fs::write(&core_file, b"stub").expect("写入识别文件");
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("核心状态") && compact_text.contains("已就绪"),
+        "找到识别文件后运行状态网格应显示已就绪：{compact_text}"
+    );
+    assert!(
+        !compact_text.contains("未就绪"),
+        "找到识别文件后不应再出现未就绪：{compact_text}"
+    );
+    let relative = core_file
+        .strip_prefix(paths::layout_root())
+        .map(|value| value.display().to_string())
+        .unwrap_or_else(|_| core_file.display().to_string());
+    assert!(
+        compact_text.contains(&format!("识别文件：{}", compact(&relative))),
+        "识别文件应展示相对运行文件的路径（存放目录 + 带后缀文件名）：{compact_text}"
+    );
+    let (label_x, label_y) = locate(&terminal, "识别文件：").expect("未找到识别文件标签");
+    assert_eq!(
+        terminal.backend().buffer()[(label_x + 10, label_y)].fg,
+        app.theme.success,
+        "识别到文件时文件名应为绿色"
+    );
+    let _ = std::fs::remove_file(&core_file);
+
+    let terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("核心类型：●mihomo○xray…"),
+        "100 列下三个类型标签放不下时应依次截断并补 …：{compact_text}"
+    );
+    let terminal = render_sized(&mut app, 72, 22);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("核心类型：")
+            && compact_text.contains("状态未就绪")
+            && compact_text.contains("端口7890"),
+        "72x22 下核心信息与运行状态网格仍应可读（窄屏网格用短标签）：{compact_text}"
+    );
+
+    app.core_dir_editing = true;
+    app.core_dir_input = "core-very-long-directory-name-0123456789".to_string();
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("存放目录：") && compact_text.contains('▏'),
+        "存放目录编辑态应就地显示输入与光标：{compact_text}"
+    );
+    let (caret_x, caret_y) = locate(&terminal, "▏").expect("未找到光标符");
+    let mut terminal = render_sized(&mut app, 120, 32);
+    let cursor = terminal
+        .backend_mut()
+        .get_cursor_position()
+        .expect("读取光标位置");
+    assert_eq!(
+        (cursor.x, cursor.y),
+        (caret_x, caret_y),
+        "终端光标应停在存放目录末尾的 ▏ 上"
+    );
+    app.core_dir_editing = false;
+
+    let _ = std::fs::remove_file(&core_file);
+    drop(core_guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arrow_keys_cycle_refresh_minutes_directionally() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-arrows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Refresh;
+
+    let right = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(
+        right,
+        vec![AppCommand::SetRefreshMinutes(60)],
+        "右键应切到下一个选项（30 → 60）"
+    );
+    let left = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(
+        left,
+        vec![AppCommand::SetRefreshMinutes(15)],
+        "左键应切到上一个选项（30 → 15）"
+    );
+    let enter = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        enter,
+        vec![AppCommand::SetRefreshMinutes(60)],
+        "Enter 仍切到下一个选项"
+    );
+
+    app.subscription_focus = SubscriptionField::Mode;
+    let mode_left = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(
+        mode_left,
+        vec![AppCommand::SetMode(ProxyMode::Rule)],
+        "代理模式两选项下左键切到另一个模式"
+    );
+    let mode_right = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(
+        mode_right,
+        vec![AppCommand::SetMode(ProxyMode::Rule)],
+        "代理模式两选项下右键切到另一个模式"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn platform_block_shows_detected_info_and_cycles_two_fields() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-platform-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Core;
+
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("系统平台")
+            && compact_text.contains("平台类型：—")
+            && compact_text.contains("处理器：—")
+            && compact_text.contains("运行内存：—")
+            && compact_text.contains("检测时间：—"),
+        "未探测时系统平台四个字段应为 —：{compact_text}"
+    );
+
+    app.platform_info = vpn_cc::platform_info::PlatformInfo {
+        platform: "macOS 27.3".to_string(),
+        detected_at: "2026-12-19 16:40".to_string(),
+        cpu: "Apple M1 Pro（10 核）".to_string(),
+        memory: "32.0 GB".to_string(),
+    };
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    for expected in [
+        "系统平台",
+        "平台类型：macOS 27.3",
+        "处理器：Apple M1 Pro（10 核）",
+        "运行内存：32.0 GB",
+        "检测时间：2026-12-19 16:40",
+    ] {
+        let expected = compact(expected);
+        assert!(
+            compact_text.contains(&expected),
+            "系统平台缺少：{expected}\n{compact_text}"
+        );
+    }
+    let (platform_x, platform_y) = locate(&terminal, "平台类型：").expect("未找到平台类型标签");
+    let (detected_x, _) = locate(&terminal, "检测时间：").expect("未找到检测时间标签");
+    assert!(
+        detected_x > platform_x + 20,
+        "检测时间应位于等宽右列（x={detected_x}，左列起点 {platform_x}）"
+    );
+    let (cpu_x, cpu_y) = locate(&terminal, "处理器：").expect("未找到处理器标签");
+    let (memory_x, memory_y) = locate(&terminal, "运行内存：").expect("未找到运行内存标签");
+    assert_eq!(platform_y, cpu_y, "处理器应与平台类型同一行");
+    assert_eq!(
+        cpu_x, detected_x,
+        "处理器应与检测时间同处右列起点（{cpu_x} vs {detected_x}）"
+    );
+    assert_eq!(platform_y + 1, memory_y, "运行内存应在平台类型下一行");
+    assert_eq!(memory_x, platform_x, "运行内存应与平台类型同处左列起点");
+
+    app.core_focus = vpn_cc::app::CoreField::Kind;
+    for _ in 0..3 {
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.core_focus,
+        vpn_cc::app::CoreField::Cdn,
+        "三次下移（存放目录 → 代理端口 → CDN 加速）应聚焦到 CDN 加速面板"
+    );
+    for _ in 0..app.cdn_row_count() {
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.core_focus,
+        vpn_cc::app::CoreField::Download,
+        "CDN 面板末尾继续下移应聚焦到核心列表面板"
+    );
+    for _ in 0..vpn_cc::app::InstallTarget::ALL.len() {
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        app.core_focus,
+        vpn_cc::app::CoreField::Kind,
+        "核心列表末尾继续下移应回到核心类型"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cdn_and_core_list_panels_and_keys() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-extend-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let _layout = lock_core_layout();
+    let mut app = App::new(core, store);
+    app.view = View::Core;
+    app.core_focus = vpn_cc::app::CoreField::Cdn;
+
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    for expected in [
+        "CDN加速",
+        "CDN模式：●混合探索○直链优先○镜像优先",
+        "下载线路",
+        "类型",
+        "延迟",
+        "gh-proxy.com",
+        "ghfast.top",
+        "hub.gitmirror.com",
+        "gh-proxy.net",
+        "ghfile.geekertao.top",
+        "github直连",
+        "核心列表",
+        "软件",
+        "状态",
+        "路径/操作",
+        "进度",
+        "mihomo",
+        "xray",
+        "sing-box",
+        "Geo数据",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "两个面板缺少：{expected}\n{compact_text}"
+        );
+    }
+    assert!(
+        !compact_text.contains("已找到"),
+        "旧「拓展核心」的已找到/未找到列表应移除\n{compact_text}"
+    );
+    assert!(
+        !compact_text.contains("拓展核心")
+            && !compact_text.contains("核心下载")
+            && !compact_text.contains("CDN镜像列表"),
+        "标题应为「CDN 加速」与「核心列表」，且面板内不再有小标题「CDN 镜像列表」\n{compact_text}"
+    );
+
+    let buffer = terminal.backend().buffer();
+    let row_of = |needle: &str| -> u16 {
+        (0..32u16)
+            .find(|y| compact(&row_text(&terminal, *y)).contains(needle))
+            .unwrap_or_else(|| panic!("未找到含 {needle} 的行"))
+    };
+    let row_after = |start: u16, needle: &str| -> u16 {
+        (start..32u16)
+            .find(|y| compact(&row_text(&terminal, *y)).contains(needle))
+            .unwrap_or_else(|| panic!("第 {start} 行之后未找到含 {needle} 的行"))
+    };
+    let x_of = |y: u16, needle: &str| -> u16 {
+        let cells: Vec<(char, u16)> = (0..120u16)
+            .filter_map(|x| {
+                let symbol = buffer[(x, y)].symbol().to_string();
+                let ch = symbol.chars().next()?;
+                (ch != ' ').then_some((ch, x))
+            })
+            .collect();
+        let wanted: Vec<char> = needle.chars().collect();
+        cells
+            .windows(wanted.len())
+            .find(|window| window.iter().zip(&wanted).all(|((ch, _), want)| ch == want))
+            .map(|window| window[0].1)
+            .unwrap_or_else(|| {
+                let dump: String = cells.iter().map(|(ch, _)| *ch).collect();
+                panic!("行 {y} 未找到 {needle}：{dump}")
+            })
+    };
+
+    let mode_y = row_of("CDN模式：");
+    let cdn_header_row_y = row_of("下载线路");
+    assert_eq!(
+        cdn_header_row_y,
+        mode_y + 2,
+        "CDN模式行与镜像列表表头之间应空一行"
+    );
+    assert!(
+        (30..118u16).all(|x| buffer[(x, mode_y + 1)].symbol() == " "),
+        "CDN模式行与镜像列表之间的空行不应有任何内容"
+    );
+    assert!(
+        compact(&row_text(&terminal, mode_y - 1)).contains("CDN加速"),
+        "CDN模式行上方应直接是面板标题边框（模式行自身不再套边框）"
+    );
+    let mode_caret_x = x_of(mode_y, "›");
+    assert_eq!(
+        buffer[(mode_caret_x - 1, mode_y)].symbol(),
+        "│",
+        "CDN模式行左侧不应再留空格：选择列应紧贴面板左边框"
+    );
+    let first_mirror_y = row_after(cdn_header_row_y + 1, "gh-proxy.com");
+    let name_caret_x = x_of(first_mirror_y, "gh-proxy.com");
+    assert_eq!(
+        buffer[(name_caret_x - 1, first_mirror_y)].symbol(),
+        " ",
+        "未选中的镜像行选择列占 1 列空白"
+    );
+    assert_eq!(
+        buffer[(name_caret_x - 2, first_mirror_y)].symbol(),
+        "│",
+        "镜像行选择列紧贴面板左边框（无额外左侧空格）"
+    );
+    assert_eq!(
+        name_caret_x,
+        mode_caret_x + 1,
+        "镜像行名称列应比模式行选择列右移 1 列（选择列占 1 列）"
+    );
+
+    let cdn_header_y = row_of("下载线路");
+    let cdn_kind_x = x_of(cdn_header_y, "类型");
+    let cdn_delay_x = x_of(cdn_header_y, "延迟");
+    for label in [
+        "gh-proxy.com",
+        "ghfast.top",
+        "hub.gitmirror.com",
+        "gh-proxy.net",
+        "ghfile.geekertao.top",
+        "github直连",
+    ] {
+        let y = row_after(cdn_header_y + 1, label);
+        assert_eq!(x_of(y, "—"), cdn_delay_x, "{label} 的延迟列应与表头对齐");
+        if label != "github直连" {
+            assert_eq!(x_of(y, "镜像"), cdn_kind_x, "{label} 的类型列应与表头对齐");
+        }
+    }
+
+    let header_y = row_of("路径/操作");
+    let header_status_x = x_of(header_y, "状态");
+    let header_path_x = x_of(header_y, "路径/操作");
+    let header_progress_x = x_of(header_y, "进度");
+    for label in ["mihomo", "xray", "sing-box", "Geo数据"] {
+        let y = row_after(header_y + 1, label);
+        let installed = compact(&row_text(&terminal, y)).contains("✓已安装");
+        let needle = if installed { "✓已安装" } else { "↓未安装" };
+        assert_eq!(
+            x_of(y, needle),
+            header_status_x,
+            "{label} 的状态列应与表头「状态」对齐"
+        );
+        assert_eq!(x_of(y, label), 31, "{label} 的名称列起点应一致（仅 1 列选择列）");
+        let row = compact(&row_text(&terminal, y));
+        if row.contains("✓已安装") {
+            assert!(
+                row.contains("██████████100%"),
+                "{label} 已安装行的进度应为满条 100%：{row}"
+            );
+        } else {
+            assert!(
+                row.contains("░░░░░░░░░░0%"),
+                "{label} 未安装行的进度应为空条 0%：{row}"
+            );
+        }
+        let bar = if row.contains("██████████") {
+            "██████████"
+        } else {
+            "░░░░░░░░░░"
+        };
+        assert_eq!(
+            x_of(y, bar),
+            header_progress_x,
+            "{label} 的进度条应与表头「进度」左对齐"
+        );
+        if row.contains("core/") {
+            assert_eq!(
+                x_of(y, "core/"),
+                header_path_x,
+                "{label} 的路径应与表头「路径 / 操作」左对齐"
+            );
+        } else if row.contains("data/") {
+            assert_eq!(
+                x_of(y, "data/"),
+                header_path_x,
+                "{label} 的路径应与表头「路径 / 操作」左对齐"
+            );
+        }
+    }
+
+    app.core_focus = vpn_cc::app::CoreField::Download;
+    app.list_selected = 0;
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("›mihomo"),
+        "选中的下载项应有 › 标记：{compact_text}"
+    );
+    {
+        let sel_buffer = terminal.backend().buffer();
+        let header_row = (0..32u16)
+            .find(|y| compact(&row_text(&terminal, *y)).contains("路径/操作"))
+            .expect("未找到核心列表表头");
+        let path_x = (0..120u16)
+            .find(|x| sel_buffer[(*x, header_row)].symbol() == "路")
+            .expect("未找到表头路径列");
+        let row_y = (header_row + 1..32u16)
+            .find(|y| compact(&row_text(&terminal, *y)).contains("mihomo"))
+            .expect("未找到 mihomo 行");
+        assert_ne!(
+            sel_buffer[(path_x, row_y)].symbol(),
+            " ",
+            "选中的下载项在「路径 / 操作」列起点应有内容（Enter 下载 / 更新提示 / 安装路径），证明该列与表头左对齐"
+        );
+    }
+
+    app.install_task = Some(vpn_cc::app::InstallTask {
+        target: vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
+        percent: Some(45),
+        speed: Some("1.8 MB/s".to_string()),
+    });
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("█████░░░░░45%1.8MB/s"),
+        "下载中进度列应显示 10 格进度条、百分比，并在百分比之后显示速度：{compact_text}"
+    );
+    assert!(
+        !compact_text.contains("线路探测") && !compact_text.contains("[mihomo]"),
+        "状态列只保留已安装/未安装，不显示下载子命令输出：{compact_text}"
+    );
+    assert!(
+        compact_text.contains("Esc取消"),
+        "下载中选中行只提示 Esc 取消，不再内嵌下载日志：{compact_text}"
+    );
+    app.install_task = Some(vpn_cc::app::InstallTask {
+        target: vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
+        percent: Some(100),
+        speed: Some("1.8 MB/s".to_string()),
+    });
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        !compact_text.contains("/s"),
+        "下载结束（100%）后的安装阶段不应再显示速度：{compact_text}"
+    );
+    app.install_task = Some(vpn_cc::app::InstallTask {
+        target: vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Mihomo),
+        percent: Some(45),
+        speed: Some("12.3 MB/s".to_string()),
+    });
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("█████░░░░░45%12.3MB/s"),
+        "进度列应能完整容纳两位整数速度：{compact_text}"
+    );
+    app.install_task = None;
+
+    for target in [
+        vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Mihomo),
+        vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
+    ] {
+        app.install_failed = Some((target, "下载文件大小异常".to_string()));
+        let terminal = render_sized(&mut app, 120, 32);
+        assert!(
+            compact(&buffer_text(&terminal)).contains("下载失败：下载文件大小异常"),
+            "{} 下载失败应在「路径 / 操作」列简洁展示原因",
+            target.label()
+        );
+    }
+    app.install_failed = None;
+
+    app.update_state.clear();
+    if let Some(index) = (0..vpn_cc::app::InstallTarget::ALL.len())
+        .find(|index| !app.target_installed(vpn_cc::app::InstallTarget::ALL[*index]))
+    {
+        app.list_selected = index;
+        let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            commands,
+            vec![vpn_cc::app::AppCommand::InstallCore(
+                vpn_cc::app::InstallTarget::ALL[index]
+            )],
+            "未安装项按 Enter 应触发下载"
+        );
+    }
+    if let Some(index) = (0..vpn_cc::app::InstallTarget::ALL.len())
+        .find(|index| app.target_installed(vpn_cc::app::InstallTarget::ALL[*index]))
+    {
+        app.list_selected = index;
+        app.toast = None;
+        let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            commands.is_empty(),
+            "已安装项按 Enter 不应重新下载"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("已安装")),
+            "已安装项按 Enter 应提示无需重新下载"
+        );
+    }
+    app.list_selected = 0;
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![vpn_cc::app::AppCommand::CheckUpdates],
+        "首次按 u 应检查最新版本"
+    );
+    app.update_state.insert(
+        vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Mihomo),
+        vpn_cc::app::UpdateState::UpToDate("v1.19.35".to_string()),
+    );
+    app.update_state.insert(
+        vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
+        vpn_cc::app::UpdateState::Newer {
+            current: "26.11.8".to_string(),
+            latest: "v26.11.9".to_string(),
+        },
+    );
+    app.list_selected = 1;
+    if app.target_installed(vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray)) {
+        let terminal = render_sized(&mut app, 120, 32);
+        assert!(
+            compact(&buffer_text(&terminal)).contains("按u更新→v26.11.9"),
+            "有新版本的已安装项选中时应提示按 u 更新"
+        );
+    }
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![vpn_cc::app::AppCommand::InstallCore(
+            vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray)
+        )],
+        "选中可更新项按 u 应触发更新下载"
+    );
+    app.list_selected = 0;
+    app.toast = None;
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(commands.is_empty(), "已是最新版本时按 u 不触发下载");
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|toast| toast.message.contains("已是最新版本")),
+        "已是最新版本时按 u 应提示已是最新"
+    );
+    app.update_state.clear();
+    app.list_selected = 3;
+    app.toast = None;
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    if app.target_installed(vpn_cc::app::InstallTarget::Geo) {
+        assert_eq!(
+            commands,
+            vec![vpn_cc::app::AppCommand::InstallCore(vpn_cc::app::InstallTarget::Geo)],
+            "已安装的 Geo 数据按 u 应直接触发重新下载"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("正在更新 Geo 数据")),
+            "Geo 更新应提示无版本号直接重新下载"
+        );
+        app.apply_background(vpn_cc::app::BackgroundResult {
+            level: vpn_cc::app::ToastLevel::Info,
+            message: String::new(),
+            refresh: false,
+            core_version: None,
+            platform_info: None,
+            mirror_probe: None,
+            install_done: false,
+            install_failed: None,
+            update_versions: Some(vec![(vpn_cc::app::InstallTarget::Geo, None)]),
+        });
+        assert_eq!(
+            app.update_state.get(&vpn_cc::app::InstallTarget::Geo),
+            Some(&vpn_cc::app::UpdateState::NoVersion),
+            "版本检查后已就绪的 Geo 应标记为无版本号（可随时按 u 更新）"
+        );
+        let terminal = render_sized(&mut app, 120, 32);
+        assert!(
+            compact(&buffer_text(&terminal)).contains("按u更新（无版本号）"),
+            "已安装 Geo 选中行应提示按 u 更新（无版本号）"
+        );
+    } else {
+        assert!(commands.is_empty(), "未安装 Geo 时按 u 不应下载");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("未安装")),
+            "未安装 Geo 按 u 应提示按 Enter 下载"
+        );
+    }
+    app.update_state.clear();
+    app.list_selected = 0;
+
+    app.install_task = Some(vpn_cc::app::InstallTask {
+        target: vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
+        percent: Some(10),
+        speed: None,
+    });
+    app.toast = None;
+    app.list_selected = 0;
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|toast| toast.message.contains("Esc 可取消下载")),
+        "未选中正在下载的项时按 Esc 应提示如何取消"
+    );
+    assert!(
+        app.install_task.is_some(),
+        "未命中下载项时 Esc 不应清掉下载任务"
+    );
+    app.list_selected = 1;
+    app.toast = None;
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(
+        app.install_task.is_some(),
+        "测试环境没有真实下载进程，Esc 取消请求不应误清任务"
+    );
+    app.install_task = None;
+    app.list_selected = 0;
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert!(commands.is_empty());
+    assert_eq!(
+        app.core_focus,
+        vpn_cc::app::CoreField::Cdn,
+        "核心列表首行上移应回到 CDN 加速面板"
+    );
+
+    app.core_focus = vpn_cc::app::CoreField::Cdn;
+    app.cdn_selected = 1;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.mirror_edit.as_ref().is_some_and(|edit| !edit.is_new && edit.index == 0),
+        "在镜像行上按 Enter 应进入编辑"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.mirror_edit.is_none(), "Esc 应取消编辑");
+
+    {
+        let terminal = render_sized(&mut app, 72, 22);
+        let compact_text = compact(&buffer_text(&terminal));
+        assert!(
+            compact_text.contains("CDN模式：●混合探索○直链优先○镜像优先"),
+            "72 列下 CDN模式行应在左右各留 1 空格后仍完整显示：{compact_text}"
+        );
+    }
+    app.cdn_selected = 0;
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert_eq!(
+        app.mirror_mode(),
+        vpn_cc::install::MirrorMode::Direct,
+        "m 应把 CDN 模式切到直链优先"
+    );
+    let terminal = render_sized(&mut app, 120, 32);
+    assert!(
+        compact(&buffer_text(&terminal)).contains("CDN模式：○混合探索●直链优先○镜像优先"),
+        "直链优先应在模式行显示为选中"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert_eq!(
+        app.mirror_mode(),
+        vpn_cc::install::MirrorMode::Mirror,
+        "再按 m 应切到镜像优先"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    assert_eq!(
+        app.mirror_mode(),
+        vpn_cc::install::MirrorMode::Mixed,
+        "第三次按 m 应回到默认的混合探索"
+    );
+    app.cdn_selected = 0;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.mirror_mode(),
+        vpn_cc::install::MirrorMode::Direct,
+        "在模式行按 Enter 应切到下一个模式"
+    );
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert!(commands.is_empty());
+    assert_eq!(
+        app.mirror_mode(),
+        vpn_cc::install::MirrorMode::Mirror,
+        "在模式行按 ←→ 也应切换模式"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+    app.cdn_selected = 1;
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert!(app.mirror_edit.as_ref().is_some_and(|edit| edit.is_new), "a 应进入追加镜像编辑");
+    for ch in "https://mirror.example.com".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.mirror_edit.is_none(), "Enter 应结束编辑");
+    assert!(
+        app.mirrors().iter().any(|item| item == "https://mirror.example.com/"),
+        "追加的镜像应规范化并保存：{:?}",
+        app.mirrors()
+    );
+    assert_eq!(app.cdn_row_count(), 1 + 6 + 1, "模式行 + 6 条镜像 + 直连");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    for ch in "ftp://bad".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.mirror_edit.is_some(), "非法镜像应保留编辑态并提示错误");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.mirror_edit.is_none(), "Esc 应取消编辑");
+    assert_eq!(app.mirrors().len(), 6, "非法镜像不应被保存");
+
+    app.cdn_selected = 1 + 3;
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.mirrors().len(), 5, "d 应删除选中的镜像");
+
+    app.cdn_selected = 1 + app.mirrors().len();
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.mirrors().len(), 5, "直连行不可删除");
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![vpn_cc::app::AppCommand::ProbeMirrors],
+        "t 应触发镜像探测"
+    );
+    app.mirror_probe.insert(
+        "https://gh-proxy.com/".to_string(),
+        vpn_cc::app::MirrorProbeState::Ok(320),
+    );
+    app.mirror_probe.insert(
+        "https://ghfast.top/".to_string(),
+        vpn_cc::app::MirrorProbeState::Failed("超时 20s".to_string()),
+    );
+    app.cdn_selected = 1;
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("✓320ms") && compact_text.contains("✗超时20s"),
+        "镜像行应显示探测结果：{compact_text}"
+    );
+
+    app.cdn_selected = 1;
+    let selected_terminal = render_sized(&mut app, 120, 32);
+    let selected_buffer = selected_terminal.backend().buffer();
+    let selected_y = (0..32u16)
+        .find(|y| compact(&row_text(&selected_terminal, *y)).contains("gh-proxy.com"))
+        .expect("未找到 gh-proxy.com 行");
+    let selected_x = (0..120u16)
+        .find(|x| selected_buffer[(*x, selected_y)].symbol() == "g")
+        .expect("未找到选中镜像名");
+    let border_cells: Vec<u16> = (29..119u16)
+        .filter(|x| selected_buffer[(*x, selected_y)].symbol() == "│")
+        .collect();
+    let inner_left = border_cells[0] + 1;
+    let inner_right = border_cells[border_cells.len() - 1] - 1;
+    assert_eq!(
+        selected_buffer[(inner_left, selected_y)].bg,
+        app.theme.highlight_bg,
+        "背景色：选中行从面板左内边界起就应铺主题选中背景色"
+    );
+    assert_eq!(
+        selected_buffer[(inner_right, selected_y)].bg,
+        app.theme.highlight_bg,
+        "背景色：选中行背景应铺满整行直到面板右内边界（不是只铺到最后一个文字）"
+    );
+    assert_eq!(
+        selected_buffer[(selected_x, selected_y)].bg,
+        app.theme.highlight_bg,
+        "背景色：第一列为主题选中背景色"
+    );
+    assert_eq!(
+        selected_buffer[(selected_x, selected_y)].fg,
+        app.theme.fg,
+        "前景色：选中行的下载线路文字应为默认前景色而不是强调色"
+    );
+    let other_y = (0..32u16)
+        .find(|y| compact(&row_text(&selected_terminal, *y)).contains("ghfast.top"))
+        .expect("未找到 ghfast.top 行");
+    let other_x = (0..120u16)
+        .find(|x| selected_buffer[(*x, other_y)].symbol() == "g")
+        .expect("未找到未选中镜像名");
+    assert_eq!(
+        selected_buffer[(other_x, other_y)].bg,
+        app.theme.surface,
+        "未选中的镜像行保持透明面板底色"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proxy_port_cell_edits_right_aligned_and_saves() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-port-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Core;
+
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("代理端口7890"),
+        "运行状态网格应显示代理端口且只显示端口号：{compact_text}"
+    );
+
+    let (port_label_x, port_label_y) = locate(&terminal, "代理端口").expect("未找到代理端口标签");
+    let digit_x = (port_label_x..port_label_x + 30)
+        .find(|x| terminal.backend().buffer()[(*x, port_label_y)].symbol() == "7")
+        .expect("未找到端口号");
+    assert_eq!(
+        terminal.backend().buffer()[(digit_x + 4, port_label_y)].symbol(),
+        " ",
+        "信息格数值与右边框之间只留 1 个空格"
+    );
+    assert_eq!(
+        terminal.backend().buffer()[(digit_x + 5, port_label_y)].symbol(),
+        "│",
+        "端口号后 1 个空格即为信息格右边框"
+    );
+
+    app.core_focus = vpn_cc::app::CoreField::Port;
+    let terminal = render_sized(&mut app, 120, 32);
+    let (port_x, port_y) = locate(&terminal, "代理端口").expect("未找到代理端口标签");
+    assert_eq!(
+        terminal.backend().buffer()[(port_x - 2, port_y)].fg,
+        app.theme.accent,
+        "聚焦代理端口时该信息格边框应为强调色"
+    );
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(commands.is_empty(), "Enter 只进入编辑态");
+    assert!(app.port_editing, "Enter 应进入代理端口编辑态");
+    assert_eq!(app.port_input, "7890");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for ch in "8080".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(app.port_input, "8080", "代理端口只接受数字");
+
+    let mut terminal = render_sized(&mut app, 120, 32);
+    let (caret_x, caret_y) = locate(&terminal, "▏").expect("未找到编辑光标符");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(caret_x, caret_y)].symbol(), "▏");
+    assert_eq!(buffer[(caret_x + 1, caret_y)].symbol(), " ", "光标后应留 1 列空白");
+    let right_border = ((caret_x + 2)..(caret_x + 8))
+        .find(|x| buffer[(*x, caret_y)].symbol() == "│")
+        .expect("未找到信息格右边框");
+    assert_eq!(
+        right_border,
+        caret_x + 2,
+        "值与右侧边框之间只留 1 个空格（边框距光标 {right_border} 列）"
+    );
+    let (label_x, _) = locate(&terminal, "代理端口").expect("未找到代理端口标签");
+    let between: String = ((label_x + 8)..(caret_x - 4))
+        .map(|x| buffer[(x, caret_y)].symbol().to_string())
+        .collect();
+    assert!(
+        between.trim().is_empty(),
+        "端口号前方应为填充空白（右对齐）：[{between}]"
+    );
+    let cursor = terminal
+        .backend_mut()
+        .get_cursor_position()
+        .expect("读取光标位置");
+    assert_eq!((cursor.x, cursor.y), (caret_x, caret_y), "终端光标应停在 ▏ 上");
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![vpn_cc::app::AppCommand::SetProxyPort(8080)],
+        "Enter 应提交新端口"
+    );
+    assert!(!app.port_editing);
+    app.execute(commands[0].clone()).expect("执行命令");
+    assert_eq!(
+        vpn_cc::store::lock_store(&app.store).settings().mixed_port,
+        8080,
+        "新端口应写入设置"
+    );
+    assert_eq!(app.status.mixed_port, 8080, "状态应刷新为新端口");
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(commands.is_empty(), "非法端口不应提交");
+    assert!(
+        app.toast.as_ref().is_some_and(|toast| toast.level == vpn_cc::app::ToastLevel::Error),
+        "非法端口应弹出错误提示"
+    );
+    assert_eq!(
+        vpn_cc::store::lock_store(&app.store).settings().mixed_port,
+        8080,
+        "非法端口不应写入设置"
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.port_editing, "Esc 应取消编辑");
+
+    app.core_focus = vpn_cc::app::CoreField::Dir;
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(commands.is_empty() && app.core_dir_editing, "Enter 进入存放目录编辑");
+    app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for ch in "/data/vpn-cores".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![vpn_cc::app::AppCommand::SetCoreDir("/data/vpn-cores".to_string())],
+        "绝对路径应原样提交"
+    );
+    // 不执行 SetCoreDir：它会改写进程级核心目录并落盘 config/.env，影响同进程其他测试
+    assert_eq!(
+        vpn_cc::paths::normalize_core_dir("/data/vpn-cores"),
+        "/data/vpn-cores"
+    );
+    assert_eq!(
+        vpn_cc::paths::resolve_core_dir(
+            std::path::Path::new("/opt/vpn-cc"),
+            Some("/data/vpn-cores")
+        ),
+        std::path::PathBuf::from("/data/vpn-cores"),
+        "绝对路径应被识别为绝对目录"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

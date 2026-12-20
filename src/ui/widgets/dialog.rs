@@ -1,0 +1,135 @@
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::Frame;
+
+use crate::app::{App, ConfirmAction};
+use crate::ui::layout::{display_width, is_wide_char};
+
+const MIN_INNER_WIDTH: usize = 40;
+const MAX_INNER_WIDTH: u16 = 56;
+const HORIZONTAL_MARGIN: u16 = 4;
+const MIN_LAYOUT_WIDTH: usize = 24;
+const MIN_LAYOUT_HEIGHT: u16 = 8;
+const ACTION_GAP: &str = "     ";
+
+struct ConfirmCopy {
+    title: &'static str,
+    question: &'static str,
+    note: &'static str,
+    confirm: &'static str,
+}
+
+fn copy_of(action: ConfirmAction) -> ConfirmCopy {
+    match action {
+        ConfirmAction::StopCore => ConfirmCopy {
+            title: "停止核心",
+            question: "确认停止本地代理服务？",
+            note: "系统代理将恢复为接管前的设置，正在进行的连接会中断。",
+            confirm: "确认停止",
+        },
+        ConfirmAction::ResetRules => ConfirmCopy {
+            title: "恢复默认规则",
+            question: "确认恢复内置默认规则？",
+            note: "当前自定义的分流规则将被丢弃，且无法自动恢复。",
+            confirm: "确认恢复",
+        },
+    }
+}
+
+fn wrap_lines(text: &str, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let mut lines = 1usize;
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let cell = if is_wide_char(ch) { 2 } else { 1 };
+        if used + cell > width {
+            lines += 1;
+            used = cell;
+        } else {
+            used += cell;
+        }
+    }
+    lines
+}
+
+fn confirm_label(copy: &ConfirmCopy) -> String {
+    format!("{} [Y/Enter]", copy.confirm)
+}
+
+const CANCEL_LABEL: &str = "取消 [N/Esc]";
+
+pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(action) = app.confirm else {
+        return;
+    };
+    let theme = app.theme;
+    let copy = copy_of(action);
+
+    let confirm = confirm_label(&copy);
+    let actions_width =
+        display_width(&confirm) + display_width(ACTION_GAP) + display_width(CANCEL_LABEL);
+    let needed = display_width(copy.question)
+        .max(display_width(copy.note))
+        .max(actions_width)
+        .max(MIN_INNER_WIDTH);
+    let max_inner = area
+        .width
+        .saturating_sub(HORIZONTAL_MARGIN)
+        .min(MAX_INNER_WIDTH) as usize;
+    if max_inner < MIN_LAYOUT_WIDTH || area.height < MIN_LAYOUT_HEIGHT {
+        return;
+    }
+    let inner_width = needed.min(max_inner);
+    let question_lines = wrap_lines(copy.question, inner_width);
+    let note_lines = wrap_lines(copy.note, inner_width);
+    let content_height = question_lines + 1 + note_lines + 1 + 1;
+    let popup = Rect {
+        x: area.x + (area.width - (inner_width as u16 + 4)) / 2,
+        y: area.y + (area.height.saturating_sub(content_height as u16 + 2)) / 2,
+        width: inner_width as u16 + 4,
+        height: content_height as u16 + 2,
+    };
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(theme.overlay_style())
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            format!(" {} ", copy.title),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let lines = vec![
+        Line::from(Span::styled(
+            copy.question,
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            copy.note,
+            Style::default().fg(theme.muted),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(
+                confirm,
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(ACTION_GAP),
+            Span::styled(CANCEL_LABEL, Style::default().fg(theme.muted)),
+        ])
+        .alignment(Alignment::Center),
+    ];
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: true });
+    frame.render_widget(paragraph, popup);
+}

@@ -1,0 +1,109 @@
+use std::fs;
+
+use vpn_cc::config::ProxyMode;
+use vpn_cc::store::Store;
+use vpn_cc::subscription::parse_subscription;
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-test-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("创建临时目录");
+    dir
+}
+
+#[test]
+fn defaults_and_persistence_round_trip() {
+    let dir = temp_dir("store");
+    let mut store = Store::load(None, Some(&dir)).expect("加载默认设置");
+    assert_eq!(store.settings().mixed_port, 7890);
+    assert_eq!(store.settings().proxy_mode, ProxyMode::Global);
+    assert_eq!(store.settings().refresh_minutes, 30, "默认刷新周期应为 30 分钟");
+    assert_eq!(store.settings().rules.len(), 13);
+
+    let result = parse_subscription(
+        "trojan://pass@tr.example.com:443#NodeA\ntrojan://pass@tr2.example.com:443#NodeB",
+    )
+    .expect("解析订阅");
+    store
+        .set_subscription("https://example.com/sub?token=secret", &result)
+        .expect("保存订阅");
+    store.set_selected_node("NodeB").expect("切换节点");
+    store.set_proxy_mode(ProxyMode::Rule).expect("切换模式");
+    store
+        .set_rules(&["domain-suffix,example.com,proxy".to_string()])
+        .expect("保存规则");
+
+    let summary = store.summary();
+    assert_eq!(summary.origin.as_deref(), Some("https://example.com"));
+    let reloaded = Store::load(None, Some(&dir)).expect("重新加载");
+    assert_eq!(reloaded.settings().selected_node, "NodeB");
+    assert_eq!(reloaded.settings().proxy_mode, ProxyMode::Rule);
+    assert_eq!(reloaded.settings().rules, vec!["DOMAIN-SUFFIX,example.com,PROXY"]);
+    assert_eq!(reloaded.settings().proxies.len(), 2);
+    assert!(dir.join("settings.json").is_file());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrates_legacy_settings_and_rejects_corrupt_file() {
+    let root = temp_dir("legacy-root");
+    let external = temp_dir("legacy-external");
+    fs::create_dir_all(root.join("data")).expect("创建旧目录");
+    fs::write(
+        root.join("data").join("settings.json"),
+        r#"{"subscriptionUrl":"https://example.com/sub","proxies":[],"rules":["MATCH,PROXY"]}"#,
+    )
+    .expect("写入旧设置");
+    let store = Store::load(Some(&root), Some(&external)).expect("迁移旧设置");
+    assert_eq!(store.settings().subscription_url, "https://example.com/sub");
+    assert_eq!(store.settings().rules, vec!["MATCH,PROXY"]);
+    assert!(external.join("settings.json").is_file());
+
+    let corrupt = temp_dir("corrupt");
+    fs::write(corrupt.join("settings.json"), "{not json").expect("写入损坏设置");
+    assert!(Store::load(None, Some(&corrupt)).is_err());
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&external);
+    let _ = fs::remove_dir_all(&corrupt);
+}
+
+#[test]
+fn migrates_legacy_refresh_minutes_default() {
+    let dir_old_default = temp_dir("refresh-v1-60");
+    fs::write(
+        dir_old_default.join("settings.json"),
+        r#"{"version":1,"refreshMinutes":60}"#,
+    )
+    .expect("写入旧版本设置");
+    let store = Store::load(None, Some(&dir_old_default)).expect("加载旧版本设置");
+    assert_eq!(
+        store.settings().refresh_minutes,
+        30,
+        "v1 的默认 60 分钟应迁移为新的默认 30 分钟"
+    );
+    assert_eq!(store.settings().version, 2, "迁移后应写入新版本号");
+    let persisted = fs::read_to_string(dir_old_default.join("settings.json")).expect("读回设置");
+    assert!(
+        persisted.contains("\"refreshMinutes\": 30") || persisted.contains("\"refreshMinutes\":30"),
+        "迁移结果应落盘：{persisted}"
+    );
+    let reloaded = Store::load(None, Some(&dir_old_default)).expect("重新加载");
+    assert_eq!(reloaded.settings().refresh_minutes, 30);
+
+    let dir_custom = temp_dir("refresh-v1-15");
+    fs::write(
+        dir_custom.join("settings.json"),
+        r#"{"version":1,"refreshMinutes":15}"#,
+    )
+    .expect("写入旧版本设置");
+    let custom = Store::load(None, Some(&dir_custom)).expect("加载旧版本设置");
+    assert_eq!(
+        custom.settings().refresh_minutes,
+        15,
+        "用户已选的非默认值不应被迁移覆盖"
+    );
+
+    let _ = fs::remove_dir_all(&dir_old_default);
+    let _ = fs::remove_dir_all(&dir_custom);
+}
