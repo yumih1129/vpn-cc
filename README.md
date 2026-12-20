@@ -90,7 +90,7 @@ bin/   core/   config/.env   data/runtime/
 | 代理节点 | `/` 搜索、`Enter` 切换出口、`t` 测速、`a` 全部测速、`p` 协议、`o` 排序、`f` 状态、`c` 清除筛选 |
 | 连接监控 | `r` 刷新、`s` 启停核心 |
 | 订阅管理 | `←→` / `Enter` 切换代理模式与刷新周期（15 / 30 / 60 分钟）、`Enter` 编辑订阅地址或分流规则、`Ctrl+S` 保存规则、`x` 恢复默认规则 |
-| 核心管理 | `←→` 切换核心类型、`Enter` 编辑目录 / 端口、`s` 启停核心；「CDN 加速」中 `a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」中 `Enter` 下载 / 更新、`u` 检查更新、`Esc` 取消下载 |
+| 核心管理 | `←→` 切换核心类型、`Enter` 编辑目录 / 端口、`s` 启停核心；「CDN 加速」中 `a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」中 `Enter` 下载未安装项（已安装时提示按 `u` 更新）、`u` 检查更新并按提示更新、`Esc` 取消下载 |
 
 窗口最小 72×22，过小时会提示放大；每个视图底部都有当前可用按键提示。
 
@@ -154,6 +154,34 @@ bin/                 预留目录
 
 ## 安装与打包
 
+### 下载即用（Release）
+
+在 Releases 页面按系统选择对应文件：
+
+| 你的系统 | 下载文件 |
+| --- | --- |
+| macOS（Apple Silicon） | `vpn-cc-0.2.0-macos-arm64` |
+| Linux x64 | `vpn-cc-0.2.0-linux-x64` |
+| Windows x64 | `vpn-cc-0.2.0-windows-x64.exe` |
+
+文件名格式为 `vpn-cc-<版本>-<平台>-<架构>`：版本号同 `Cargo.toml`，架构为 `arm64` / `x64`。
+
+下载后免安装：macOS / Linux 加执行权限即可运行，Windows 保持 `vpn-cc.exe` 原名直接运行；建议先改回默认名，与下文命令一致：
+
+```bash
+chmod +x vpn-cc-0.2.0-macos-arm64        # macOS / Linux
+mv vpn-cc-0.2.0-macos-arm64 vpn-cc
+./vpn-cc
+```
+
+- 保持默认名（`vpn-cc` / `vpn-cc.exe`）：命令名固定，`vpn-cc cli remove` 能正常移除已注册的链接。
+- 直接用带后缀的名字：功能相同（`--version` 仍显示 `vpn-cc 0.2.0`，界面与数据目录不变），差异有三：
+  - `--help` 的 `Usage:` 行显示实际文件名，而非 `vpn-cc`；
+  - Windows 的 `cli install` 按 exe 文件名注册命令，之后需输入完整文件名；
+  - Unix 的 `cli install` 仍生成 `vpn-cc` 命令，但 `cli remove` 暂不会移除该链接，需手动删除（如 `rm ~/.local/bin/vpn-cc`）。
+
+### 从源码构建
+
 需要 Rust 1.80 及以上（`rust-toolchain.toml` 指定 stable）。产物落在 `build/`，由 `.cargo/config.toml` 指定。
 
 ```bash
@@ -163,14 +191,27 @@ bash scripts/package-linux.sh    # Linux  → dist/vpn-cc
 scripts\package.ps1              # Windows → dist\vpn-cc.exe（scripts\package.cmd 等价）
 ```
 
-再加一步，让任何目录都能直接敲 `vpn-cc`：
+打包脚本默认输出 `vpn-cc`（Windows 为 `vpn-cc.exe`）；也可传入输出名直接得到 Release 附件名（Windows 自动补 `.exe`）：
+
+```bash
+bash scripts/package-mac.sh vpn-cc-0.2.0-macos-arm64
+bash scripts/package-linux.sh vpn-cc-0.2.0-linux-x64
+.\scripts\package.ps1 -Name vpn-cc-0.2.0-windows-x64
+scripts\package.cmd vpn-cc-0.2.0-windows-x64
+```
+
+上传到 Release 时即用上述附件名；也可用 `gh release upload v0.2.0 dist/vpn-cc#vpn-cc-0.2.0-macos-arm64` 上传时改名。
+
+### 注册命令行命令
+
+想让任何目录都能直接敲 `vpn-cc`：
 
 ```bash
 ./dist/vpn-cc cli install        # Unix：在 PATH 建符号链接
 .\dist\vpn-cc.exe cli install    # Windows：写入用户 PATH
 ```
 
-开发构建（`build/` 下）不可注册；`cli remove` 只撤销自己写入的项。
+开发构建（`build/` 下）不可注册；`cli remove` 只撤销自己写入的项（指向改名文件的链接除外，见上）。
 
 ## 注意事项
 

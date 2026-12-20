@@ -4,6 +4,27 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
+usage() {
+  echo "usage: bash scripts/package-linux.sh [output-name]"
+  echo "  output-name defaults to vpn-cc; written to dist/<output-name>"
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+esac
+
+name="${1:-vpn-cc}"
+case "$name" in
+  ""|*/*|.|..)
+    echo "invalid output name: '${name}' (expected a plain file name)" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
+
 if pgrep -x vpn-cc >/dev/null 2>&1 || pgrep -x vpn >/dev/null 2>&1; then
   echo "vpn-cc is running; exit the TUI before packaging." >&2
   exit 1
@@ -19,13 +40,14 @@ if [ ! -f "$exe" ]; then
   echo "build artifact not found: $exe" >&2
   exit 1
 fi
-cp -f "$exe" "$dist/vpn-cc"
+target="$dist/$name"
+cp -f "$exe" "$target"
 
 if [ -f "$dist/vpn" ]; then
   rm -f "$dist/vpn"
 fi
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-echo "packaged single executable: $dist/vpn-cc"
+echo "packaged single executable: $target"
 echo "version: ${version:-unknown}, author: Yumih"
 echo "first run initializes empty bin/, config/ and data/ next to the exe"

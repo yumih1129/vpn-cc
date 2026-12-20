@@ -3,6 +3,37 @@ setlocal
 
 cd /d "%~dp0.."
 
+set "NAME=vpn-cc"
+if not "%~1"=="" set "NAME=%~1"
+
+if /I "%~1"=="-h" (
+    echo usage: scripts\package.cmd [output-name]
+    echo   output-name defaults to vpn-cc; written to dist\output-name.exe
+    exit /b 0
+)
+if "%~1"=="--help" (
+    echo usage: scripts\package.cmd [output-name]
+    echo   output-name defaults to vpn-cc; written to dist\output-name.exe
+    exit /b 0
+)
+if /I not "%NAME%"=="%NAME:\=%" (
+    echo invalid output name: %NAME%
+    exit /b 1
+)
+if /I not "%NAME%"=="%NAME:/=%" (
+    echo invalid output name: %NAME%
+    exit /b 1
+)
+if "%NAME%"=="." (
+    echo invalid output name: %NAME%
+    exit /b 1
+)
+if "%NAME%"==".." (
+    echo invalid output name: %NAME%
+    exit /b 1
+)
+if /I not "%NAME:~-4%"==".exe" set "NAME=%NAME%.exe"
+
 tasklist /FI "IMAGENAME eq vpn-cc.exe" 2>nul | findstr /I /C:"vpn-cc.exe" >nul
 if %errorlevel% equ 0 (
     echo vpn-cc.exe is running; exit the TUI before packaging.
@@ -26,9 +57,9 @@ if not exist build\release\vpn-cc.exe (
     echo build artifact not found: build\release\vpn-cc.exe
     exit /b 1
 )
-copy /Y build\release\vpn-cc.exe dist\vpn-cc.exe >nul
+copy /Y build\release\vpn-cc.exe "dist\%NAME%" >nul
 
 if exist dist\vpn.exe del /f dist\vpn.exe
 
-echo packaged single executable: %cd%\dist\vpn-cc.exe
+echo packaged single executable: %cd%\dist\%NAME%
 echo first run initializes empty bin/, config/ and data/ next to the exe

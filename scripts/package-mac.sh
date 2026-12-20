@@ -4,6 +4,27 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
+usage() {
+  echo "usage: bash scripts/package-mac.sh [output-name]"
+  echo "  output-name defaults to vpn-cc; written to dist/<output-name>"
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+esac
+
+name="${1:-vpn-cc}"
+case "$name" in
+  ""|*/*|.|..)
+    echo "invalid output name: '${name}' (expected a plain file name)" >&2
+    usage >&2
+    exit 1
+    ;;
+esac
+
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "package-mac.sh runs on macOS only (current: $(uname -s))" >&2
   exit 1
@@ -43,7 +64,7 @@ if [ ! -f "$exe" ]; then
   exit 1
 fi
 
-target="$dist/vpn-cc"
+target="$dist/$name"
 cp -f "$exe" "$target"
 chmod 755 "$target"
 
