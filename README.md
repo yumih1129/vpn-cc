@@ -36,7 +36,7 @@
 
 1. **装核心** —— `vpn-cc core install`，或在界面「5 核心管理」选中后按 `Enter`
 2. **导订阅** —— `vpn-cc subscription import <订阅地址>`，或在界面「4 订阅管理」填写地址
-3. **开代理** —— `vpn-cc start`，或在界面按 `s`
+3. **开代理** —— `vpn-cc start`（后台：`vpn-cc start --daemon`），或在界面按 `s`
 
 首次运行会在可执行文件同级建好空骨架：
 
@@ -101,8 +101,9 @@ bin/   core/   config/.env   data/runtime/
 | 命令 | 说明 |
 | --- | --- |
 | `vpn-cc` / `vpn-cc tui` | 打开界面 |
-| `vpn-cc start` / `stop` | 启动核心并常驻（`Ctrl+C` 停止并还原）/ 停止核心 |
-| `vpn-cc status` | 运行状态总览 |
+| `vpn-cc start [--daemon]` | 启动核心并常驻：默认前台（`Ctrl+C` 停止并还原），`--daemon`（`-d`）转后台守护 |
+| `vpn-cc stop` | 停止核心并还原系统代理（前台 / 后台托管均可） |
+| `vpn-cc status` | 运行状态总览（含运行方式：前台 / 后台守护） |
 | `vpn-cc connections`（别名 `conn`） | 活动连接 |
 | `vpn-cc logs` | 运行日志 |
 | `vpn-cc subscription`（别名 `sub`） | `import <地址>` 导入、`refresh` 刷新、`show` 摘要 |
@@ -127,6 +128,20 @@ vpn-cc cli install
 ```
 
 完整说明见 `vpn-cc --help` 与 `vpn-cc <分组> --help`。
+
+### 后台运行
+
+```bash
+vpn-cc start --daemon   # 分离出守护进程后立即返回，关闭终端不退出
+vpn-cc status           # 运行方式：后台守护（PID、日志路径）
+vpn-cc stop             # 通知守护进程停止核心并还原系统代理
+```
+
+- 守护进程日志：`data/logs/daemon.log`，运行信息：`data/runtime/daemon.json`
+- 同一数据目录只允许一个后台守护；已在运行时 `start --daemon` 会直接提示 PID
+- 后台运行时仍可打开界面查看：启动即以当前核心状态、节点、连接、速率与最新日志初始化；退出界面仅关闭界面，不停止代理
+- 后台运行期间修改配置（模式、规则、订阅）由守护进程自动重载核心
+- 仅本机守护：不注册系统服务，注销或关机后结束，下次启动自动还原系统代理
 
 ## 目录与配置
 
@@ -216,7 +231,8 @@ scripts\package.cmd vpn-cc-0.2.1-windows-x64
 ## 注意事项
 
 - 界面不会自动启动核心：按 `s`，或执行 `vpn-cc start`。
-- 退出即停：`q` 或 `Ctrl+C` 会停止核心并还原系统代理。
+- 退出即停：`q` 或 `Ctrl+C` 会停止核心并还原系统代理；核心由后台守护托管时退出界面不会停止核心，需 `vpn-cc stop`。
+- 后台守护运行期间修改模式 / 规则 / 订阅由守护进程自动重载核心，无需手动重启。
 - 切换核心类型、修改核心目录、修改端口前先停止核心；新端口在下次启动生效。
 - 规则代理依赖 Geo 数据，首次在后台自动下载；缺失时对应的 `GEOSITE` / `GEOIP` 规则临时不生效。
 - xray 无控制接口：切换节点与修改规则会重启核心，连接列表只覆盖最近 60 秒。

@@ -185,7 +185,7 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]),
         Line::from(vec![
-            Span::styled(" 代理入口：", Style::default().fg(theme.muted)),
+            Span::styled(" 本机代理：", Style::default().fg(theme.muted)),
             Span::styled(
                 status.proxy_address.clone(),
                 Style::default().fg(theme.fg),

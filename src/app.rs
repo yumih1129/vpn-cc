@@ -446,7 +446,14 @@ impl App {
         self.refresh_local();
         self.refresh_lan(true);
         self.sync_texts();
-        self.logs = self.core.logs().into_iter().collect();
+        self.logs = if self.core.external_running() {
+            self.core
+                .tail_log_file(MAX_LOG_LINES)
+                .into_iter()
+                .collect()
+        } else {
+            self.core.logs().into_iter().collect()
+        };
     }
 
     pub fn refresh_local(&mut self) {
@@ -482,7 +489,10 @@ impl App {
             self.push_toast(result.level, result.message);
         }
         if let Some(version) = result.core_version {
-            self.core_version = version;
+            self.core_version = version.clone();
+            if !version.is_empty() && self.status.running {
+                self.status.version = version;
+            }
         }
         if let Some(info) = result.platform_info {
             self.platform_info = info;
@@ -775,6 +785,7 @@ impl App {
     }
 
     fn toggle_core_commands(&mut self) -> Vec<AppCommand> {
+        self.status = self.core.status();
         match self.status.state {
             CoreState::Running | CoreState::Starting => {
                 self.confirm = Some(ConfirmAction::StopCore);

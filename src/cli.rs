@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use crate::config::ProxyMode;
 use crate::core::{geo, CoreKind, CoreOptions, CoreState, MihomoCore};
+use crate::daemon;
 use crate::error::{AppError, AppResult};
 use crate::install::MirrorMode;
 use crate::paths;
@@ -38,7 +39,14 @@ pub enum Command {
     /// 启动 TUI 界面
     Tui,
     /// 启动核心并常驻，Ctrl+C 停止并恢复系统代理
-    Start,
+    Start {
+        /// 后台运行：分离出守护进程后立即返回，关闭终端不退出
+        #[arg(long, short = 'd')]
+        daemon: bool,
+    },
+    /// 内部：后台守护进程入口
+    #[command(name = "__serve", hide = true)]
+    Serve,
     /// 停止核心并恢复系统代理
     Stop,
     /// 查看运行状态总览
@@ -301,6 +309,226 @@ async fn ensure_geo_after_start(
     Ok(())
 }
 
+pub(crate) async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let terminate = signal(SignalKind::terminate());
+        let hangup = signal(SignalKind::hangup());
+        let interrupt = signal(SignalKind::interrupt());
+        if let (Ok(mut terminate), Ok(mut hangup), Ok(mut interrupt)) =
+            (terminate, hangup, interrupt)
+        {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> AppResult<()> {
+    let owner = std::process::id();
+    let stop = shutdown_signal();
+    tokio::pin!(stop);
+    let geo = ensure_geo_after_start(core, store);
+    tokio::pin!(geo);
+    let mut geo_pending = true;
+    loop {
+        tokio::select! {
+            _ = &mut stop => return Ok(()),
+            result = &mut geo, if geo_pending => {
+                geo_pending = false;
+                if let Err(error) = result {
+                    eprintln!("{}", error.message);
+                    let _ = core.stop().await;
+                    return Err(error);
+                }
+            }
+            _ = tokio::time::sleep(daemon::CONTROL_POLL) => {
+                if daemon::take_request(&paths::stop_request_path(), owner) {
+                    return Ok(());
+                }
+                if daemon::take_request(&paths::reload_request_path(), owner) {
+                    if let Err(error) = core.restart().await {
+                        eprintln!("重载失败：{}", error.message);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn serve_daemon(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResult<()> {
+    let lock = daemon::DaemonLock::acquire(&paths::daemon_lock_path())?;
+    let owner = std::process::id();
+    let info_path = paths::daemon_path();
+    let base = daemon::DaemonInfo {
+        pid: owner,
+        started_at: crate::store::now_iso(),
+        core_pid: None,
+        log_path: paths::daemon_log_path().display().to_string(),
+    };
+    daemon::write_info(&info_path, &base)?;
+    let outcome = async {
+        core.set_host_mode(crate::core::HOST_MODE_DAEMON);
+        core.start().await?;
+        let started = daemon::DaemonInfo {
+            core_pid: core.status().pid,
+            ..base.clone()
+        };
+        daemon::write_info(&info_path, &started)?;
+        serve_control(core.clone(), store, owner).await;
+        core.stop().await
+    }
+    .await;
+    daemon::clear_info(&info_path, owner);
+    daemon::clear_request(&paths::stop_request_path());
+    daemon::clear_request(&paths::reload_request_path());
+    drop(lock);
+    outcome
+}
+
+async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u32) {
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    let geo = ensure_geo_after_start(&core, &store);
+    tokio::pin!(geo);
+    let mut geo_pending = true;
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => return,
+            result = &mut geo, if geo_pending => {
+                geo_pending = false;
+                match result {
+                    Ok(()) => sync_daemon_core_pid(&core),
+                    Err(error) => eprintln!("[daemon] Geo 数据准备失败：{}", error.message),
+                }
+            }
+            _ = tokio::time::sleep(daemon::CONTROL_POLL) => {
+                if daemon::take_request(&paths::stop_request_path(), owner) {
+                    return;
+                }
+                if daemon::take_request(&paths::reload_request_path(), owner) {
+                    match core.restart().await {
+                        Ok(()) => sync_daemon_core_pid(&core),
+                        Err(error) => eprintln!("[daemon] 重载失败：{}", error.message),
+                    }
+                }
+                if core.status().state == CoreState::Stopped {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn sync_daemon_core_pid(core: &MihomoCore) {
+    let path = paths::daemon_path();
+    let Some(mut info) = daemon::read_info(&path) else {
+        return;
+    };
+    if info.pid != std::process::id() {
+        return;
+    }
+    info.core_pid = core.status().pid;
+    let _ = daemon::write_info(&path, &info);
+}
+
+async fn start_background(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+    core_path: &Option<PathBuf>,
+    json: bool,
+) -> AppResult<()> {
+    if let Some(info) = daemon::live_info(&paths::daemon_path()) {
+        if json {
+            print_json(&json!({
+                "ok": true,
+                "alreadyRunning": true,
+                "runMode": "daemon",
+                "hostPid": info.pid,
+                "corePid": info.core_pid,
+                "logPath": info.log_path,
+            }));
+        } else {
+            println!(
+                "后台守护进程已在运行（PID {}，核心 PID {}）",
+                info.pid,
+                info.core_pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "—".to_string())
+            );
+            println!("日志：{}", info.log_path);
+        }
+        return Ok(());
+    }
+    if core.is_running() {
+        let status = core.status();
+        if json {
+            print_json(&json!({
+                "ok": true,
+                "alreadyRunning": true,
+                "runMode": "foreground",
+                "corePid": status.pid,
+            }));
+        } else {
+            println!(
+                "核心已在其他 vpn-cc 进程中运行（PID {}）；如需后台运行请先执行 vpn-cc stop",
+                status
+                    .pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "—".to_string())
+            );
+        }
+        return Ok(());
+    }
+    let mut extra_args: Vec<String> = Vec::new();
+    if let Some(path) = core_path {
+        extra_args.push("--core-path".to_string());
+        extra_args.push(path.display().to_string());
+    }
+    let log_path = paths::daemon_log_path();
+    let child = daemon::spawn_detached(&extra_args, &log_path)?;
+    let ready = daemon::wait_ready(&paths::daemon_path(), child, daemon::START_TIMEOUT).await;
+    let port = { lock_store(store).settings().mixed_port };
+    let address = format!("127.0.0.1:{port}");
+    match ready {
+        Some(info) => {
+            if json {
+                print_json(&json!({
+                    "ok": true,
+                    "runMode": "daemon",
+                    "hostPid": info.pid,
+                    "corePid": info.core_pid,
+                    "proxyAddress": address,
+                    "logPath": info.log_path,
+                }));
+            } else {
+                println!(
+                    "已在后台启动（守护进程 PID {}，核心 PID {}）",
+                    info.pid,
+                    info.core_pid
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_else(|| "—".to_string())
+                );
+                println!("本地代理解析：{address}");
+                println!("日志：{}", info.log_path);
+                println!("停止：vpn-cc stop");
+            }
+            Ok(())
+        }
+        None => Err(AppError::internal(format!(
+            "后台守护进程未在 {} 秒内就绪，请查看日志：{}",
+            daemon::START_TIMEOUT.as_secs(),
+            log_path.display()
+        ))),
+    }
+}
+
 fn install_kinds(values: &[String]) -> AppResult<Vec<CoreKind>> {
     if values.is_empty() {
         return Ok(CoreKind::ALL.to_vec());
@@ -435,7 +663,11 @@ pub async fn run(cli: Cli) -> AppResult<()> {
 
     match cli.command.unwrap_or(Command::Tui) {
         Command::Tui => ui::run_tui(core, store).await,
-        Command::Start => {
+        Command::Start { daemon: background } => {
+            if background {
+                return start_background(&core, &store, &cli.core_path, json).await;
+            }
+            core.set_host_mode(crate::core::HOST_MODE_START);
             core.start().await?;
             let status = core.status();
             let pid = status.pid;
@@ -449,19 +681,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             if let Some(hint) = rule_mode_hint(&store) {
                 println!("提示：{hint}");
             }
-            let stop = tokio::signal::ctrl_c();
-            tokio::pin!(stop);
-            tokio::select! {
-                _ = &mut stop => {}
-                result = ensure_geo_after_start(&core, &store) => {
-                    if let Err(error) = result {
-                        eprintln!("{}", error.message);
-                        core.stop().await?;
-                        return Err(error);
-                    }
-                    let _ = stop.await;
-                }
-            }
+            wait_foreground(&core, &store).await?;
             core.stop().await?;
             if json {
                 print_json(&json!({
@@ -475,6 +695,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             }
             Ok(())
         }
+        Command::Serve => serve_daemon(core, store).await,
         Command::Stop => {
             core.stop().await?;
             if json {
@@ -486,6 +707,14 @@ pub async fn run(cli: Cli) -> AppResult<()> {
         }
         Command::Status => {
             let status = core.status();
+            let daemon = daemon::live_info(&paths::daemon_path());
+            let run_mode = if daemon.is_some() {
+                "daemon"
+            } else if status.running {
+                "foreground"
+            } else {
+                "stopped"
+            };
             let nodes = core.list_nodes().await;
             let summary = {
                 let store = lock_store(&store);
@@ -520,6 +749,9 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "hint": hint,
                     },
                     "systemProxy": { "enabled": status.system_proxy.enabled },
+                    "runMode": run_mode,
+                    "hostPid": daemon.as_ref().map(|info| info.pid),
+                    "daemonLog": daemon.as_ref().map(|info| info.log_path.clone()),
                     "subscription": {
                         "origin": summary.origin,
                         "nodes": nodes.len(),
@@ -540,6 +772,15 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     .map(|pid| pid.to_string())
                     .unwrap_or_else(|| "—".to_string())
             );
+            let run_mode_text = match &daemon {
+                Some(info) => format!(
+                    "后台守护（PID {}，日志 {}）",
+                    info.pid, info.log_path
+                ),
+                None if status.running => "前台运行".to_string(),
+                None => "未运行".to_string(),
+            };
+            println!("运行方式：{run_mode_text}");
             println!("本地代理解析：{}", status.proxy_address);
             println!("数据目录：{}", paths::data_directory().display());
             println!("核心类型：{}", kind.label());

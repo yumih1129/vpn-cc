@@ -26,8 +26,8 @@ use crate::paths;
 use crate::redact::{redact, truncate_chars};
 use crate::store::{lock_store, now_iso, Store};
 use crate::system_proxy::{
-    process_is_running, process_matches, terminate_process, Platform, SystemProxyManager,
-    SystemProxyStatus,
+    process_is_running, process_matches, process_name, terminate_process, Platform,
+    SystemProxyManager, SystemProxyStatus,
 };
 
 use api::Controller;
@@ -134,10 +134,17 @@ struct Session {
     pid: u32,
     #[serde(default)]
     owner_pid: u32,
+    #[serde(default)]
+    mode: String,
     controller_port: u16,
     secret: String,
     mixed_port: u16,
+    #[serde(default)]
+    version: String,
 }
+
+pub const HOST_MODE_START: &str = "cli";
+pub const HOST_MODE_DAEMON: &str = "daemon";
 
 struct CoreInner {
     state: CoreState,
@@ -154,6 +161,7 @@ struct CoreInner {
     proxy_download_total: u64,
     xray_conns: VecDeque<XrayConn>,
     xray_seq: u64,
+    host_mode: String,
 }
 
 struct XrayConn {
@@ -179,6 +187,7 @@ impl Default for CoreInner {
             proxy_download_total: 0,
             xray_conns: VecDeque::new(),
             xray_seq: 0,
+            host_mode: "tui".to_string(),
         }
     }
 }
@@ -284,12 +293,19 @@ impl MihomoCore {
             inner.state
         };
         let pid = live.as_ref().map(|session| session.pid).or(inner.pid);
+        let version = if inner.version.is_empty() {
+            live.as_ref()
+                .map(|session| session.version.clone())
+                .unwrap_or_default()
+        } else {
+            inner.version.clone()
+        };
         CoreStatus {
             state,
             running: state == CoreState::Running,
             busy: inner.busy,
             pid,
-            version: inner.version.clone(),
+            version,
             last_error: inner.last_error.clone(),
             mixed_port: settings.mixed_port,
             proxy_address: format!("127.0.0.1:{}", settings.mixed_port),
@@ -497,6 +513,48 @@ impl MihomoCore {
 
     pub fn is_running(&self) -> bool {
         self.lock().state == CoreState::Running || self.live_session().is_some()
+    }
+
+    pub fn external_running(&self) -> bool {
+        self.lock().pid.is_none() && self.live_session().is_some()
+    }
+
+    pub fn attach_live_monitor(&self) -> bool {
+        if self.core_kind() == CoreKind::Xray {
+            return false;
+        }
+        if !self.external_running() {
+            return false;
+        }
+        self.cancel_traffic();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.lock().traffic_cancel = Some(cancel_tx);
+        traffic::spawn_session(
+            self.session_path.clone(),
+            self.controller_port,
+            self.events.clone(),
+            cancel_rx,
+        );
+        true
+    }
+
+    fn foreign_owner(&self) -> Option<u32> {
+        if self.lock().pid.is_some() {
+            return None;
+        }
+        let session = self.live_session()?;
+        if !matches!(session.mode.as_str(), HOST_MODE_START | HOST_MODE_DAEMON) {
+            return None;
+        }
+        let owner = session.owner_pid;
+        if owner == 0 || owner == std::process::id() {
+            return None;
+        }
+        crate::daemon::is_managed_process(owner).then_some(owner)
+    }
+
+    pub fn set_host_mode(&self, mode: &str) {
+        self.lock().host_mode = mode.to_string();
     }
 
     fn controller(&self) -> AppResult<Controller> {
@@ -791,12 +849,18 @@ impl MihomoCore {
             inner.kill_tx = Some(kill_tx);
             inner.xray_conns.clear();
         }
+        let (host_mode, version) = {
+            let inner = self.lock();
+            (inner.host_mode.clone(), inner.version.clone())
+        };
         self.write_session(&Session {
             pid,
             owner_pid: std::process::id(),
+            mode: host_mode,
             controller_port: self.controller_port,
             secret: secret.clone(),
             mixed_port,
+            version,
         });
         self.add_log(&format!("正在启动 {} 核心", kind.display_name()), "info");
         let core = self.clone();
@@ -805,14 +869,23 @@ impl MihomoCore {
             geo::spawn_prepare(&self.runtime_dir, self.clone());
         }
         self.wait_until_ready(kind, mixed_port).await?;
-        let version = {
+        let (version, host_mode) = {
             let mut inner = self.lock();
             inner.state = CoreState::Running;
             inner.proxy_seen.clear();
             inner.proxy_upload_total = 0;
             inner.proxy_download_total = 0;
-            inner.version.clone()
+            (inner.version.clone(), inner.host_mode.clone())
         };
+        self.write_session(&Session {
+            pid,
+            owner_pid: std::process::id(),
+            mode: host_mode,
+            controller_port: self.controller_port,
+            secret: secret.clone(),
+            mixed_port,
+            version: version.clone(),
+        });
         self.add_log(
             &format!(
                 "{} {version} 已启动，本地代理监听 {mixed_port} 端口",
@@ -958,7 +1031,110 @@ impl MihomoCore {
         self.emit_status();
     }
 
+    fn is_core_process_name(&self, name: &str) -> bool {
+        let lower = name.trim().trim_matches('"').to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        CoreKind::ALL.iter().any(|kind| {
+            self.core_process_names_for(*kind).into_iter().any(|candidate| {
+                let candidate = candidate.trim().trim_matches('"').to_ascii_lowercase();
+                let candidate_stem = candidate.strip_suffix(".exe").unwrap_or(&candidate);
+                !candidate_stem.is_empty() && stem == candidate_stem
+            })
+        })
+    }
+
+    fn tracked_core_pids(&self) -> Vec<u32> {
+        let mut pids = Vec::new();
+        if let Some(pid) = self.lock().pid {
+            pids.push(pid);
+        }
+        if let Some(session) = self.read_session() {
+            if session.pid != std::process::id() {
+                pids.push(session.pid);
+            }
+        }
+        if let Some(info) = crate::daemon::live_info(&paths::daemon_path()) {
+            if let Some(pid) = info.core_pid {
+                pids.push(pid);
+            }
+        }
+        pids.retain(|pid| *pid != 0 && *pid != std::process::id());
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn core_process_alive(&self, pid: u32) -> bool {
+        process_name(pid).is_some_and(|name| self.is_core_process_name(&name))
+    }
+
+    async fn port_core_owners(&self, port: u16) -> Vec<u32> {
+        let pids = tokio::task::spawn_blocking(move || proc::resolve_pids(&[port]))
+            .await
+            .unwrap_or_default()
+            .remove(&port)
+            .unwrap_or_default();
+        let mut owners = Vec::new();
+        for pid in pids {
+            if pid == std::process::id() {
+                continue;
+            }
+            if process_name(pid).is_some_and(|name| self.is_core_process_name(&name)) {
+                owners.push(pid);
+            }
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        owners
+    }
+
+    async fn release_proxy_port(&self, tracked: &[u32]) -> AppResult<()> {
+        let port = {
+            let store = lock_store(&self.store);
+            store.settings().mixed_port
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut lingering: Vec<u32> = tracked
+                .iter()
+                .copied()
+                .filter(|pid| self.core_process_alive(*pid))
+                .collect();
+            let mut owners = self.port_core_owners(port).await;
+            lingering.append(&mut owners);
+            lingering.sort_unstable();
+            lingering.dedup();
+            if lingering.is_empty() {
+                return Ok(());
+            }
+            for pid in &lingering {
+                terminate_process(*pid);
+            }
+            if Instant::now() >= deadline {
+                let list = lingering
+                    .iter()
+                    .map(|pid| pid.to_string())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                return Err(AppError::internal(format!(
+                    "代理端口 {port} 仍被核心进程占用（PID {list}）"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
     pub async fn stop(self: &Arc<Self>) -> AppResult<()> {
+        let foreign = self.foreign_owner().or_else(|| {
+            if self.lock().pid.is_some() {
+                return None;
+            }
+            let info = crate::daemon::live_info(&paths::daemon_path())?;
+            (info.pid != std::process::id()).then_some(info.pid)
+        });
+        if let Some(owner) = foreign {
+            return self.stop_foreign(owner).await;
+        }
         {
             let mut inner = self.lock();
             if inner.busy {
@@ -969,8 +1145,10 @@ impl MihomoCore {
                 inner.state = CoreState::Stopping;
             }
         }
+        let tracked = self.tracked_core_pids();
         self.emit_status();
         self.stop_child().await;
+        let release = self.release_proxy_port(&tracked).await;
         self.lock().last_error.clear();
         if let Err(error) = self.system_proxy.disable().await {
             let message = format!("系统代理恢复失败：{}", error.message);
@@ -981,8 +1159,64 @@ impl MihomoCore {
             let mut inner = self.lock();
             inner.state = CoreState::Stopped;
             inner.busy = false;
+            if let Err(error) = &release {
+                inner.last_error = error.message.clone();
+            }
+        }
+        if let Err(error) = release {
+            self.add_log(&error.message, "error");
+            self.emit_status();
+            return Err(error);
         }
         self.add_log("本地代理已停止，系统代理已恢复原设置", "info");
+        self.emit_status();
+        Ok(())
+    }
+
+    async fn stop_foreign(self: &Arc<Self>, owner: u32) -> AppResult<()> {
+        let tracked = self.tracked_core_pids();
+        let request = paths::stop_request_path();
+        crate::daemon::write_request(&request, owner)?;
+        let mut graceful = crate::daemon::wait_exit(owner, crate::daemon::STOP_TIMEOUT).await;
+        if !graceful {
+            for pid in &tracked {
+                if self.core_process_alive(*pid) {
+                    terminate_process(*pid);
+                }
+            }
+            terminate_process(owner);
+            graceful = crate::daemon::wait_exit(owner, crate::daemon::FORCE_WAIT).await;
+        }
+        crate::daemon::clear_request(&request);
+        let release = self.release_proxy_port(&tracked).await;
+        if let Err(error) = self.system_proxy.recover().await {
+            let message = format!("系统代理恢复失败：{}", error.message);
+            self.lock().last_error = message.clone();
+            self.add_log(&message, "error");
+        }
+        if release.is_ok() && !crate::daemon::is_managed_process(owner) {
+            self.remove_session();
+        }
+        {
+            let mut inner = self.lock();
+            inner.state = CoreState::Stopped;
+            inner.pid = None;
+            inner.busy = false;
+            if let Err(error) = &release {
+                inner.last_error = error.message.clone();
+            }
+        }
+        if let Err(error) = release {
+            self.add_log(&error.message, "error");
+            self.emit_status();
+            return Err(error);
+        }
+        let message = if graceful {
+            "本地代理已停止，系统代理已恢复原设置"
+        } else {
+            "托管进程未响应，已强制停止并恢复系统代理"
+        };
+        self.add_log(message, "info");
         self.emit_status();
         Ok(())
     }
@@ -1034,12 +1268,42 @@ impl MihomoCore {
         if !self.is_running() {
             return Ok(());
         }
+        if let Some(owner) = self.foreign_owner() {
+            return self.request_reload(owner).await;
+        }
         self.stop().await?;
         self.start().await?;
         Ok(())
     }
 
+    async fn request_reload(self: &Arc<Self>, owner: u32) -> AppResult<()> {
+        let before = self.read_session().map(|session| session.pid);
+        let request = paths::reload_request_path();
+        crate::daemon::write_request(&request, owner)?;
+        let deadline = Instant::now() + crate::daemon::RELOAD_TIMEOUT;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let current = self.read_session().map(|session| session.pid);
+            if current.is_some() && current != before {
+                crate::daemon::clear_request(&request);
+                return Ok(());
+            }
+            if !crate::daemon::is_managed_process(owner) {
+                break;
+            }
+        }
+        crate::daemon::clear_request(&request);
+        Err(AppError::conflict(format!(
+            "后台托管进程未在 {} 秒内完成重载，可执行 vpn-cc stop 后重新启动",
+            crate::daemon::RELOAD_TIMEOUT.as_secs()
+        )))
+    }
+
     pub async fn shutdown(self: &Arc<Self>) {
+        if self.foreign_owner().is_some() {
+            self.cancel_traffic();
+            return;
+        }
         let _ = self.stop().await;
     }
 

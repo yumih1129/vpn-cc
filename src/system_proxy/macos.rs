@@ -4,6 +4,7 @@ use crate::error::{AppError, AppResult};
 
 use super::run_command;
 
+const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct MacProxy {
     enabled: bool,
@@ -29,7 +30,7 @@ fn parse_proxy(output: &str) -> MacProxy {
 }
 
 async fn services() -> AppResult<Vec<String>> {
-    let output = run_command("networksetup", &["-listallnetworkservices"]).await?;
+    let output = run_command(NETWORKSETUP, &["-listallnetworkservices"]).await?;
     Ok(output
         .lines()
         .skip(1)
@@ -47,7 +48,7 @@ pub(super) async fn capture() -> AppResult<serde_json::Value> {
             ("https", "getsecurewebproxy"),
             ("socks", "getsocksfirewallproxy"),
         ] {
-            let output = run_command("networksetup", &[&format!("-{command}"), &service]).await?;
+            let output = run_command(NETWORKSETUP, &[&format!("-{command}"), &service]).await?;
             entry.insert(key.to_string(), serde_json::to_value(parse_proxy(&output))?);
         }
         services_map.insert(service, serde_json::Value::Object(entry));
@@ -65,7 +66,7 @@ fn record(first_error: &mut Option<AppError>, result: AppResult<String>) {
 
 async fn run_ignoring_error(first_error: &mut Option<AppError>, args: &[String]) {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = run_command("networksetup", &refs).await;
+    let result = run_command(NETWORKSETUP, &refs).await;
     record(first_error, result);
 }
 
@@ -158,7 +159,7 @@ pub(super) async fn restore(snapshot: &serde_json::Value) -> AppResult<()> {
                     continue;
                 }
                 let refs: Vec<&str> = group.iter().map(String::as_str).collect();
-                if let Err(error) = run_command("networksetup", &refs).await {
+                if let Err(error) = run_command(NETWORKSETUP, &refs).await {
                     if first_error.is_none() {
                         first_error = Some(error);
                     }

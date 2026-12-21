@@ -189,8 +189,8 @@ fn renders_two_column_layout_with_all_panels() {
         }
         let left_compact = compact(&left_text);
         assert!(
-            left_compact.contains("代理入口："),
-            "状态面板应显示代理入口\n{left_text}"
+            left_compact.contains("本机代理："),
+            "状态面板应显示本机代理\n{left_text}"
         );
         assert!(
             !left_compact.contains("系统代理"),

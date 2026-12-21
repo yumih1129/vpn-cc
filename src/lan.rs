@@ -101,7 +101,11 @@ fn local_ipv4_addresses() -> Vec<String> {
     #[cfg(unix)]
     {
         let text = command_output("ip", &["-4", "addr", "show"])
+            .or_else(|| command_output("/sbin/ip", &["-4", "addr", "show"]))
+            .or_else(|| command_output("/usr/sbin/ip", &["-4", "addr", "show"]))
             .or_else(|| command_output("ifconfig", &[]))
+            .or_else(|| command_output("/sbin/ifconfig", &[]))
+            .or_else(|| command_output("/usr/sbin/ifconfig", &[]))
             .unwrap_or_default();
         for line in text.lines() {
             let trimmed = line.trim_start();
@@ -576,7 +580,7 @@ fn macos_firewall(port: u16) -> FirewallState {
             return FirewallState::Blocked;
         }
     }
-    if let Some(rules) = command_output("pfctl", &["-s", "rules"]) {
+    if let Some(rules) = command_output("/sbin/pfctl", &["-s", "rules"]) {
         if let Some(state) = pf_rules_firewall(&rules, port) {
             return state;
         }

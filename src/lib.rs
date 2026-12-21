@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod bootstrap;
 pub mod core;
+pub mod daemon;
 pub mod error;
 pub mod install;
 pub mod lan;

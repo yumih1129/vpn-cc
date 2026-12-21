@@ -271,6 +271,26 @@ pub fn backup_path() -> PathBuf {
     data_directory().join("system-proxy-backup.json")
 }
 
+pub fn daemon_path() -> PathBuf {
+    runtime_dir().join("daemon.json")
+}
+
+pub fn daemon_lock_path() -> PathBuf {
+    runtime_dir().join("daemon.lock")
+}
+
+pub fn daemon_log_path() -> PathBuf {
+    data_directory().join("logs").join("daemon.log")
+}
+
+pub fn stop_request_path() -> PathBuf {
+    runtime_dir().join("stop.request")
+}
+
+pub fn reload_request_path() -> PathBuf {
+    runtime_dir().join("reload.request")
+}
+
 pub fn default_mixed_port() -> u16 {
     7890
 }

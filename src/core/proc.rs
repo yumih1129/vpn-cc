@@ -10,6 +10,16 @@ pub fn resolve(ports: &[u16]) -> HashMap<u16, String> {
     platform::resolve(&wanted)
 }
 
+pub fn resolve_pids(ports: &[u16]) -> HashMap<u16, Vec<u32>> {
+    let mut wanted = ports.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return HashMap::new();
+    }
+    platform::resolve_pids(&wanted)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_net(content: &str, ports: &[u16]) -> Vec<(String, u16)> {
     let mut sockets = Vec::new();
@@ -205,6 +215,60 @@ mod platform {
         result
     }
 
+    pub(super) fn resolve_pids(ports: &[u16]) -> HashMap<u16, Vec<u32>> {
+        let mut sockets: Vec<(String, u16)> = Vec::new();
+        for table in TABLES {
+            let Ok(content) = fs::read_to_string(table) else {
+                continue;
+            };
+            sockets.extend(super::parse_proc_net(&content, ports));
+        }
+        let mut result: HashMap<u16, Vec<u32>> = HashMap::new();
+        if sockets.is_empty() {
+            return result;
+        }
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return result;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|value| value.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            let mut matched_ports: Vec<u16> = Vec::new();
+            for fd in fds.flatten() {
+                let Ok(target) = fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let Some(inode) = target
+                    .to_str()
+                    .and_then(|value| value.strip_prefix("socket:["))
+                    .and_then(|value| value.strip_suffix(']'))
+                else {
+                    continue;
+                };
+                for (item, port) in &sockets {
+                    if item == inode {
+                        matched_ports.push(*port);
+                    }
+                }
+            }
+            for port in matched_ports {
+                let owners = result.entry(port).or_default();
+                if !owners.contains(&pid) {
+                    owners.push(pid);
+                }
+            }
+        }
+        result
+    }
+
     fn process_name(pid: u32) -> Option<String> {
         let content = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
         let name = content.trim();
@@ -263,6 +327,21 @@ mod platform {
         }
         result
     }
+
+    pub(super) fn resolve_pids(ports: &[u16]) -> HashMap<u16, Vec<u32>> {
+        let mut result: HashMap<u16, Vec<u32>> = HashMap::new();
+        let Some(output) = run([LSOF, "lsof"], &["-nP", "-Fpn", "-i"]) else {
+            return result;
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        for (port, pid) in super::parse_lsof(&text, ports) {
+            let owners = result.entry(port).or_default();
+            if !owners.contains(&pid) {
+                owners.push(pid);
+            }
+        }
+        result
+    }
 }
 
 #[cfg(windows)]
@@ -307,6 +386,28 @@ mod platform {
         }
         result
     }
+
+    pub(super) fn resolve_pids(ports: &[u16]) -> HashMap<u16, Vec<u32>> {
+        let mut result: HashMap<u16, Vec<u32>> = HashMap::new();
+        for protocol in ["tcp", "udp", "tcpv6", "udpv6"] {
+            let Ok(output) = Command::new("netstat")
+                .args(["-ano", "-p", protocol])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                continue;
+            };
+            for (port, pid) in
+                super::parse_netstat(&String::from_utf8_lossy(&output.stdout), ports)
+            {
+                let owners = result.entry(port).or_default();
+                if !owners.contains(&pid) {
+                    owners.push(pid);
+                }
+            }
+        }
+        result
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -314,6 +415,10 @@ mod platform {
     use std::collections::HashMap;
 
     pub(super) fn resolve(_ports: &[u16]) -> HashMap<u16, String> {
+        HashMap::new()
+    }
+
+    pub(super) fn resolve_pids(_ports: &[u16]) -> HashMap<u16, Vec<u32>> {
         HashMap::new()
     }
 }

@@ -86,10 +86,19 @@ impl SystemProxyManager {
 
     pub fn status(&self) -> SystemProxyStatus {
         SystemProxyStatus {
-            enabled: self.enabled.load(Ordering::SeqCst),
+            enabled: self.enabled.load(Ordering::SeqCst) || self.backup_owner_live(),
             supported: !matches!(self.platform, Platform::Other),
             platform: self.platform.as_str().to_string(),
             automatic: true,
+        }
+    }
+
+    fn backup_owner_live(&self) -> bool {
+        match self.read_backup() {
+            Ok(Some(backup)) => {
+                backup.platform == self.platform.as_str() && process_is_running(backup.owner_pid)
+            }
+            _ => false,
         }
     }
 
@@ -265,13 +274,20 @@ pub fn process_name(pid: u32) -> Option<String> {
         let output = windows_process_output(pid)?;
         return windows_process_name(&String::from_utf8_lossy(&output), pid);
     }
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        if let Some(name) = exe.file_name().and_then(|value| value.to_str()) {
+            let name = name.trim_end_matches(" (deleted)").trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
     let comm = format!("/proc/{pid}/comm");
     if let Ok(content) = std::fs::read_to_string(&comm) {
         let name = content.trim();
-        if name.is_empty() {
-            return None;
+        if !name.is_empty() {
+            return Some(name.to_string());
         }
-        return Some(name.to_string());
     }
     let pid_text = pid.to_string();
     let args = ["-o", "comm=", "-p", pid_text.as_str()];
@@ -307,6 +323,10 @@ pub fn terminate_process(pid: u32) {
     } else {
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
             .status();
     }
 }
@@ -348,6 +368,8 @@ fn windows_process_name(text: &str, pid: u32) -> Option<String> {
 pub(super) async fn run_command(program: &str, args: &[&str]) -> AppResult<String> {
     let mut command = tokio::process::Command::new(program);
     command.args(args);
+    #[cfg(unix)]
+    command.env("LC_ALL", "C");
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

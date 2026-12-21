@@ -348,6 +348,10 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let mut terminal = ratatui::init();
     let mut app = App::new(core.clone(), store.clone());
     app.bootstrap_local();
+    if app.status.running {
+        app.sync_core().await;
+    }
+    core.attach_live_monitor();
     let runtime_dir = paths::runtime_dir();
     let geo_ready = geo::is_ready(&runtime_dir);
     if !geo_ready {
@@ -412,6 +416,8 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let mut node_test_pending = false;
     let mut node_test_at: Option<tokio::time::Instant> = None;
     let mut nodes_refresh_pending = false;
+    let shutdown = crate::cli::shutdown_signal();
+    tokio::pin!(shutdown);
     let outcome: AppResult<()> = async {
         let mut dirty = true;
         let mut last_draw = tokio::time::Instant::now();
@@ -481,6 +487,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 last_draw = tokio::time::Instant::now();
             }
             tokio::select! {
+                _ = &mut shutdown => return Ok(()),
                 maybe = receiver.recv() => {
                     match maybe {
                         Some(UiEvent::Key(key)) => {
