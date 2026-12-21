@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use crate::config::mihomo::restrict_dir;
-use crate::config::{default_rules, validate_port, Proxy, ProxyMode};
+use crate::config::{
+    default_rules, singbox_geoip_codable, split_rule_fields, validate_port, DnsOptions, Proxy,
+    ProxyMode,
+};
+use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
 
 pub struct SingBoxOptions {
@@ -14,26 +18,52 @@ pub struct SingBoxOptions {
     pub proxy_mode: ProxyMode,
     pub rules: Vec<String>,
     pub selected_node: String,
+    pub dns: DnsOptions,
+    pub schema: SingBoxSchema,
+    pub lan_share: bool,
 }
 
-const SUPPORTED_RULE_KINDS: [&str; 9] = [
-    "DOMAIN",
-    "DOMAIN-SUFFIX",
-    "DOMAIN-KEYWORD",
-    "IP-CIDR",
-    "IP-CIDR6",
-    "PROCESS-NAME",
-    "GEOSITE",
-    "GEOIP",
-    "MATCH",
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingBoxSchema {
+    V12,
+    V14,
+}
+
+impl SingBoxSchema {
+    pub fn from_version(version: Option<&str>) -> AppResult<Self> {
+        let Some(raw) = version.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::V14);
+        };
+        let Some((major, minor)) = parse_major_minor(raw) else {
+            return Ok(Self::V14);
+        };
+        match (major, minor) {
+            (major, minor) if (major, minor) >= (1, 14) => Ok(Self::V14),
+            (major, minor) if (major, minor) >= (1, 12) => Ok(Self::V12),
+            _ => Err(AppError::conflict(
+                "sing-box 版本过低（需要 1.12 及以上），请运行 vpn-cc core install sing-box 升级",
+            )),
+        }
+    }
+}
+
+fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let text = raw.trim_start_matches(|ch: char| !ch.is_ascii_digit());
+    let mut parts = text.split('.');
+    let major = parts.next()?.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>();
+    let minor = parts.next()?.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>();
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
 
 pub fn supported_rule_kinds() -> &'static [&'static str] {
-    &SUPPORTED_RULE_KINDS
+    crate::config::rule_support(CoreKind::SingBox)
 }
 
 pub fn unsupported_rule_kinds(rules: &[String]) -> Vec<(String, usize)> {
-    crate::config::xray::tally_unsupported(rules, &SUPPORTED_RULE_KINDS)
+    crate::config::check_rules(CoreKind::SingBox, rules)
+        .into_iter()
+        .map(|issue| (issue.kind, issue.count))
+        .collect()
 }
 
 fn opt_str(proxy: &Proxy, key: &str) -> Option<String> {
@@ -283,16 +313,6 @@ fn build_outbound(proxy: &Proxy) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-fn target_tag(raw: &str, node_tags: &[String]) -> Option<String> {
-    match raw.trim() {
-        "DIRECT" => Some("DIRECT".to_string()),
-        "REJECT" => Some("REJECT".to_string()),
-        "PROXY" => Some("PROXY".to_string()),
-        other if node_tags.iter().any(|tag| tag == other) => Some(other.to_string()),
-        _ => None,
-    }
-}
-
 const GEOSITE_RULE_SET_BASE: &str = "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set";
 const GEOIP_RULE_SET_BASE: &str = "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set";
 
@@ -311,63 +331,237 @@ fn rule_set_file(prefix: &str, name: &str) -> (String, String) {
     (file.trim_end_matches(".srs").to_string(), format!("{base}/{file}"))
 }
 
-fn build_route(options: &SingBoxOptions, node_tags: &[String]) -> (Vec<Value>, Vec<Value>, String) {
+enum RulePolicy {
+    Outbound(String),
+    Reject,
+}
+
+fn target_policy(raw: &str, node_tags: &[String]) -> Option<RulePolicy> {
+    match raw.trim() {
+        "DIRECT" => Some(RulePolicy::Outbound("DIRECT".to_string())),
+        "REJECT" => Some(RulePolicy::Reject),
+        "PROXY" => Some(RulePolicy::Outbound("PROXY".to_string())),
+        other if node_tags.iter().any(|tag| tag == other) => {
+            Some(RulePolicy::Outbound(other.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn push_rule_set(
+    rule_sets: &mut Vec<Value>,
+    tags: &mut Vec<String>,
+    tag: String,
+    url: String,
+    schema: SingBoxSchema,
+) {
+    if tags.iter().any(|existing| existing == &tag) {
+        return;
+    }
+    tags.push(tag.clone());
+    let mut set = json!({
+        "tag": tag,
+        "type": "remote",
+        "format": "binary",
+        "url": url
+    });
+    match schema {
+        SingBoxSchema::V14 => set["http_client"] = json!("direct-http"),
+        SingBoxSchema::V12 => set["download_detour"] = json!("DIRECT"),
+    }
+    rule_sets.push(set);
+}
+
+fn port_match(payload: &str) -> Value {
+    let text = payload.trim();
+    if text.contains(':') || text.contains('-') {
+        json!({ "port_range": [text] })
+    } else {
+        let value = match text.parse::<u16>() {
+            Ok(port) => json!(port),
+            Err(_) => json!(text),
+        };
+        json!({ "port": [value] })
+    }
+}
+
+fn build_route(
+    options: &SingBoxOptions,
+    node_tags: &[String],
+) -> (Vec<Value>, Vec<Value>, Vec<String>, String) {
     if options.proxy_mode == ProxyMode::Global {
-        return (Vec::new(), Vec::new(), "PROXY".to_string());
+        return (Vec::new(), Vec::new(), Vec::new(), "PROXY".to_string());
     }
     let source = if options.rules.is_empty() {
         default_rules()
     } else {
         options.rules.clone()
     };
-    let mut rules: Vec<Value> = Vec::new();
+    let mut rules: Vec<Value> = vec![json!({ "action": "sniff", "timeout": "1s" })];
     let mut rule_sets: Vec<Value> = Vec::new();
+    let mut rule_set_tags: Vec<String> = Vec::new();
     let mut final_tag = "PROXY".to_string();
+    let mut final_reject = false;
     for line in source {
-        let parts: Vec<&str> = line.split(',').map(|part| part.trim()).collect();
-        let Some(kind) = parts.first().map(|kind| kind.to_uppercase()) else {
+        let parts = split_rule_fields(&line);
+        let Some(kind) = parts.first().map(|kind| kind.to_ascii_uppercase()) else {
             continue;
         };
         if kind == "MATCH" {
-            if let Some(target) = parts.get(1).and_then(|raw| target_tag(raw, node_tags)) {
-                final_tag = target;
+            match parts
+                .get(1)
+                .map(|raw| raw.trim().to_ascii_uppercase())
+                .as_deref()
+            {
+                Some("DIRECT") => final_tag = "DIRECT".to_string(),
+                Some("REJECT") => final_reject = true,
+                _ => final_tag = "PROXY".to_string(),
             }
             continue;
         }
         if parts.len() < 3 {
             continue;
         }
-        let payload = parts[1];
-        let Some(target) = target_tag(parts[2], node_tags) else {
+        let payload = parts[1].as_str();
+        let Some(policy) = target_policy(&parts[2], node_tags) else {
             continue;
         };
-        let rule = match kind.as_str() {
-            "DOMAIN" => Some(json!({ "domain": [payload], "outbound": target })),
-            "DOMAIN-SUFFIX" => Some(json!({ "domain_suffix": [payload], "outbound": target })),
-            "DOMAIN-KEYWORD" => Some(json!({ "domain_keyword": [payload], "outbound": target })),
-            "IP-CIDR" | "IP-CIDR6" => Some(json!({ "ip_cidr": [payload], "outbound": target })),
-            "PROCESS-NAME" => Some(json!({ "process_name": [payload], "outbound": target })),
-            "GEOSITE" | "GEOIP" => {
-                let prefix = if kind == "GEOSITE" { "geosite" } else { "geoip" };
-                let (tag, url) = rule_set_file(prefix, payload);
-                if !rule_sets.iter().any(|set| set["tag"] == tag) {
-                    rule_sets.push(json!({
-                        "tag": tag,
-                        "type": "remote",
-                        "format": "binary",
-                        "url": url,
-                        "http_client": "direct-http"
-                    }));
-                }
-                Some(json!({ "rule_set": [tag], "outbound": target }))
+        let mut rule = match kind.as_str() {
+            "DOMAIN" => json!({ "domain": [payload] }),
+            "DOMAIN-SUFFIX" => json!({ "domain_suffix": [payload] }),
+            "DOMAIN-KEYWORD" => json!({ "domain_keyword": [payload] }),
+            "IP-CIDR" | "IP-CIDR6" => json!({ "ip_cidr": [payload] }),
+            "PROCESS-NAME" => json!({ "process_name": [payload] }),
+            "DST-PORT" => port_match(payload),
+            "NETWORK" => json!({ "network": [payload.to_ascii_lowercase()] }),
+            "GEOSITE" => {
+                let (tag, url) = rule_set_file("geosite", payload);
+                push_rule_set(
+                    &mut rule_sets,
+                    &mut rule_set_tags,
+                    tag.clone(),
+                    url,
+                    options.schema,
+                );
+                json!({ "rule_set": [tag] })
             }
-            _ => None,
+            "GEOIP" => {
+                let lower = payload.to_ascii_lowercase();
+                if matches!(lower.as_str(), "private" | "lan") {
+                    json!({ "ip_is_private": true })
+                } else if singbox_geoip_codable(&lower) {
+                    let (tag, url) = rule_set_file("geoip", &lower);
+                    push_rule_set(
+                        &mut rule_sets,
+                        &mut rule_set_tags,
+                        tag.clone(),
+                        url,
+                        options.schema,
+                    );
+                    json!({ "rule_set": [tag] })
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
         };
-        if let Some(rule) = rule {
-            rules.push(rule);
+        match policy {
+            RulePolicy::Outbound(tag) => rule["outbound"] = json!(tag),
+            RulePolicy::Reject => rule["action"] = json!("reject"),
+        }
+        rules.push(rule);
+    }
+    if final_reject {
+        rules.push(json!({ "action": "reject", "network": ["tcp", "udp"] }));
+        final_tag = "DIRECT".to_string();
+    }
+    (rules, rule_sets, rule_set_tags, final_tag)
+}
+
+fn dns_server_value(raw: &str, tag: &str) -> Option<Value> {
+    let value = raw.trim();
+    let (scheme, rest) = match value.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => ("udp".to_string(), value),
+    };
+    let (host, path) = match rest.split_once('/') {
+        Some((host, path)) => (host.to_string(), format!("/{path}")),
+        None => (rest.to_string(), String::new()),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let kind = match scheme.as_str() {
+        "system" | "dhcp" => "local",
+        "udp" => "udp",
+        "tcp" => "tcp",
+        "tls" => "tls",
+        "https" => "https",
+        "quic" => "quic",
+        "h3" => "h3",
+        _ => return None,
+    };
+    if kind == "local" {
+        return Some(json!({ "type": "local", "tag": tag }));
+    }
+    let mut server = json!({ "type": kind, "tag": tag, "server": host });
+    if matches!(kind, "https" | "h3") && !path.is_empty() {
+        server["path"] = json!(path);
+    }
+    Some(server)
+}
+
+fn build_dns(dns: &DnsOptions, rule_set_tags: &[String], schema: SingBoxSchema) -> Value {
+    let mut servers: Vec<Value> = vec![json!({ "type": "local", "tag": "dns-local" })];
+    let mut domestic_tags: Vec<String> = Vec::new();
+    let mut foreign_tags: Vec<String> = Vec::new();
+    let mut rules: Vec<Value> = Vec::new();
+    if dns.enabled {
+        for (index, raw) in dns.domestic.iter().enumerate() {
+            let tag = format!("dns-cn-{index}");
+            if let Some(server) = dns_server_value(raw, &tag) {
+                servers.push(server);
+                domestic_tags.push(tag);
+            }
+        }
+        for (index, raw) in dns.foreign.iter().enumerate() {
+            let tag = format!("dns-remote-{index}");
+            if let Some(server) = dns_server_value(raw, &tag) {
+                servers.push(server);
+                foreign_tags.push(tag);
+            }
+        }
+        if rule_set_tags.iter().any(|tag| tag == "geosite-private") {
+            rules.push(json!({
+                "rule_set": ["geosite-private"],
+                "action": "route",
+                "server": "dns-local"
+            }));
+        }
+        if let Some(tag) = domestic_tags.first() {
+            if rule_set_tags.iter().any(|existing| existing == "geosite-cn") {
+                rules.push(json!({
+                    "rule_set": ["geosite-cn"],
+                    "action": "route",
+                    "server": tag
+                }));
+            }
         }
     }
-    (rules, rule_sets, final_tag)
+    let final_server = foreign_tags
+        .first()
+        .cloned()
+        .or_else(|| domestic_tags.first().cloned())
+        .unwrap_or_else(|| "dns-local".to_string());
+    let mut object = json!({
+        "servers": servers,
+        "rules": rules,
+        "final": final_server
+    });
+    if schema == SingBoxSchema::V14 {
+        object["strategy"] = json!("prefer_ipv4");
+    }
+    object
 }
 
 pub fn create_singbox_config(proxies: &[Proxy], options: &SingBoxOptions) -> AppResult<Value> {
@@ -409,11 +603,10 @@ pub fn create_singbox_config(proxies: &[Proxy], options: &SingBoxOptions) -> App
     let mut all: Vec<Value> = vec![selector];
     all.extend(outbounds);
     all.push(json!({ "type": "direct", "tag": "DIRECT" }));
-    all.push(json!({ "type": "block", "tag": "REJECT" }));
-    let (rules, rule_sets, final_tag) = build_route(options, &node_tags);
-    Ok(json!({
+    let (rules, rule_sets, rule_set_tags, final_tag) = build_route(options, &node_tags);
+    let find_process = rules.iter().any(|rule| rule.get("process_name").is_some());
+    let mut root = json!({
         "log": { "level": "info", "timestamp": true },
-        "http_clients": [{ "tag": "direct-http" }],
         "experimental": {
             "clash_api": {
                 "external_controller": format!("127.0.0.1:{controller_port}"),
@@ -424,7 +617,7 @@ pub fn create_singbox_config(proxies: &[Proxy], options: &SingBoxOptions) -> App
         "inbounds": [{
             "type": "mixed",
             "tag": "mixed-in",
-            "listen": "127.0.0.1",
+            "listen": if options.lan_share { "0.0.0.0" } else { "127.0.0.1" },
             "listen_port": mixed_port
         }],
         "outbounds": all,
@@ -432,9 +625,16 @@ pub fn create_singbox_config(proxies: &[Proxy], options: &SingBoxOptions) -> App
             "rules": rules,
             "rule_set": rule_sets,
             "final": final_tag,
-            "default_http_client": "direct-http"
+            "find_process": find_process,
+            "default_domain_resolver": { "server": "dns-local" }
         }
-    }))
+    });
+    if options.schema == SingBoxSchema::V14 {
+        root["http_clients"] = json!([{ "tag": "direct-http" }]);
+        root["route"]["default_http_client"] = json!("direct-http");
+    }
+    root["dns"] = build_dns(&options.dns, &rule_set_tags, options.schema);
+    Ok(root)
 }
 
 pub fn write_singbox_config(

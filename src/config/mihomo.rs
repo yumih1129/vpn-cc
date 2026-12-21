@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use serde_yaml::{Mapping, Value};
 
-use crate::config::{default_rules, is_geoip_rule, is_geosite_rule, validate_port, Proxy, ProxyMode};
+use crate::config::{
+    default_rules, is_geoip_rule, is_geosite_rule, validate_port, DnsOptions, Proxy, ProxyMode,
+};
 use crate::error::{AppError, AppResult};
 
 pub(crate) const GEOX_URLS: [(&str, &str); 4] = [
@@ -21,6 +23,10 @@ pub struct ConfigOptions {
     pub rules: Vec<String>,
     pub geosite_ready: bool,
     pub geoip_ready: bool,
+    pub dns: DnsOptions,
+    pub ipv6: bool,
+    pub sniffer: bool,
+    pub lan_share: bool,
 }
 
 fn text(value: impl Into<String>) -> Value {
@@ -97,11 +103,14 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
 
     let mut root = Mapping::new();
     root.insert(text("mixed-port"), Value::Number(mixed_port.into()));
-    root.insert(text("allow-lan"), Value::Bool(false));
-    root.insert(text("bind-address"), text("127.0.0.1"));
+    root.insert(text("allow-lan"), Value::Bool(options.lan_share));
+    root.insert(
+        text("bind-address"),
+        text(if options.lan_share { "0.0.0.0" } else { "127.0.0.1" }),
+    );
     root.insert(text("mode"), text("rule"));
     root.insert(text("log-level"), text("info"));
-    root.insert(text("ipv6"), Value::Bool(false));
+    root.insert(text("ipv6"), Value::Bool(options.ipv6));
     root.insert(text("external-controller"), text(format!("127.0.0.1:{controller_port}")));
     root.insert(text("secret"), text(options.secret.clone()));
     root.insert(text("unified-delay"), Value::Bool(true));
@@ -110,10 +119,79 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
     root.insert(text("geox-url"), Value::Mapping(geo));
     root.insert(text("proxies"), Value::Sequence(proxies_yaml));
     root.insert(text("proxy-groups"), Value::Sequence(vec![Value::Mapping(group)]));
+    if let Some(dns) = dns_mapping(options) {
+        root.insert(text("dns"), Value::Mapping(dns));
+    }
+    if options.sniffer {
+        root.insert(text("sniffer"), Value::Mapping(sniffer_mapping()));
+    }
     root.insert(text("rules"), Value::Sequence(rules));
     Ok(Value::Mapping(root))
 }
 
+fn server_list(items: &[String]) -> Value {
+    Value::Sequence(items.iter().map(|item| text(item.clone())).collect())
+}
+
+fn dns_mapping(options: &ConfigOptions) -> Option<Mapping> {
+    let dns = options.dns.sanitized();
+    if !dns.enabled {
+        return None;
+    }
+    let mut mapping = Mapping::new();
+    mapping.insert(text("enable"), Value::Bool(true));
+    mapping.insert(text("ipv6"), Value::Bool(options.ipv6));
+    mapping.insert(text("enhanced-mode"), text("redir-host"));
+    mapping.insert(
+        text("default-nameserver"),
+        server_list(&["223.5.5.5".to_string(), "119.29.29.29".to_string()]),
+    );
+    mapping.insert(text("nameserver"), server_list(&dns.domestic));
+    mapping.insert(text("proxy-server-nameserver"), server_list(&dns.domestic));
+    if options.geoip_ready {
+        mapping.insert(text("fallback"), server_list(&dns.foreign));
+        let mut filter = Mapping::new();
+        filter.insert(text("geoip"), Value::Bool(true));
+        filter.insert(text("geoip-code"), text("CN"));
+        mapping.insert(text("fallback-filter"), Value::Mapping(filter));
+    }
+    if options.geosite_ready {
+        let mut policy = Mapping::new();
+        policy.insert(text("geosite:private"), server_list(&dns.domestic));
+        policy.insert(text("geosite:cn"), server_list(&dns.domestic));
+        policy.insert(text("geosite:geolocation-!cn"), server_list(&dns.foreign));
+        mapping.insert(text("nameserver-policy"), Value::Mapping(policy));
+    }
+    Some(mapping)
+}
+
+fn sniffer_mapping() -> Mapping {
+    let mut sniff = Mapping::new();
+    let mut http = Mapping::new();
+    http.insert(
+        text("ports"),
+        Value::Sequence(vec![text("80"), text("8080-8880")]),
+    );
+    http.insert(text("override-destination"), Value::Bool(true));
+    let mut tls = Mapping::new();
+    tls.insert(
+        text("ports"),
+        Value::Sequence(vec![text("443"), text("8443")]),
+    );
+    let mut quic = Mapping::new();
+    quic.insert(
+        text("ports"),
+        Value::Sequence(vec![text("443"), text("8443")]),
+    );
+    sniff.insert(text("HTTP"), Value::Mapping(http));
+    sniff.insert(text("TLS"), Value::Mapping(tls));
+    sniff.insert(text("QUIC"), Value::Mapping(quic));
+    let mut mapping = Mapping::new();
+    mapping.insert(text("enable"), Value::Bool(true));
+    mapping.insert(text("parse-pure-ip"), Value::Bool(true));
+    mapping.insert(text("sniff"), Value::Mapping(sniff));
+    mapping
+}
 pub fn serialize_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppResult<String> {
     let config = create_mihomo_config(proxies, options)?;
     serde_yaml::to_string(&config)

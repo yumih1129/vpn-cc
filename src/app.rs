@@ -114,15 +114,17 @@ pub enum CoreField {
     Port,
     Cdn,
     Download,
+    Lan,
 }
 
 impl CoreField {
-    pub const ALL: [CoreField; 5] = [
+    pub const ALL: [CoreField; 6] = [
         CoreField::Kind,
         CoreField::Dir,
         CoreField::Port,
         CoreField::Cdn,
         CoreField::Download,
+        CoreField::Lan,
     ];
 
     pub fn index(self) -> usize {
@@ -313,6 +315,7 @@ pub enum AppCommand {
     InstallCore(InstallTarget),
     CheckUpdates,
     ProbeMirrors,
+    SetLanShare(bool),
 }
 
 pub struct BackgroundResult {
@@ -381,6 +384,8 @@ pub struct App {
     pub mirror_probe: HashMap<String, MirrorProbeState>,
     pub update_state: HashMap<InstallTarget, UpdateState>,
     pub update_check_pending: bool,
+    pub lan_snapshot: crate::lan::LanSnapshot,
+    lan_checked_at: Option<std::time::Instant>,
 }
 
 impl App {
@@ -432,11 +437,14 @@ impl App {
             mirror_probe: HashMap::new(),
             update_state: HashMap::new(),
             update_check_pending: false,
+            lan_snapshot: crate::lan::LanSnapshot::default(),
+            lan_checked_at: None,
         }
     }
 
     pub fn bootstrap_local(&mut self) {
         self.refresh_local();
+        self.refresh_lan(true);
         self.sync_texts();
         self.logs = self.core.logs().into_iter().collect();
     }
@@ -445,6 +453,28 @@ impl App {
         self.status = self.core.status();
         self.core_available = self.core.resolve_core_path().is_ok();
         self.clamp_selection();
+    }
+
+    pub fn refresh_lan(&mut self, force: bool) {
+        const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+        if !force
+            && self
+                .lan_checked_at
+                .is_some_and(|at| at.elapsed() < TTL)
+        {
+            return;
+        }
+        let (port, fallback) = {
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            (
+                settings.mixed_port,
+                paths::core_dir().join(settings.core_type.file_name()),
+            )
+        };
+        let program = self.core.resolve_core_path().unwrap_or(fallback);
+        self.lan_snapshot = crate::lan::detect(port, Some(program.as_path()));
+        self.lan_checked_at = Some(std::time::Instant::now());
     }
 
     pub fn apply_background(&mut self, result: BackgroundResult) {
@@ -591,6 +621,9 @@ impl App {
                 toast.remaining -= 1;
             }
         }
+        if self.view == View::Core {
+            self.refresh_lan(false);
+        }
     }
 
     pub fn apply_event(&mut self, event: CoreEvent) {
@@ -699,6 +732,20 @@ impl App {
         match self.current_mode() {
             ProxyMode::Global => ProxyMode::Rule,
             ProxyMode::Rule => ProxyMode::Global,
+        }
+    }
+
+    fn previous_mode(&self) -> Option<ProxyMode> {
+        match self.current_mode() {
+            ProxyMode::Global => None,
+            ProxyMode::Rule => Some(ProxyMode::Global),
+        }
+    }
+
+    fn next_mode(&self) -> Option<ProxyMode> {
+        match self.current_mode() {
+            ProxyMode::Global => Some(ProxyMode::Rule),
+            ProxyMode::Rule => None,
         }
     }
 
@@ -929,14 +976,22 @@ impl App {
                 self.subscription_focus = self.subscription_focus.previous()
             }
             KeyCode::Left => match self.subscription_focus {
-                SubscriptionField::Mode => return vec![AppCommand::SetMode(self.other_mode())],
+                SubscriptionField::Mode => {
+                    if let Some(mode) = self.previous_mode() {
+                        return vec![AppCommand::SetMode(mode)];
+                    }
+                }
                 SubscriptionField::Refresh => {
                     return vec![AppCommand::SetRefreshMinutes(self.prev_refresh_minutes())];
                 }
                 _ => {}
             },
             KeyCode::Right => match self.subscription_focus {
-                SubscriptionField::Mode => return vec![AppCommand::SetMode(self.other_mode())],
+                SubscriptionField::Mode => {
+                    if let Some(mode) = self.next_mode() {
+                        return vec![AppCommand::SetMode(mode)];
+                    }
+                }
                 SubscriptionField::Refresh => {
                     return vec![AppCommand::SetRefreshMinutes(self.next_refresh_minutes())];
                 }
@@ -965,6 +1020,9 @@ impl App {
         }
         if self.core_focus == CoreField::Download {
             return self.handle_list_key(key);
+        }
+        if self.core_focus == CoreField::Lan {
+            return self.handle_lan_key(key);
         }
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => self.core_focus = self.core_focus.next(),
@@ -1002,8 +1060,47 @@ impl App {
                     self.port_input = self.status.mixed_port.to_string();
                     self.port_editing = true;
                 }
-                CoreField::Cdn | CoreField::Download => {}
+                CoreField::Cdn | CoreField::Download | CoreField::Lan => {}
             },
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_lan_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.core_focus = CoreField::Download;
+                self.list_selected = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.core_focus = CoreField::Kind;
+            }
+            KeyCode::Left => {
+                let current = {
+                    let store = lock_store(&self.store);
+                    store.settings().lan_share
+                };
+                if current {
+                    return vec![AppCommand::SetLanShare(false)];
+                }
+            }
+            KeyCode::Right => {
+                let current = {
+                    let store = lock_store(&self.store);
+                    store.settings().lan_share
+                };
+                if !current {
+                    return vec![AppCommand::SetLanShare(true)];
+                }
+            }
+            KeyCode::Enter => {
+                let current = {
+                    let store = lock_store(&self.store);
+                    store.settings().lan_share
+                };
+                return vec![AppCommand::SetLanShare(!current)];
+            }
             _ => {}
         }
         Vec::new()
@@ -1028,8 +1125,11 @@ impl App {
                     self.cdn_selected -= 1;
                 }
             }
-            KeyCode::Left | KeyCode::Right if selected == Some(CdnRow::Mode) => {
-                return self.cycle_mirror_mode();
+            KeyCode::Left if selected == Some(CdnRow::Mode) => {
+                return self.shift_mirror_mode(false);
+            }
+            KeyCode::Right if selected == Some(CdnRow::Mode) => {
+                return self.shift_mirror_mode(true);
             }
             KeyCode::Enter => match selected {
                 Some(CdnRow::Mode) | Some(CdnRow::Direct) => return self.cycle_mirror_mode(),
@@ -1106,7 +1206,7 @@ impl App {
         match key.code {
             KeyCode::Down | KeyCode::Char('j') if rows > 0 => {
                 if self.list_selected + 1 >= rows {
-                    self.core_focus = CoreField::Kind;
+                    self.core_focus = CoreField::Lan;
                     self.list_selected = 0;
                 } else {
                     self.list_selected += 1;
@@ -1241,7 +1341,16 @@ impl App {
     }
 
     fn cycle_mirror_mode(&mut self) -> Vec<AppCommand> {
-        let next = self.mirror_mode().next();
+        self.shift_mirror_mode(true)
+    }
+
+    fn shift_mirror_mode(&mut self, forward: bool) -> Vec<AppCommand> {
+        let current = self.mirror_mode();
+        let next = if forward {
+            current.next()
+        } else {
+            current.previous()
+        };
         let result = {
             let mut store = lock_store(&self.store);
             store
@@ -1427,7 +1536,7 @@ impl App {
                 return Ok(CommandOutcome::Background(background_stop(core)));
             }
             AppCommand::RefreshAll => {
-                self.push_toast(ToastLevel::Info, "状态已刷新".to_string());
+                self.refresh_lan(true);
                 self.core_version_pending = true;
                 self.platform_info_pending = true;
                 return Ok(CommandOutcome::Background(background_refresh()));
@@ -1482,6 +1591,7 @@ impl App {
                 match result {
                     Ok(()) => {
                         self.core.clear_delays();
+                        self.refresh_lan(true);
                         self.core_version_pending = true;
                         let expected = paths::core_dir().join(kind.file_name());
                         if expected.is_file() {
@@ -1513,10 +1623,38 @@ impl App {
                 match result {
                     Ok(()) => {
                         self.refresh_local();
+                        self.refresh_lan(true);
                         self.push_toast(
                             ToastLevel::Success,
                             format!("代理端口已设置为 {port}（重启核心后生效）"),
                         );
+                    }
+                    Err(message) => self.push_toast(ToastLevel::Error, message),
+                }
+            }
+            AppCommand::SetLanShare(enabled) => {
+                let result = {
+                    let mut store = lock_store(&self.store);
+                    store.set_lan_share(enabled).map_err(|error| error.message)
+                };
+                match result {
+                    Ok(()) => {
+                        self.refresh_lan(true);
+                        let message = if enabled {
+                            let firewall_note = match self.lan_snapshot.firewall {
+                                crate::lan::FirewallState::Allowed => "；防火墙已放行",
+                                crate::lan::FirewallState::Blocked => {
+                                    "；防火墙未放行，请放行该端口"
+                                }
+                                crate::lan::FirewallState::Unknown => {
+                                    "；防火墙状态未知，请确认已放行"
+                                }
+                            };
+                            format!("局域共享已开启，重启核心后生效{firewall_note}")
+                        } else {
+                            "局域共享已关闭，重启核心后生效".to_string()
+                        };
+                        self.push_toast(ToastLevel::Success, message);
                     }
                     Err(message) => self.push_toast(ToastLevel::Error, message),
                 }
@@ -1563,6 +1701,7 @@ impl App {
             AppCommand::SetCoreDir(value) => match paths::save_core_dir(&value) {
                 Ok(()) => {
                     self.core_version_pending = true;
+                    self.refresh_lan(true);
                     let dir = paths::core_dir();
                     let kind = self.current_core_kind();
                     let expected = dir.join(kind.file_name());
@@ -1587,6 +1726,7 @@ impl App {
             },
         }
         self.refresh_local();
+        self.refresh_lan(false);
         self.sync_texts();
         Ok(CommandOutcome::Done)
     }

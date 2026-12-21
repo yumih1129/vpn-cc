@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use vpn_cc::config::mihomo::{create_mihomo_config, serialize_mihomo_config, ConfigOptions};
-use vpn_cc::config::singbox::{self, create_singbox_config, SingBoxOptions};
+use vpn_cc::config::singbox::{self, create_singbox_config, SingBoxOptions, SingBoxSchema};
 use vpn_cc::config::xray::{self, create_xray_config, XrayOptions};
-use vpn_cc::config::{normalize_rules, Proxy, ProxyMode};
+use vpn_cc::config::{normalize_rules, DnsOptions, Proxy, ProxyMode};
 
 fn sample_proxy(name: &str) -> Proxy {
     let mut options = BTreeMap::new();
@@ -26,6 +26,10 @@ fn options(mode: ProxyMode, rules: Vec<String>) -> ConfigOptions {
         rules,
         geosite_ready: true,
         geoip_ready: true,
+        dns: DnsOptions::default(),
+        ipv6: false,
+        sniffer: false,
+        lan_share: false,
     }
 }
 
@@ -83,7 +87,7 @@ fn rule_mode_uses_defaults_and_custom_rules() {
         create_mihomo_config(&[sample_proxy("A")], &options(ProxyMode::Rule, Vec::new()))
             .expect("默认规则");
     let rules = default_config["rules"].as_sequence().expect("规则列表");
-    assert_eq!(rules.len(), 13);
+    assert_eq!(rules.len(), 20);
     assert_eq!(rules.last().and_then(|rule| rule.as_str()), Some("MATCH,PROXY"));
 
     let custom = create_mihomo_config(
@@ -98,12 +102,29 @@ fn rule_mode_uses_defaults_and_custom_rules() {
 fn normalizes_and_rejects_rules() {
     let normalized = normalize_rules(&["  domain-suffix , example.com , proxy ".to_string()])
         .expect("合法规则");
-    assert_eq!(normalized, vec!["DOMAIN-SUFFIX,example.com,PROXY"]);
+    assert_eq!(
+        normalized,
+        vec!["DOMAIN-SUFFIX,example.com,PROXY", "MATCH,PROXY"]
+    );
     assert!(normalize_rules(&["MATCH".to_string()]).is_err());
     assert!(normalize_rules(&["MATCH,DIRECTX".to_string()]).is_err());
     assert!(normalize_rules(&[]).is_err());
-    let too_many: Vec<String> = (0..65).map(|_| "MATCH,PROXY".to_string()).collect();
+    let too_many: Vec<String> = (0..129).map(|_| "MATCH,PROXY".to_string()).collect();
     assert!(normalize_rules(&too_many).is_err());
+    let comment_heavy: Vec<String> = std::iter::repeat_n("# 注释".to_string(), 200)
+        .chain(std::iter::once("MATCH,PROXY".to_string()))
+        .collect();
+    assert_eq!(
+        normalize_rules(&comment_heavy).expect("注释不计入规则上限"),
+        vec!["MATCH,PROXY"]
+    );
+    let full_without_fallback: Vec<String> = (0..128)
+        .map(|_| "DOMAIN,example.com,DIRECT".to_string())
+        .collect();
+    assert!(
+        normalize_rules(&full_without_fallback).is_err(),
+        "自动补齐 MATCH 兜底后超过 128 条上限应报错"
+    );
 }
 
 #[test]
@@ -143,6 +164,9 @@ fn singbox_options(mode: ProxyMode, rules: Vec<String>) -> SingBoxOptions {
         proxy_mode: mode,
         rules,
         selected_node: "A".to_string(),
+        dns: DnsOptions::default(),
+        schema: SingBoxSchema::V14,
+        lan_share: false,
     }
 }
 
@@ -166,7 +190,8 @@ fn singbox_rule_mode_translates_geosite_and_geoip() {
             "geosite-apple@cn",
             "geosite-google@cn",
             "geosite-cn",
-            "geoip-cn"
+            "geoip-cn",
+            "geosite-geolocation-!cn"
         ],
         "默认规则里的 GEOSITE / GEOIP 应转成 sing-box rule_set"
     );
@@ -259,6 +284,8 @@ fn xray_options(mode: ProxyMode, rules: Vec<String>) -> XrayOptions {
         selected_node: "A".to_string(),
         geosite_ready: true,
         geoip_ready: true,
+        dns: DnsOptions::default(),
+        lan_share: false,
     }
 }
 
@@ -396,6 +423,8 @@ fn rule_support_lists_match_translators() {
     for kind in singbox::supported_rule_kinds() {
         let rule = if *kind == "MATCH" {
             "MATCH,DIRECT".to_string()
+        } else if *kind == "GEOIP" {
+            "GEOIP,CN,DIRECT".to_string()
         } else {
             format!("{kind},sample,DIRECT")
         };
@@ -421,22 +450,64 @@ fn rule_support_lists_match_translators() {
         }
     }
     let leftover = vec![
-        "DST-PORT,443,REJECT".to_string(),
+        "RULE-SET,custom,REJECT".to_string(),
         "PROCESS-NAME,curl,PROXY".to_string(),
-        "DST-PORT,80,REJECT".to_string(),
+        "GEOIP,twitter,DIRECT".to_string(),
         "DOMAIN-SUFFIX,example.com,DIRECT".to_string(),
     ];
     assert_eq!(
         xray::unsupported_rule_kinds(&leftover),
-        vec![("DST-PORT".to_string(), 2), ("PROCESS-NAME".to_string(), 1)],
+        vec![
+            ("RULE-SET".to_string(), 1),
+            ("PROCESS-NAME".to_string(), 1),
+        ],
         "xray 应报告不支持的规则类型并计数"
     );
     assert_eq!(
         singbox::unsupported_rule_kinds(&leftover),
-        vec![("DST-PORT".to_string(), 2)],
-        "sing-box 支持 PROCESS-NAME，仅 DST-PORT 未支持"
+        vec![("RULE-SET".to_string(), 1), ("GEOIP".to_string(), 1)],
+        "sing-box 支持 PROCESS-NAME 与国家码 GEOIP，RULE-SET 与非国家码 GEOIP 未支持"
     );
     assert!(singbox::supported_rule_kinds().contains(&"PROCESS-NAME"));
     assert!(!xray::supported_rule_kinds().contains(&"PROCESS-NAME"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lan_share_exposes_proxy_on_all_interfaces() {
+    let mut mihomo = options(ProxyMode::Global, Vec::new());
+    mihomo.lan_share = true;
+    let config = create_mihomo_config(&[sample_proxy("A")], &mihomo).expect("生成局域网共享配置");
+    assert_eq!(config["allow-lan"], serde_yaml::Value::Bool(true));
+    assert_eq!(config["bind-address"].as_str(), Some("0.0.0.0"));
+    let disabled = create_mihomo_config(&[sample_proxy("A")], &options(ProxyMode::Global, Vec::new()))
+        .expect("生成默认配置");
+    assert_eq!(disabled["allow-lan"], serde_yaml::Value::Bool(false));
+    assert_eq!(disabled["bind-address"].as_str(), Some("127.0.0.1"));
+
+    let dir = std::env::temp_dir().join(format!("vpn-cc-lan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut xray = xray_options(ProxyMode::Global, Vec::new());
+    xray.lan_share = true;
+    let config = create_xray_config(&dir, &[singbox_proxy("A")], &xray).expect("生成 xray 局域网配置");
+    let inbounds = config["inbounds"].as_array().expect("入站列表");
+    assert!(!inbounds.is_empty());
+    assert!(
+        inbounds.iter().all(|inbound| inbound["listen"] == "0.0.0.0"),
+        "xray 入站应监听 0.0.0.0：{inbounds:?}"
+    );
+
+    let mut singbox = singbox_options(ProxyMode::Global, Vec::new());
+    singbox.lan_share = true;
+    let config =
+        create_singbox_config(&[singbox_proxy("A")], &singbox).expect("生成 sing-box 局域网配置");
+    assert_eq!(config["inbounds"][0]["listen"], "0.0.0.0");
+    let disabled = create_singbox_config(
+        &[singbox_proxy("A")],
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("生成 sing-box 默认配置");
+    assert_eq!(disabled["inbounds"][0]["listen"], "127.0.0.1");
     let _ = std::fs::remove_dir_all(&dir);
 }

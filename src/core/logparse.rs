@@ -8,7 +8,8 @@ pub struct ParsedLog {
 }
 
 pub fn parse_line(line: &str, stream_level: &str) -> ParsedLog {
-    let trimmed = line.trim();
+    let cleaned = strip_ansi(line);
+    let trimmed = cleaned.trim();
     if let Some(parsed) = parse_logfmt(trimmed, stream_level) {
         return parsed;
     }
@@ -24,6 +25,50 @@ pub fn parse_line(line: &str, stream_level: &str) -> ParsedLog {
         message: trimmed.to_string(),
         chain: None,
     }
+}
+
+fn strip_ansi(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b {
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'[' {
+                index += 1;
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    index += 1;
+                    if (0x40..=0x7e).contains(&byte) {
+                        break;
+                    }
+                }
+            } else if index < bytes.len() && bytes[index] == b']' {
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == 0x07 {
+                        index += 1;
+                        break;
+                    }
+                    if bytes[index] == 0x1b
+                        && index + 1 < bytes.len()
+                        && bytes[index + 1] == b'\\'
+                    {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 fn detect_chain(message: &str) -> Option<&'static str> {
@@ -325,36 +370,90 @@ fn parse_xray(line: &str, stream_level: &str) -> Option<ParsedLog> {
     })
 }
 
+fn split_timezone_prefix(text: &str) -> Option<(String, &str)> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 6 {
+        return None;
+    }
+    let sign = bytes[0];
+    if sign != b'+' && sign != b'-' {
+        return None;
+    }
+    if !bytes[1..5].iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if !bytes[5].is_ascii_whitespace() {
+        return None;
+    }
+    let offset = format!("{}{}:{}", sign as char, &text[1..3], &text[3..5]);
+    Some((offset, &text[6..]))
+}
+
+fn take_fraction_ms(rest: &mut &str) -> u32 {
+    let text = *rest;
+    let Some(after) = text.strip_prefix('.') else {
+        return 0;
+    };
+    let digits = after
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return 0;
+    }
+    let mut millis = 0u32;
+    for byte in after.bytes().take(digits.min(3)) {
+        millis = millis * 10 + u32::from(byte - b'0');
+    }
+    for _ in digits.min(3)..3 {
+        millis *= 10;
+    }
+    *rest = &after[digits..];
+    millis
+}
+
 fn parse_singbox(line: &str, stream_level: &str) -> Option<ParsedLog> {
-    let bytes = line.as_bytes();
-    if bytes.len() < 20 {
+    let (timezone, rest) = match split_timezone_prefix(line) {
+        Some((offset, rest)) => (Some(offset), rest),
+        None => (None, line),
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() < 19 {
         return None;
     }
     if !date_bytes(&bytes[..10], b'-') || bytes[10] != b' ' || !time_bytes(&bytes[11..19]) {
         return None;
     }
-    let date = &line[..10];
-    let time = &line[11..19];
-    let mut rest = fractional_skip(&line[19..]).trim_start();
+    let date = &rest[..10];
+    let time = &rest[11..19];
+    let mut tail = &rest[19..];
+    let millis = take_fraction_ms(&mut tail);
+    tail = tail.trim_start();
     let mut level = stream_level.to_string();
-    let token_end = rest
+    let token_end = tail
         .find(|ch: char| ch == ' ' || ch == '[')
-        .unwrap_or(rest.len());
-    if let Some(parsed_level) = normalize_level(&rest[..token_end]) {
-        level = parsed_level;
-        rest = &rest[token_end..];
-        if let Some(after) = rest.strip_prefix('[') {
-            if let Some(close) = after.find(']') {
-                rest = &after[close + 1..];
-            }
+        .unwrap_or(tail.len());
+    if token_end > 0 {
+        if let Some(parsed_level) = normalize_level(&tail[..token_end]) {
+            level = parsed_level;
+            tail = tail[token_end..].trim_start();
         }
     }
-    let message = rest.trim();
+    if let Some(after) = tail.strip_prefix('[') {
+        if let Some(close) = after.find(']') {
+            tail = after[close + 1..].trim_start();
+        }
+    }
+    let message = tail.trim();
     if message.is_empty() {
         return None;
     }
+    let timestamp = match timezone {
+        Some(offset) => format!("{date}T{time}.{millis:03}{offset}"),
+        None => format!("{date}T{time}.{millis:03}Z"),
+    };
     Some(ParsedLog {
-        timestamp: format!("{date}T{time}.000Z"),
+        timestamp,
         level,
         message: message.to_string(),
         chain: detect_singbox_chain(message),
@@ -415,6 +514,41 @@ mod tests {
         assert_eq!(parsed.message, "router: updated default interface eth0");
         let warning = "2026-12-18 17:58:29.518 WARN dns: lookup failed";
         let parsed = parse_line(warning, "info");
+        assert_eq!(parsed.level, "warn");
+        assert_eq!(parsed.message, "dns: lookup failed");
+    }
+
+    #[test]
+    fn parses_singbox_colored_timezone_lines() {
+        let access = "+0800 2026-12-21 10:29:58 \u{1b}[36mINFO\u{1b}[0m [\u{1b}[38;5;194m3109706789\u{1b}[0m 0ms] outbound/direct[DIRECT]: outbound connection to opencode.ai:443";
+        let parsed = parse_line(access, "warn");
+        assert_eq!(parsed.timestamp, "2026-12-21T10:29:58.000+08:00");
+        assert_eq!(parsed.level, "info");
+        assert_eq!(
+            parsed.message,
+            "outbound/direct[DIRECT]: outbound connection to opencode.ai:443"
+        );
+        assert_eq!(parsed.chain, Some("DIRECT"));
+
+        let proxy = "+0800 2026-12-21 09:41:29 \u{1b}[36mINFO\u{1b}[0m [\u{1b}[38;5;87m3211198288\u{1b}[0m 368ms] outbound/vless[L1|日本03|直连|流媒体|2x]: outbound connection to www.google.com:443";
+        let parsed = parse_line(proxy, "warn");
+        assert_eq!(parsed.level, "info");
+        assert_eq!(parsed.chain, Some("PROXY"));
+        assert_eq!(
+            parsed.message,
+            "outbound/vless[L1|日本03|直连|流媒体|2x]: outbound connection to www.google.com:443"
+        );
+
+        let plain = "+0800 2026-12-21 10:21:55 INFO router: updated rule-set geosite-cn";
+        let parsed = parse_line(plain, "warn");
+        assert_eq!(parsed.timestamp, "2026-12-21T10:21:55.000+08:00");
+        assert_eq!(parsed.level, "info");
+        assert_eq!(parsed.message, "router: updated rule-set geosite-cn");
+        assert_eq!(parsed.chain, None);
+
+        let warning = "-0500 2026-12-21 10:21:55.5 \u{1b}[33mWARN\u{1b}[0m [123 1.10s] dns: lookup failed";
+        let parsed = parse_line(warning, "info");
+        assert_eq!(parsed.timestamp, "2026-12-21T10:21:55.500-05:00");
         assert_eq!(parsed.level, "warn");
         assert_eq!(parsed.message, "dns: lookup failed");
     }

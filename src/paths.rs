@@ -11,9 +11,32 @@ pub fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+fn strip_verbatim_prefix(text: &str) -> Option<String> {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{rest}"));
+    }
+    let rest = text.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Some(rest.to_string());
+    }
+    None
+}
+
+pub fn simplify_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(strip_verbatim_prefix) {
+        Some(text) => PathBuf::from(text),
+        None => path,
+    }
+}
+
+pub fn canonical_path(path: &Path) -> PathBuf {
+    simplify_path(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
 pub fn exe_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let exe = canonical_path(&exe);
     exe.parent().map(Path::to_path_buf)
 }
 
@@ -81,7 +104,7 @@ pub fn data_directory() -> PathBuf {
     resolve_data_directory(
         exe_dir().as_deref(),
         &manifest_dir(),
-        env_value("RELAYSCOPE_DATA_DIR").map(PathBuf::from),
+        env_value("RELAYSCOPE_DATA_DIR").map(|value| simplify_path(PathBuf::from(value))),
         platform_data_directory(),
     )
 }
@@ -303,5 +326,25 @@ mod tests {
     #[test]
     fn rejects_core_dir_with_newline() {
         assert!(save_core_dir("bad\npath").is_err());
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix() {
+        assert_eq!(
+            simplify_path(PathBuf::from(r"\\?\D:\Github\vpn-cc\dist\data\runtime")),
+            PathBuf::from(r"D:\Github\vpn-cc\dist\data\runtime")
+        );
+        assert_eq!(
+            simplify_path(PathBuf::from(r"\\?\UNC\server\share\runtime")),
+            PathBuf::from(r"\\server\share\runtime")
+        );
+        assert_eq!(
+            simplify_path(PathBuf::from(r"\\?\Volume{1b2c}\data")),
+            PathBuf::from(r"\\?\Volume{1b2c}\data")
+        );
+        assert_eq!(
+            simplify_path(PathBuf::from("/opt/vpn-cc/data")),
+            PathBuf::from("/opt/vpn-cc/data")
+        );
     }
 }

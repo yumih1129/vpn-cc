@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod core;
 pub mod error;
 pub mod install;
+pub mod lan;
 pub mod paths;
 pub mod platform_info;
 pub mod redact;

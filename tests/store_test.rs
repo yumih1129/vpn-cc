@@ -18,7 +18,10 @@ fn defaults_and_persistence_round_trip() {
     assert_eq!(store.settings().mixed_port, 7890);
     assert_eq!(store.settings().proxy_mode, ProxyMode::Global);
     assert_eq!(store.settings().refresh_minutes, 30, "默认刷新周期应为 30 分钟");
-    assert_eq!(store.settings().rules.len(), 13);
+    assert_eq!(store.settings().rules.len(), 20);
+    assert!(!store.settings().block_ads);
+    assert!(!store.settings().ipv6);
+    assert!(store.settings().dns.enabled);
 
     let result = parse_subscription(
         "trojan://pass@tr.example.com:443#NodeA\ntrojan://pass@tr2.example.com:443#NodeB",
@@ -29,6 +32,7 @@ fn defaults_and_persistence_round_trip() {
         .expect("保存订阅");
     store.set_selected_node("NodeB").expect("切换节点");
     store.set_proxy_mode(ProxyMode::Rule).expect("切换模式");
+    store.set_lan_share(true).expect("开启局域网共享");
     store
         .set_rules(&["domain-suffix,example.com,proxy".to_string()])
         .expect("保存规则");
@@ -38,7 +42,11 @@ fn defaults_and_persistence_round_trip() {
     let reloaded = Store::load(None, Some(&dir)).expect("重新加载");
     assert_eq!(reloaded.settings().selected_node, "NodeB");
     assert_eq!(reloaded.settings().proxy_mode, ProxyMode::Rule);
-    assert_eq!(reloaded.settings().rules, vec!["DOMAIN-SUFFIX,example.com,PROXY"]);
+    assert!(reloaded.settings().lan_share);
+    assert_eq!(
+        reloaded.settings().rules,
+        vec!["DOMAIN-SUFFIX,example.com,PROXY", "MATCH,PROXY"]
+    );
     assert_eq!(reloaded.settings().proxies.len(), 2);
     assert!(dir.join("settings.json").is_file());
     let _ = fs::remove_dir_all(&dir);

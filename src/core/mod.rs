@@ -615,6 +615,16 @@ impl MihomoCore {
                 settings.mixed_port,
             )
         };
+        let (dns, block_ads, ipv6, lan_share) = {
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            (
+                settings.dns.clone(),
+                settings.block_ads,
+                settings.ipv6,
+                settings.lan_share,
+            )
+        };
         if proxies.is_empty() {
             return Err(AppError::conflict("请先导入订阅，再启动代理"));
         }
@@ -636,11 +646,7 @@ impl MihomoCore {
         }
         let secret = random_secret()?;
         let geo_status = geo::status(&self.runtime_dir);
-        let rules = if rules.is_empty() {
-            crate::config::default_rules()
-        } else {
-            rules
-        };
+        let rules = crate::config::effective_rules(&rules, block_ads);
         if kind == CoreKind::Mihomo && !geo_status.ready() {
             if !geo_status.geosite {
                 let skipped = rules.iter().filter(|rule| is_geosite_rule(rule)).count();
@@ -684,23 +690,22 @@ impl MihomoCore {
         }
         let xray_ready = xray_assets.is_some();
         if mode == ProxyMode::Rule {
-            let unsupported = match kind {
-                CoreKind::Xray => crate::config::xray::unsupported_rule_kinds(&rules),
-                CoreKind::SingBox => crate::config::singbox::unsupported_rule_kinds(&rules),
-                CoreKind::Mihomo => Vec::new(),
-            };
-            if !unsupported.is_empty() {
-                let list = unsupported
+            let issues = crate::config::check_rules(kind, &rules);
+            if !issues.is_empty() {
+                let list = issues
                     .iter()
-                    .map(|(name, count)| format!("{name}×{count}"))
+                    .map(|issue| format!("{}×{}（{}）", issue.kind, issue.count, issue.reason))
                     .collect::<Vec<_>>()
                     .join("、");
-                self.add_log(
-                    &format!("{} 不支持规则类型：{list}，本次启动已忽略", kind.label()),
-                    "warn",
-                );
+                self.add_log(&format!("{} 规则提示：{list}", kind.label()), "warn");
             }
         }
+        let singbox_schema = if kind == CoreKind::SingBox {
+            let version = probe_version(CoreKind::SingBox, &executable).await;
+            crate::config::singbox::SingBoxSchema::from_version(version.as_deref())?
+        } else {
+            crate::config::singbox::SingBoxSchema::V14
+        };
         let config_path = match kind {
             CoreKind::Mihomo => write_mihomo_config(
                 &self.runtime_dir,
@@ -713,6 +718,10 @@ impl MihomoCore {
                     rules,
                     geosite_ready: geo_status.geosite,
                     geoip_ready: geo_status.mmdb,
+                    dns: dns.clone(),
+                    ipv6,
+                    sniffer: true,
+                    lan_share,
                 },
             )?,
             CoreKind::Xray => write_xray_config(
@@ -726,6 +735,8 @@ impl MihomoCore {
                     selected_node: selected.clone(),
                     geosite_ready: xray_ready,
                     geoip_ready: xray_ready,
+                    dns: dns.clone(),
+                    lan_share,
                 },
             )?,
             CoreKind::SingBox => write_singbox_config(
@@ -738,6 +749,9 @@ impl MihomoCore {
                     proxy_mode: mode,
                     rules,
                     selected_node: selected.clone(),
+                    dns: dns.clone(),
+                    schema: singbox_schema,
+                    lan_share,
                 },
             )?,
         };
@@ -1315,7 +1329,6 @@ impl MihomoCore {
             .kill_on_drop(true);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             command.creation_flags(CREATE_NO_WINDOW);
         }
         let child = match command.spawn() {

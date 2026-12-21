@@ -43,7 +43,7 @@ pub struct RemoveOutcome {
 pub fn executable() -> AppResult<PathBuf> {
     let exe = std::env::current_exe()
         .map_err(|error| AppError::internal(format!("无法解析当前可执行文件：{error}")))?;
-    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    Ok(paths::canonical_path(&exe))
 }
 
 fn require_packaged(exe: &Path) -> AppResult<()> {
@@ -158,7 +158,7 @@ mod imp {
         } else {
             dir.join(raw)
         };
-        std::fs::canonicalize(&joined).unwrap_or(joined)
+        paths::canonical_path(&joined)
     }
 
     fn candidate_entries(exe: &Path) -> Vec<Entry> {

@@ -204,6 +204,9 @@ fn view_hint(app: &App) -> &'static str {
             crate::app::CoreField::Download => {
                 return "↑↓ 选择 Enter 下载 u 检查/更新 Esc 取消下载"
             }
+            crate::app::CoreField::Lan => {
+                return "←→/Enter 切换局域共享 r 刷新状态"
+            }
             _ => {}
         }
     }

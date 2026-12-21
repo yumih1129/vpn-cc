@@ -3,7 +3,7 @@ use std::path::Path;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, CdnRow, CoreField, InstallTarget, MirrorProbeState, UpdateState};
@@ -14,22 +14,37 @@ use crate::ui::layout::display_width;
 use crate::ui::widgets::{info_grid, tail_fit, truncate_width};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
-    let avail = area.height.saturating_sub(11);
+    let (lan_share, port) = lan_config(app);
+    let entries = lan_entries(app, lan_share, port);
+    let lan_want = 5 + entries.len().max(1) as u16;
+    let lan_room = area.height.saturating_sub(11 + 3 + 5);
+    let lan_height = if lan_room >= 3 {
+        lan_want.min(lan_room)
+    } else {
+        0
+    };
     let cdn_want = 6 + app.mirrors().len() as u16;
-    let cdn_height = cdn_want.min(avail.saturating_sub(5)).max(3);
-    let chunks = Layout::vertical([
+    let avail = area.height.saturating_sub(11 + lan_height + 5);
+    let cdn_height = cdn_want.min(avail).max(3);
+    let mut constraints = vec![
         Constraint::Length(4),
         Constraint::Length(3),
         Constraint::Length(4),
         Constraint::Length(cdn_height),
         Constraint::Min(5),
-    ])
-    .split(area);
+    ];
+    if lan_height > 0 {
+        constraints.push(Constraint::Length(lan_height));
+    }
+    let chunks = Layout::vertical(constraints).split(area);
     info_block(frame, chunks[0], app);
     runtime_block(frame, chunks[1], app);
     platform_block(frame, chunks[2], app);
     cdn_block(frame, chunks[3], app);
     core_list_block(frame, chunks[4], app);
+    if lan_height > 0 && chunks.len() > 5 {
+        lan_block(frame, chunks[5], app);
+    }
 }
 
 fn block_style(focused: bool, app: &App) -> Style {
@@ -99,6 +114,11 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
     };
     let (kind_cell, status_cell) = cells(rows[0]);
     let (dir_cell, file_cell) = cells(rows[1]);
+    let kind_selected = app.core_focus == CoreField::Kind;
+    let dir_selected = app.core_focus == CoreField::Dir;
+    let selected_label_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
 
     let label = "核心类型：";
     let chips: Vec<(bool, String)> = CoreKind::ALL
@@ -107,7 +127,12 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
     let chips_width: usize = chips.iter().map(|(_, text)| display_width(text)).sum::<usize>()
         + chips.len().saturating_sub(1);
-    let mut spans: Vec<Span> = vec![Span::styled(label, Style::default().fg(theme.muted))];
+    let label_style = if kind_selected {
+        selected_label_style
+    } else {
+        Style::default().fg(theme.muted)
+    };
+    let mut spans: Vec<Span> = vec![Span::styled(label, label_style)];
     let available = kind_cell.width as usize;
     if display_width(label) + chips_width <= available {
         for (index, (selected, text)) in chips.into_iter().enumerate() {
@@ -178,7 +203,14 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
     }
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("存放目录：", Style::default().fg(theme.muted)),
+            Span::styled(
+                "存放目录：",
+                if dir_selected {
+                    selected_label_style
+                } else {
+                    Style::default().fg(theme.muted)
+                },
+            ),
             Span::styled(dir_value, dir_style),
         ])),
         dir_cell,
@@ -199,6 +231,31 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
         ])),
         file_cell,
     );
+    let caret_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    if kind_selected && inner.x > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled("›", caret_style)),
+            Rect {
+                x: inner.x,
+                y: rows[0].y,
+                width: 1,
+                height: 1,
+            },
+        );
+    }
+    if dir_selected && inner.x > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled("›", caret_style)),
+            Rect {
+                x: inner.x,
+                y: rows[1].y,
+                width: 1,
+                height: 1,
+            },
+        );
+    }
 }
 
 fn chip_span(selected: bool, text: String, theme: crate::ui::theme::Theme) -> Span<'static> {
@@ -231,7 +288,7 @@ fn runtime_block(frame: &mut Frame, area: Rect, app: &App) {
     let cells = [
         info_grid::InfoCell::new("核心状态", if ready { "已就绪" } else { "未就绪" })
             .short_label("状态"),
-        info_grid::InfoCell::new("代理端口", port_value)
+        info_grid::InfoCell::new("监听端口", port_value)
             .short_label("端口")
             .focused(port_focused)
             .editing(app.port_editing),
@@ -786,4 +843,175 @@ fn probe_text(app: &App, prefix: &str) -> (String, Style) {
         }
         None => ("—".to_string(), Style::default().fg(theme.muted)),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LanTone {
+    Ok,
+    Muted,
+    Warn,
+}
+
+fn lan_config(app: &App) -> (bool, u16) {
+    let store = lock_store(&app.store);
+    let settings = store.settings();
+    (settings.lan_share, settings.mixed_port)
+}
+
+fn lan_entries(app: &App, lan_share: bool, port: u16) -> Vec<(String, String, LanTone)> {
+    let running = app.status.running;
+    if !lan_share {
+        let (status, tone) = if running {
+            ("可用", LanTone::Ok)
+        } else {
+            ("未启动", LanTone::Muted)
+        };
+        return vec![(format!("127.0.0.1:{port}"), status.to_string(), tone)];
+    }
+    app.lan_snapshot
+        .addresses
+        .iter()
+        .map(|ip| {
+            let (status, tone) = if !running {
+                ("未启动", LanTone::Muted)
+            } else {
+                match app.lan_snapshot.firewall {
+                    crate::lan::FirewallState::Allowed => ("可用", LanTone::Ok),
+                    crate::lan::FirewallState::Blocked => ("未放行", LanTone::Warn),
+                    crate::lan::FirewallState::Unknown => ("未知", LanTone::Muted),
+                }
+            };
+            (format!("{ip}:{port}"), status.to_string(), tone)
+        })
+        .collect()
+}
+
+fn lan_tone_style(tone: LanTone, theme: crate::ui::theme::Theme) -> Style {
+    match tone {
+        LanTone::Ok => Style::default().fg(theme.success),
+        LanTone::Muted => Style::default().fg(theme.muted),
+        LanTone::Warn => Style::default().fg(theme.warn),
+    }
+}
+
+fn lan_block(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme;
+    let focused = app.core_focus == CoreField::Lan;
+    let block = Block::bordered()
+        .title(" 局域共享 ")
+        .padding(Padding::horizontal(1))
+        .border_style(block_style(focused, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let (lan_share, port) = lan_config(app);
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(inner);
+    let cols = Layout::horizontal([
+        Constraint::Ratio(1, 3),
+        Constraint::Ratio(1, 3),
+        Constraint::Ratio(1, 3),
+    ])
+    .split(rows[0]);
+    let chips = [(!lan_share, "未开启"), (lan_share, "已开启")];
+    let label_style = if focused {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.muted)
+    };
+    let mut status_spans = vec![Span::styled("共享状态：", label_style)];
+    for (selected, label) in chips {
+        let dot = if selected { "●" } else { "○" };
+        status_spans.push(chip_span(selected, format!(" {dot} {label} "), theme));
+    }
+    frame.render_widget(Paragraph::new(Line::from(status_spans)), cols[0]);
+    if focused && inner.x > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "›",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Rect {
+                x: inner.x - 1,
+                y: rows[0].y,
+                width: 1,
+                height: 1,
+            },
+        );
+    }
+    let listen = if lan_share {
+        format!("0.0.0.0:{port}")
+    } else {
+        format!("127.0.0.1:{port}")
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("监听地址：", Style::default().fg(theme.muted)),
+            Span::styled(listen, Style::default().fg(theme.fg)),
+        ])),
+        cols[1],
+    );
+    let (firewall, firewall_style) = match app.lan_snapshot.firewall {
+        crate::lan::FirewallState::Allowed => ("已放行", Style::default().fg(theme.success)),
+        crate::lan::FirewallState::Blocked => ("未放行", Style::default().fg(theme.warn)),
+        crate::lan::FirewallState::Unknown => ("未知", Style::default().fg(theme.muted)),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("防火墙：", Style::default().fg(theme.muted)),
+            Span::styled(firewall, firewall_style),
+        ])),
+        cols[2],
+    );
+
+    let table_area = rows[2];
+    let width = table_area.width as usize;
+    let idx_w = 4usize;
+    let gap = 2usize;
+    let status_w = 10usize;
+    let addr_w = width.saturating_sub(idx_w + gap + gap + status_w).max(10);
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(pad("序号", idx_w), Style::default().fg(theme.muted)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(pad("代理地址", addr_w), Style::default().fg(theme.muted)),
+        Span::raw(" ".repeat(gap)),
+        Span::styled(pad("代理状态", status_w), Style::default().fg(theme.muted)),
+    ]));
+    let entries = lan_entries(app, lan_share, port);
+    if entries.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(pad("—", idx_w), Style::default().fg(theme.muted)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(
+                truncate_width("未检测到局域网地址", addr_w),
+                Style::default().fg(theme.muted),
+            ),
+        ]));
+    } else {
+        for (index, (address, status, tone)) in entries.iter().enumerate() {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    pad(&(index + 1).to_string(), idx_w),
+                    Style::default().fg(theme.muted),
+                ),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(pad(&truncate_width(address, addr_w), addr_w), Style::default().fg(theme.fg)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(pad(status, status_w), lan_tone_style(*tone, theme)),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), table_area);
 }

@@ -106,13 +106,13 @@
   </g>
   <g>
     <rect x="888" y="104" width="117" height="46" rx="9" fill="#0d1a2c" stroke="#1b324d"/>
-    <text x="900" y="122" font-size="10" fill="#7c93ad">可用节点</text>
-    <text x="900" y="141" font-size="13.5" font-weight="700" fill="#fbbf24">12 / 18</text>
+    <text x="900" y="122" font-size="10" fill="#7c93ad">活动连接</text>
+    <text x="900" y="141" font-size="13.5" font-weight="700" fill="#e2e8f0">7</text>
   </g>
   <g>
     <rect x="1017" y="104" width="117" height="46" rx="9" fill="#0d1a2c" stroke="#1b324d"/>
-    <text x="1029" y="122" font-size="10" fill="#7c93ad">活动连接</text>
-    <text x="1029" y="141" font-size="13.5" font-weight="700" fill="#e2e8f0">7</text>
+    <text x="1029" y="122" font-size="10" fill="#7c93ad">可用节点</text>
+    <text x="1029" y="141" font-size="13.5" font-weight="700" fill="#fbbf24">12 / 18</text>
   </g>
 
   <text x="630" y="166" font-size="10.5" letter-spacing="0.6" fill="#7c93ad">实时速率</text>

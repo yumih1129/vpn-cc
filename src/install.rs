@@ -213,6 +213,11 @@ impl MirrorMode {
         let index = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0);
         Self::ALL[(index + 1) % Self::ALL.len()]
     }
+
+    pub fn previous(self) -> Self {
+        let index = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
 }
 
 fn stored_mirrors() -> Option<(Vec<String>, MirrorMode)> {

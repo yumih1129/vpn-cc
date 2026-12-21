@@ -15,9 +15,11 @@ pub struct XrayOptions {
     pub selected_node: String,
     pub geosite_ready: bool,
     pub geoip_ready: bool,
+    pub dns: crate::config::DnsOptions,
+    pub lan_share: bool,
 }
 
-const SUPPORTED_RULE_KINDS: [&str; 8] = [
+const SUPPORTED_RULE_KINDS: [&str; 10] = [
     "DOMAIN",
     "DOMAIN-SUFFIX",
     "DOMAIN-KEYWORD",
@@ -25,6 +27,8 @@ const SUPPORTED_RULE_KINDS: [&str; 8] = [
     "IP-CIDR6",
     "GEOSITE",
     "GEOIP",
+    "DST-PORT",
+    "NETWORK",
     "MATCH",
 ];
 
@@ -386,6 +390,16 @@ fn build_routing(
                 "ip": [format!("geoip:{}", payload.to_ascii_lowercase())],
                 "outboundTag": target
             })),
+            "DST-PORT" => Some(json!({
+                "type": "field",
+                "port": payload,
+                "outboundTag": target
+            })),
+            "NETWORK" => Some(json!({
+                "type": "field",
+                "network": payload.to_ascii_lowercase(),
+                "outboundTag": target
+            })),
             _ => None,
         };
         if let Some(rule) = rule {
@@ -396,6 +410,31 @@ fn build_routing(
         rules.push(json!({ "type": "field", "network": "tcp,udp", "outboundTag": selected }));
     }
     rules
+}
+
+fn xray_dns(options: &XrayOptions) -> Option<Value> {
+    let dns = options.dns.sanitized();
+    if !dns.enabled || !options.geosite_ready || !options.geoip_ready {
+        return None;
+    }
+    let mut servers: Vec<Value> = Vec::new();
+    for raw in &dns.domestic {
+        servers.push(json!({
+            "address": raw,
+            "domains": ["geosite:cn"],
+            "expectIPs": ["geoip:cn"]
+        }));
+    }
+    for raw in &dns.foreign {
+        servers.push(json!({ "address": raw }));
+    }
+    if servers.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "servers": servers,
+        "queryStrategy": "UseIPv4"
+    }))
 }
 
 pub fn supports_proxy(proxy: &Proxy) -> bool {
@@ -466,10 +505,11 @@ pub fn create_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayO
     };
     outbounds.push(json!({ "tag": "DIRECT", "protocol": "freedom", "settings": {} }));
     outbounds.push(json!({ "tag": "REJECT", "protocol": "blackhole", "settings": {} }));
+    let listen = if options.lan_share { "0.0.0.0" } else { "127.0.0.1" };
     let rules = build_routing(runtime_dir, options, &node_tags, &selected);
     let mut inbounds = vec![json!({
         "tag": "http-in",
-        "listen": "127.0.0.1",
+        "listen": listen,
         "port": mixed_port,
         "protocol": "http",
         "settings": { "timeout": 0 },
@@ -479,7 +519,7 @@ pub fn create_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayO
         if socks_port != mixed_port {
             inbounds.push(json!({
                 "tag": "socks-in",
-                "listen": "127.0.0.1",
+                "listen": listen,
                 "port": socks_port,
                 "protocol": "socks",
                 "settings": { "auth": "noauth", "udp": true },
@@ -487,12 +527,16 @@ pub fn create_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayO
             }));
         }
     }
-    Ok(json!({
+    let mut root = json!({
         "log": { "loglevel": "warning" },
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": { "domainStrategy": "IPIfNonMatch", "rules": rules }
-    }))
+    });
+    if let Some(dns) = xray_dns(options) {
+        root["dns"] = dns;
+    }
+    Ok(root)
 }
 
 pub fn write_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayOptions) -> AppResult<PathBuf> {
@@ -534,6 +578,8 @@ mod tests {
             selected_node: "A".to_string(),
             geosite_ready: true,
             geoip_ready: true,
+            dns: crate::config::DnsOptions::default(),
+            lan_share: false,
         }
     }
 

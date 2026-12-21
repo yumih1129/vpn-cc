@@ -24,7 +24,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let message = truncate_width(&toast.message, max_width.saturating_sub(2) as usize);
     let width = (display_width(&message) as u16 + 2).min(max_width);
     let rect = Rect {
-        x: area.x + area.width.saturating_sub(width + 1),
+        x: area.x + area.width.saturating_sub(width + 2),
         y: area.y + area.height.saturating_sub(2),
         width,
         height: 1,

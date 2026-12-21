@@ -224,9 +224,19 @@ mod platform {
     const LSOF: &str = "/usr/sbin/lsof";
     const PS: &str = "/bin/ps";
 
+    fn run(programs: [&str; 2], args: &[&str]) -> Option<std::process::Output> {
+        programs.into_iter().find_map(|program| {
+            Command::new(program)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        })
+    }
+
     pub(super) fn resolve(ports: &[u16]) -> HashMap<u16, String> {
         let mut result = HashMap::new();
-        let Ok(output) = Command::new(LSOF).args(["-nP", "-Fpn", "-i"]).output() else {
+        let Some(output) = run([LSOF, "lsof"], &["-nP", "-Fpn", "-i"]) else {
             return result;
         };
         let text = String::from_utf8_lossy(&output.stdout);
@@ -242,10 +252,7 @@ mod platform {
             .map(|pid| pid.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let Ok(names) = Command::new(PS)
-            .args(["-o", "pid=,comm=", "-p", &list])
-            .output()
-        else {
+        let Some(names) = run([PS, "ps"], &["-o", "pid=,comm=", "-p", &list]) else {
             return result;
         };
         let table = super::parse_ps(&String::from_utf8_lossy(&names.stdout));

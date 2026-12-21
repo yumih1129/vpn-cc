@@ -273,13 +273,15 @@ pub fn process_name(pid: u32) -> Option<String> {
         }
         return Some(name.to_string());
     }
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-o", "comm=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let pid_text = pid.to_string();
+    let args = ["-o", "comm=", "-p", pid_text.as_str()];
+    let output = ["/bin/ps", "ps"].into_iter().find_map(|program| {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    })?;
     let text = String::from_utf8_lossy(&output.stdout);
     let name = text.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
     (!name.is_empty()).then(|| name.to_string())

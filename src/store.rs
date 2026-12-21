@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::mihomo::{restrict_dir, restrict_file};
 use crate::config::{
-    default_rules, normalize_rules, public_proxy, validate_port, Proxy, ProxyMode, PublicNode,
-    SkippedNode,
+    default_rules, normalize_dns_servers, normalize_rules, public_proxy, validate_port, DnsOptions,
+    Proxy, ProxyMode, PublicNode, SkippedNode,
 };
 use crate::error::{AppError, AppResult};
 use crate::subscription::SubResult;
@@ -34,6 +34,10 @@ pub struct Settings {
     pub mixed_port: u16,
     pub proxy_mode: ProxyMode,
     pub rules: Vec<String>,
+    pub block_ads: bool,
+    pub ipv6: bool,
+    pub dns: DnsOptions,
+    pub lan_share: bool,
     pub skipped: Vec<SkippedNode>,
     pub core_type: CoreKind,
     pub refresh_minutes: u32,
@@ -52,6 +56,10 @@ impl Default for Settings {
             mixed_port: crate::paths::default_mixed_port(),
             proxy_mode: ProxyMode::Global,
             rules: default_rules(),
+            block_ads: false,
+            ipv6: false,
+            dns: DnsOptions::default(),
+            lan_share: false,
             skipped: Vec::new(),
             core_type: CoreKind::default(),
             refresh_minutes: DEFAULT_REFRESH_MINUTES,
@@ -137,6 +145,30 @@ impl Store {
             settings.mirrors = crate::install::default_mirrors();
             self.migrated_mirrors = true;
         }
+        const LEGACY_DEFAULT_RULES: [&str; 13] = [
+            "GEOSITE,private,DIRECT",
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+            "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve",
+            "IP-CIDR6,::1/128,DIRECT,no-resolve",
+            "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
+            "GEOSITE,apple-cn,DIRECT",
+            "GEOSITE,google-cn,DIRECT",
+            "GEOSITE,cn,DIRECT",
+            "GEOIP,CN,DIRECT",
+            "MATCH,PROXY",
+        ];
+        if settings
+            .rules
+            .iter()
+            .map(String::as_str)
+            .eq(LEGACY_DEFAULT_RULES.iter().copied())
+        {
+            settings.rules = default_rules();
+            self.migrated_mirrors = true;
+        }
         let mut migrated = self.migrated_mirrors;
         self.migrated_mirrors = false;
         if settings.version < SETTINGS_VERSION {
@@ -211,6 +243,32 @@ impl Store {
         self.settings.rules = default_rules();
         self.save()?;
         Ok(self.settings.rules.clone())
+    }
+
+    pub fn set_block_ads(&mut self, enabled: bool) -> AppResult<()> {
+        self.settings.block_ads = enabled;
+        self.save()
+    }
+
+    pub fn set_ipv6(&mut self, enabled: bool) -> AppResult<()> {
+        self.settings.ipv6 = enabled;
+        self.save()
+    }
+
+    pub fn set_dns(&mut self, dns: DnsOptions) -> AppResult<DnsOptions> {
+        let normalized = DnsOptions {
+            enabled: dns.enabled,
+            domestic: normalize_dns_servers(&dns.domestic)?,
+            foreign: normalize_dns_servers(&dns.foreign)?,
+        };
+        self.settings.dns = normalized.clone();
+        self.save()?;
+        Ok(normalized)
+    }
+
+    pub fn set_lan_share(&mut self, enabled: bool) -> AppResult<()> {
+        self.settings.lan_share = enabled;
+        self.save()
     }
 
     pub fn set_core_kind(&mut self, kind: CoreKind) -> AppResult<()> {
