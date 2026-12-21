@@ -353,8 +353,14 @@ async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> A
                     return Ok(());
                 }
                 if daemon::take_request(&paths::reload_request_path(), owner) {
-                    if let Err(error) = core.restart().await {
-                        eprintln!("重载失败：{}", error.message);
+                    let reload = lock_store(store).reload().map_err(|error| error.message);
+                    match reload {
+                        Ok(()) => {
+                            if let Err(error) = core.restart().await {
+                                eprintln!("重载失败：{}", error.message);
+                            }
+                        }
+                        Err(message) => eprintln!("设置重新读取失败：{message}"),
                     }
                 }
             }
@@ -413,9 +419,13 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
                     return;
                 }
                 if daemon::take_request(&paths::reload_request_path(), owner) {
-                    match core.restart().await {
-                        Ok(()) => sync_daemon_core_pid(&core),
-                        Err(error) => eprintln!("[daemon] 重载失败：{}", error.message),
+                    let reload = lock_store(&store).reload().map_err(|error| error.message);
+                    match reload {
+                        Ok(()) => match core.restart().await {
+                            Ok(()) => sync_daemon_core_pid(&core),
+                            Err(error) => eprintln!("[daemon] 重载失败：{}", error.message),
+                        },
+                        Err(message) => eprintln!("[daemon] 设置重新读取失败：{message}"),
                     }
                 }
                 if core.status().state == CoreState::Stopped {

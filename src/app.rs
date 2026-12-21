@@ -386,6 +386,8 @@ pub struct App {
     pub update_check_pending: bool,
     pub lan_snapshot: crate::lan::LanSnapshot,
     lan_checked_at: Option<std::time::Instant>,
+    lan_stale: bool,
+    pub stop_daemon_hosted: bool,
 }
 
 impl App {
@@ -439,12 +441,14 @@ impl App {
             update_check_pending: false,
             lan_snapshot: crate::lan::LanSnapshot::default(),
             lan_checked_at: None,
+            lan_stale: true,
+            stop_daemon_hosted: false,
         }
     }
 
     pub fn bootstrap_local(&mut self) {
         self.refresh_local();
-        self.refresh_lan(true);
+        self.invalidate_lan();
         self.sync_texts();
         self.logs = if self.core.external_running() {
             self.core
@@ -462,15 +466,21 @@ impl App {
         self.clamp_selection();
     }
 
-    pub fn refresh_lan(&mut self, force: bool) {
+    pub fn invalidate_lan(&mut self) {
+        self.lan_stale = true;
+    }
+
+    pub fn lan_due(&self) -> bool {
         const TTL: std::time::Duration = std::time::Duration::from_secs(30);
-        if !force
-            && self
-                .lan_checked_at
-                .is_some_and(|at| at.elapsed() < TTL)
-        {
-            return;
-        }
+        self.lan_stale
+            || self.lan_checked_at.map_or(true, |at| at.elapsed() >= TTL)
+    }
+
+    pub fn begin_lan(&mut self) {
+        self.lan_stale = false;
+    }
+
+    pub fn lan_query(&self) -> (u16, Option<std::path::PathBuf>) {
         let (port, fallback) = {
             let store = lock_store(&self.store);
             let settings = store.settings();
@@ -479,8 +489,11 @@ impl App {
                 paths::core_dir().join(settings.core_type.file_name()),
             )
         };
-        let program = self.core.resolve_core_path().unwrap_or(fallback);
-        self.lan_snapshot = crate::lan::detect(port, Some(program.as_path()));
+        (port, Some(self.core.resolve_core_path().unwrap_or(fallback)))
+    }
+
+    pub fn apply_lan(&mut self, snapshot: crate::lan::LanSnapshot) {
+        self.lan_snapshot = snapshot;
         self.lan_checked_at = Some(std::time::Instant::now());
     }
 
@@ -630,9 +643,6 @@ impl App {
             } else {
                 toast.remaining -= 1;
             }
-        }
-        if self.view == View::Core {
-            self.refresh_lan(false);
         }
     }
 
@@ -788,6 +798,7 @@ impl App {
         self.status = self.core.status();
         match self.status.state {
             CoreState::Running | CoreState::Starting => {
+                self.stop_daemon_hosted = self.core.hosted_by_daemon();
                 self.confirm = Some(ConfirmAction::StopCore);
                 Vec::new()
             }
@@ -1543,11 +1554,20 @@ impl App {
                 return Ok(CommandOutcome::Background(background_start(core, store)));
             }
             AppCommand::StopCore => {
-                self.push_toast(ToastLevel::Info, "正在停止核心…".to_string());
-                return Ok(CommandOutcome::Background(background_stop(core)));
+                let daemon = self.stop_daemon_hosted;
+                self.push_toast(
+                    ToastLevel::Info,
+                    if daemon {
+                        "正在停止后台服务…"
+                    } else {
+                        "正在停止核心…"
+                    }
+                    .to_string(),
+                );
+                return Ok(CommandOutcome::Background(background_stop(core, daemon)));
             }
             AppCommand::RefreshAll => {
-                self.refresh_lan(true);
+                self.invalidate_lan();
                 self.core_version_pending = true;
                 self.platform_info_pending = true;
                 return Ok(CommandOutcome::Background(background_refresh()));
@@ -1602,7 +1622,7 @@ impl App {
                 match result {
                     Ok(()) => {
                         self.core.clear_delays();
-                        self.refresh_lan(true);
+                        self.invalidate_lan();
                         self.core_version_pending = true;
                         let expected = paths::core_dir().join(kind.file_name());
                         if expected.is_file() {
@@ -1634,7 +1654,7 @@ impl App {
                 match result {
                     Ok(()) => {
                         self.refresh_local();
-                        self.refresh_lan(true);
+                        self.invalidate_lan();
                         self.push_toast(
                             ToastLevel::Success,
                             format!("代理端口已设置为 {port}（重启核心后生效）"),
@@ -1650,7 +1670,7 @@ impl App {
                 };
                 match result {
                     Ok(()) => {
-                        self.refresh_lan(true);
+                        self.invalidate_lan();
                         let message = if enabled {
                             let firewall_note = match self.lan_snapshot.firewall {
                                 crate::lan::FirewallState::Allowed => "；防火墙已放行",
@@ -1712,7 +1732,7 @@ impl App {
             AppCommand::SetCoreDir(value) => match paths::save_core_dir(&value) {
                 Ok(()) => {
                     self.core_version_pending = true;
-                    self.refresh_lan(true);
+                    self.invalidate_lan();
                     let dir = paths::core_dir();
                     let kind = self.current_core_kind();
                     let expected = dir.join(kind.file_name());
@@ -1737,7 +1757,6 @@ impl App {
             },
         }
         self.refresh_local();
-        self.refresh_lan(false);
         self.sync_texts();
         Ok(CommandOutcome::Done)
     }
@@ -1932,14 +1951,15 @@ fn background_start(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> Backgrou
     })
 }
 
-fn background_stop(core: Arc<MihomoCore>) -> BackgroundFuture {
+fn background_stop(core: Arc<MihomoCore>, daemon: bool) -> BackgroundFuture {
     Box::pin(async move {
+        let message = if daemon {
+            "后台服务已停止，系统代理已恢复原设置"
+        } else {
+            "核心已停止，系统代理已恢复原设置"
+        };
         match core.stop().await {
-            Ok(()) => background_result(
-                ToastLevel::Success,
-                "核心已停止，系统代理已恢复原设置",
-                true,
-            ),
+            Ok(()) => background_result(ToastLevel::Success, message, true),
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
     })

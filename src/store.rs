@@ -81,7 +81,6 @@ pub struct SubscriptionSummary {
 pub struct Store {
     settings: Settings,
     file_path: PathBuf,
-    migrated_mirrors: bool,
 }
 
 impl Store {
@@ -96,7 +95,6 @@ impl Store {
         let mut store = Self {
             settings: Settings::default(),
             file_path: file_path.clone(),
-            migrated_mirrors: false,
         };
         if file_path != legacy_path && !legacy_path.as_os_str().is_empty() {
             if legacy_path.is_file() && !file_path.is_file() {
@@ -141,9 +139,10 @@ impl Store {
         if !REFRESH_MINUTE_OPTIONS.contains(&settings.refresh_minutes) {
             settings.refresh_minutes = DEFAULT_REFRESH_MINUTES;
         }
+        let mut migrated = false;
         if crate::install::is_prior_default_mirrors(&settings.mirrors) {
             settings.mirrors = crate::install::default_mirrors();
-            self.migrated_mirrors = true;
+            migrated = true;
         }
         const LEGACY_DEFAULT_RULES: [&str; 13] = [
             "GEOSITE,private,DIRECT",
@@ -167,10 +166,8 @@ impl Store {
             .eq(LEGACY_DEFAULT_RULES.iter().copied())
         {
             settings.rules = default_rules();
-            self.migrated_mirrors = true;
+            migrated = true;
         }
-        let mut migrated = self.migrated_mirrors;
-        self.migrated_mirrors = false;
         if settings.version < SETTINGS_VERSION {
             if settings.version < 2 && settings.refresh_minutes == 60 {
                 settings.refresh_minutes = DEFAULT_REFRESH_MINUTES;
@@ -183,6 +180,10 @@ impl Store {
             self.save()?;
         }
         Ok(())
+    }
+
+    pub fn reload(&mut self) -> AppResult<()> {
+        self.read()
     }
 
     pub fn settings(&self) -> &Settings {

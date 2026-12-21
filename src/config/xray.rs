@@ -5,6 +5,7 @@ use serde_json::{json, Map, Value};
 
 use crate::config::mihomo::restrict_dir;
 use crate::config::{default_rules, validate_port, Proxy, ProxyMode};
+use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
 
 pub struct XrayOptions {
@@ -19,48 +20,15 @@ pub struct XrayOptions {
     pub lan_share: bool,
 }
 
-const SUPPORTED_RULE_KINDS: [&str; 10] = [
-    "DOMAIN",
-    "DOMAIN-SUFFIX",
-    "DOMAIN-KEYWORD",
-    "IP-CIDR",
-    "IP-CIDR6",
-    "GEOSITE",
-    "GEOIP",
-    "DST-PORT",
-    "NETWORK",
-    "MATCH",
-];
-
 pub fn supported_rule_kinds() -> &'static [&'static str] {
-    &SUPPORTED_RULE_KINDS
+    crate::config::rule_support(CoreKind::Xray)
 }
 
 pub fn unsupported_rule_kinds(rules: &[String]) -> Vec<(String, usize)> {
-    tally_unsupported(rules, &SUPPORTED_RULE_KINDS)
-}
-
-pub(crate) fn tally_unsupported(
-    rules: &[String],
-    supported: &[&str],
-) -> Vec<(String, usize)> {
-    let mut counts: Vec<(String, usize)> = Vec::new();
-    for rule in rules {
-        let kind = rule
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
-        if kind.is_empty() || supported.contains(&kind.as_str()) {
-            continue;
-        }
-        match counts.iter_mut().find(|(name, _)| *name == kind) {
-            Some((_, count)) => *count += 1,
-            None => counts.push((kind, 1)),
-        }
-    }
-    counts
+    crate::config::check_rules(CoreKind::Xray, rules)
+        .into_iter()
+        .map(|issue| (issue.kind, issue.count))
+        .collect()
 }
 
 fn opt_str(proxy: &Proxy, key: &str) -> Option<String> {

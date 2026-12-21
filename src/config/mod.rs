@@ -183,7 +183,7 @@ pub fn normalize_dns_servers(raw: &[String]) -> AppResult<Vec<String>> {
                 "udp" | "tcp" | "tls" | "https" | "quic" | "h3" | "dhcp" | "system"
             ) {
                 return Err(AppError::bad_request(format!(
-                    "DNS 上游协议不受支持：{scheme}（可用 udp / tcp / tls / https / quic / h3 / dhcp）"
+                    "DNS 上游协议不受支持：{scheme}（可用 udp / tcp / tls / https / quic / h3 / dhcp / system）"
                 )));
             }
         }
@@ -211,6 +211,44 @@ pub fn normalize_dns_servers(raw: &[String]) -> AppResult<Vec<String>> {
         )));
     }
     Ok(servers)
+}
+
+const MIHOMO_DNS_SCHEMES: [&str; 8] = [
+    "udp", "tcp", "tls", "https", "quic", "h3", "dhcp", "system",
+];
+const XRAY_DNS_SCHEMES: [&str; 3] = ["udp", "tcp", "https"];
+const SINGBOX_DNS_SCHEMES: [&str; 8] = [
+    "udp", "tcp", "tls", "https", "quic", "h3", "dhcp", "system",
+];
+
+pub fn dns_schemes(core: CoreKind) -> &'static [&'static str] {
+    match core {
+        CoreKind::Mihomo => &MIHOMO_DNS_SCHEMES,
+        CoreKind::Xray => &XRAY_DNS_SCHEMES,
+        CoreKind::SingBox => &SINGBOX_DNS_SCHEMES,
+    }
+}
+
+pub fn check_dns_for(core: CoreKind, dns: &DnsOptions) -> AppResult<()> {
+    if !dns.enabled {
+        return Ok(());
+    }
+    let allowed = dns_schemes(core);
+    for item in dns.domestic.iter().chain(dns.foreign.iter()) {
+        let value = item.trim();
+        let Some((scheme, _)) = value.split_once("://") else {
+            continue;
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        if !allowed.contains(&scheme.as_str()) {
+            return Err(AppError::bad_request(format!(
+                "{} 不支持 DNS 上游协议 {scheme}：{value}（可用 {}）",
+                core.label(),
+                allowed.join(" / ")
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -332,15 +370,27 @@ pub fn rule_kind(rule: &str) -> String {
 }
 
 pub fn is_geosite_rule(rule: &str) -> bool {
-    rule_kind(rule) == "GEOSITE"
+    contains_rule_kind(rule, "GEOSITE")
 }
 
 pub fn is_geoip_rule(rule: &str) -> bool {
-    rule_kind(rule) == "GEOIP"
+    contains_rule_kind(rule, "GEOIP")
 }
 
 pub fn is_geo_rule(rule: &str) -> bool {
     is_geosite_rule(rule) || is_geoip_rule(rule)
+}
+
+fn contains_rule_kind(rule: &str, target: &str) -> bool {
+    let kind = rule_kind(rule);
+    if kind == target {
+        return true;
+    }
+    if !matches!(kind.as_str(), "AND" | "OR" | "NOT") {
+        return false;
+    }
+    rule.split(|ch: char| matches!(ch, '(' | ')' | ',' | ' '))
+        .any(|part| part.trim().eq_ignore_ascii_case(target))
 }
 
 pub fn is_match_rule(rule: &str) -> bool {
@@ -404,6 +454,16 @@ pub fn normalize_rules(raw_rules: &[String]) -> AppResult<Vec<String>> {
         return Err(AppError::bad_request("至少需要一条分流规则"));
     }
     let rules = ensure_fallback(rules);
+    let last = rules.len().saturating_sub(1);
+    if rules
+        .iter()
+        .enumerate()
+        .any(|(index, rule)| index != last && is_match_rule(rule))
+    {
+        return Err(AppError::bad_request(
+            "MATCH 兜底规则只能出现一次且必须位于最后一条",
+        ));
+    }
     if rules.len() > MAX_RULES {
         return Err(AppError::bad_request(format!(
             "规则数量超过上限（{MAX_RULES} 条，未包含 MATCH 兜底规则时需为其预留 1 条）"
@@ -420,12 +480,29 @@ pub fn ensure_fallback(mut rules: Vec<String>) -> Vec<String> {
 }
 
 pub fn effective_rules(rules: &[String], block_ads: bool) -> Vec<String> {
-    let mut source = if rules.is_empty() {
+    let source = if rules.is_empty() {
         default_rules()
     } else {
         rules.to_vec()
     };
-    source = ensure_fallback(source);
+    let mut last_match: Option<String> = None;
+    let mut source: Vec<String> = source
+        .into_iter()
+        .filter(|rule| {
+            if is_match_rule(rule) {
+                if last_match.is_none() {
+                    last_match = Some(rule.clone());
+                }
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    match last_match {
+        Some(rule) => source.push(rule),
+        None => source.push(DEFAULT_FALLBACK.to_string()),
+    }
     if block_ads
         && !source
             .iter()

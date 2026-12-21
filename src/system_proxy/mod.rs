@@ -256,14 +256,65 @@ pub fn process_is_running(pid: u32) -> bool {
     if cfg!(windows) {
         return process_name(pid).is_some();
     }
+    if process_is_zombie(pid) {
+        return false;
+    }
     if Path::new(&format!("/proc/{pid}")).exists() {
         return true;
     }
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
+    ["/bin/kill", "kill"]
+        .into_iter()
+        .find_map(|program| {
+            std::process::Command::new(program)
+                .args(["-0", &pid.to_string()])
+                .status()
+                .ok()
+        })
         .map(|status| status.success())
         .unwrap_or(true)
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_zombie(pid: u32) -> bool {
+    let Ok(content) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, rest)) = content.rsplit_once(')') else {
+        return false;
+    };
+    matches!(rest.trim_start().chars().next(), Some('Z') | Some('X'))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_is_zombie(_pid: u32) -> bool {
+    false
+}
+
+pub fn process_path(pid: u32) -> Option<std::path::PathBuf> {
+    if pid == 0 || cfg!(windows) {
+        return None;
+    }
+    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        let text = exe.to_string_lossy();
+        let cleaned = text.trim_end_matches(" (deleted)").trim();
+        if !cleaned.is_empty() {
+            return Some(crate::paths::simplify_path(std::path::PathBuf::from(
+                cleaned,
+            )));
+        }
+    }
+    let pid_text = pid.to_string();
+    let args = ["-o", "comm=", "-p", pid_text.as_str()];
+    let output = ["/bin/ps", "ps"].into_iter().find_map(|program| {
+        std::process::Command::new(program)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    })?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    text.starts_with('/')
+        .then(|| crate::paths::simplify_path(std::path::PathBuf::from(text)))
 }
 
 pub fn process_name(pid: u32) -> Option<String> {
@@ -317,18 +368,39 @@ pub fn process_matches(pid: u32, names: &[String]) -> bool {
 
 pub fn terminate_process(pid: u32) {
     if cfg!(windows) {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output();
-    } else {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status();
+        windows_terminate(pid);
+        return;
     }
+    kill_signal(pid, "-TERM");
+    for _ in 0..10 {
+        if !process_is_running(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    kill_signal(pid, "-KILL");
+}
+
+#[cfg(windows)]
+fn windows_terminate(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+#[cfg(not(windows))]
+fn windows_terminate(_pid: u32) {}
+
+fn kill_signal(pid: u32, signal: &str) {
+    let _ = ["/bin/kill", "kill"].into_iter().find_map(|program| {
+        std::process::Command::new(program)
+            .args([signal, &pid.to_string()])
+            .status()
+            .ok()
+    });
 }
 
 #[cfg(windows)]

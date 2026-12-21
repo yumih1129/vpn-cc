@@ -29,6 +29,7 @@ enum UiEvent {
     Core(CoreEvent),
     Conns(Connections),
     Nodes(Vec<PublicNode>),
+    Lan(crate::lan::LanSnapshot),
     Background(BackgroundResult),
     Install(InstallProgress),
 }
@@ -344,6 +345,21 @@ fn spawn_nodes_refresh(
     true
 }
 
+fn spawn_lan_detect(
+    port: u16,
+    program: Option<std::path::PathBuf>,
+    sender: &mpsc::UnboundedSender<UiEvent>,
+) {
+    let sender = sender.clone();
+    tokio::spawn(async move {
+        let snapshot =
+            tokio::task::spawn_blocking(move || crate::lan::detect(port, program.as_deref()))
+                .await
+                .unwrap_or_default();
+        let _ = sender.send(UiEvent::Lan(snapshot));
+    });
+}
+
 pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResult<()> {
     let mut terminal = ratatui::init();
     let mut app = App::new(core.clone(), store.clone());
@@ -416,6 +432,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let mut node_test_pending = false;
     let mut node_test_at: Option<tokio::time::Instant> = None;
     let mut nodes_refresh_pending = false;
+    let mut lan_pending = false;
     let shutdown = crate::cli::shutdown_signal();
     tokio::pin!(shutdown);
     let outcome: AppResult<()> = async {
@@ -432,6 +449,12 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
             }
             if nodes_refresh_pending && spawn_nodes_refresh(&core, &sender, &nodes_busy) {
                 nodes_refresh_pending = false;
+            }
+            if !lan_pending && app.lan_due() {
+                let (port, program) = app.lan_query();
+                lan_pending = true;
+                app.begin_lan();
+                spawn_lan_detect(port, program, &sender);
             }
             if let Some(target) = app.install_request.take() {
                 let (mirror_env, mirror_mode) = {
@@ -512,6 +535,11 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         }
                         Some(UiEvent::Nodes(nodes)) => {
                             app.apply_nodes(nodes);
+                            dirty = true;
+                        }
+                        Some(UiEvent::Lan(snapshot)) => {
+                            lan_pending = false;
+                            app.apply_lan(snapshot);
                             dirty = true;
                         }
                         Some(UiEvent::Resize) => {

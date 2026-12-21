@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 use vpn_cc::config::mihomo::{create_mihomo_config, serialize_mihomo_config, ConfigOptions};
 use vpn_cc::config::singbox::{self, create_singbox_config, SingBoxOptions, SingBoxSchema};
 use vpn_cc::config::xray::{self, create_xray_config, XrayOptions};
-use vpn_cc::config::{normalize_rules, DnsOptions, Proxy, ProxyMode};
+use vpn_cc::config::{
+    check_dns_for, effective_rules, is_geo_rule, is_geoip_rule, is_geosite_rule, normalize_rules,
+    DnsOptions, Proxy, ProxyMode,
+};
+use vpn_cc::core::CoreKind;
 
 fn sample_proxy(name: &str) -> Proxy {
     let mut options = BTreeMap::new();
@@ -510,4 +514,92 @@ fn lan_share_exposes_proxy_on_all_interfaces() {
     .expect("生成 sing-box 默认配置");
     assert_eq!(disabled["inbounds"][0]["listen"], "127.0.0.1");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_match_rule_before_the_last_entry() {
+    assert!(normalize_rules(&[
+        "MATCH,PROXY".to_string(),
+        "DOMAIN,a.com,DIRECT".to_string()
+    ])
+    .is_err());
+    assert!(normalize_rules(&[
+        "MATCH,PROXY".to_string(),
+        "MATCH,DIRECT".to_string()
+    ])
+    .is_err());
+    assert_eq!(
+        normalize_rules(&["DOMAIN,a.com,DIRECT".to_string()]).expect("补齐兜底"),
+        vec!["DOMAIN,a.com,DIRECT", "MATCH,PROXY"]
+    );
+    assert_eq!(
+        effective_rules(
+            &[
+                "MATCH,PROXY".to_string(),
+                "DOMAIN,a.com,DIRECT".to_string()
+            ],
+            false
+        ),
+        vec!["DOMAIN,a.com,DIRECT", "MATCH,PROXY"],
+        "启动时应把 MATCH 兜底移到末尾"
+    );
+    assert_eq!(
+        effective_rules(
+            &[
+                "MATCH,DIRECT".to_string(),
+                "DOMAIN,a.com,DIRECT".to_string(),
+                "MATCH,PROXY".to_string()
+            ],
+            false
+        ),
+        vec!["DOMAIN,a.com,DIRECT", "MATCH,DIRECT"],
+        "多个 MATCH 时应保留第一条并归位到末尾"
+    );
+}
+
+#[test]
+fn detects_geo_rules_nested_in_logical_rules() {
+    assert!(is_geosite_rule("AND,((GEOSITE,cn),(NETWORK,tcp)),PROXY"));
+    assert!(is_geoip_rule("NOT,((GEOIP,cn)),DIRECT"));
+    assert!(is_geo_rule("OR,((GEOSITE,cn),(DOMAIN,a.com)),PROXY"));
+    assert!(!is_geo_rule("DOMAIN,a.com,DIRECT"));
+}
+
+#[test]
+fn dns_scheme_support_is_checked_per_core() {
+    let dns = DnsOptions {
+        enabled: true,
+        domestic: vec!["system://".to_string()],
+        foreign: vec!["https://1.1.1.1/dns-query".to_string()],
+    };
+    assert!(check_dns_for(CoreKind::Mihomo, &dns).is_ok());
+    assert!(
+        check_dns_for(CoreKind::Xray, &dns).is_err(),
+        "xray 不支持 system:// DNS 上游"
+    );
+    let disabled = DnsOptions {
+        enabled: false,
+        ..dns.clone()
+    };
+    assert!(check_dns_for(CoreKind::Xray, &disabled).is_ok());
+}
+
+#[test]
+fn singbox_port_range_and_node_match_target() {
+    let singbox = singbox_options(
+        ProxyMode::Rule,
+        vec![
+            "DST-PORT,8000-8010,DIRECT".to_string(),
+            "MATCH,A".to_string(),
+        ],
+    );
+    let config = create_singbox_config(&[singbox_proxy("A")], &singbox).expect("生成 sing-box 配置");
+    let rules = config["route"]["rules"].as_array().expect("路由规则");
+    let range = rules
+        .iter()
+        .find(|rule| rule.get("port_range").is_some())
+        .expect("应生成端口范围规则");
+    assert_eq!(range["port_range"], serde_json::json!(["8000:8010"]));
+    assert_eq!(range["outbound"], "DIRECT");
+    assert_eq!(config["route"]["final"], "A", "MATCH 应支持指向节点");
 }

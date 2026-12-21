@@ -133,6 +133,28 @@ fn server_list(items: &[String]) -> Value {
     Value::Sequence(items.iter().map(|item| text(item.clone())).collect())
 }
 
+fn bootstrap_dns(dns: &DnsOptions) -> Vec<String> {
+    let mut servers: Vec<String> = dns
+        .domestic
+        .iter()
+        .chain(dns.foreign.iter())
+        .map(|item| item.trim())
+        .filter(|item| !item.contains("://"))
+        .filter(|item| {
+            item.parse::<std::net::IpAddr>().is_ok()
+                || item
+                    .split_once(':')
+                    .is_some_and(|(host, _)| host.parse::<std::net::IpAddr>().is_ok())
+        })
+        .take(2)
+        .map(str::to_string)
+        .collect();
+    if servers.is_empty() {
+        servers = vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()];
+    }
+    servers
+}
+
 fn dns_mapping(options: &ConfigOptions) -> Option<Mapping> {
     let dns = options.dns.sanitized();
     if !dns.enabled {
@@ -142,10 +164,7 @@ fn dns_mapping(options: &ConfigOptions) -> Option<Mapping> {
     mapping.insert(text("enable"), Value::Bool(true));
     mapping.insert(text("ipv6"), Value::Bool(options.ipv6));
     mapping.insert(text("enhanced-mode"), text("redir-host"));
-    mapping.insert(
-        text("default-nameserver"),
-        server_list(&["223.5.5.5".to_string(), "119.29.29.29".to_string()]),
-    );
+    mapping.insert(text("default-nameserver"), server_list(&bootstrap_dns(&dns)));
     mapping.insert(text("nameserver"), server_list(&dns.domestic));
     mapping.insert(text("proxy-server-nameserver"), server_list(&dns.domestic));
     if options.geoip_ready {

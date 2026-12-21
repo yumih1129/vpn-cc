@@ -85,37 +85,31 @@ fn primary_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
+#[cfg(target_os = "linux")]
+const UFW: [&str; 3] = ["/usr/sbin/ufw", "/usr/bin/ufw", "ufw"];
+#[cfg(target_os = "linux")]
+const FIREWALL_CMD: [&str; 3] = ["/usr/bin/firewall-cmd", "/bin/firewall-cmd", "firewall-cmd"];
+#[cfg(target_os = "linux")]
+const SYSTEMCTL: [&str; 3] = ["/bin/systemctl", "/usr/bin/systemctl", "systemctl"];
+#[cfg(windows)]
+const NETSH: [&str; 1] = ["netsh"];
+#[cfg(target_os = "macos")]
+const SOCKETFILTERFW: [&str; 1] = ["/usr/libexec/ApplicationFirewall/socketfilterfw"];
+#[cfg(target_os = "macos")]
+const PFCTL: [&str; 1] = ["/sbin/pfctl"];
+
 fn local_ipv4_addresses() -> Vec<String> {
     let mut found: Vec<Ipv4Addr> = Vec::new();
     #[cfg(windows)]
-    if let Some(text) = command_output("ipconfig", &[]) {
-        for line in text.lines() {
-            if !line.contains("IPv4") {
-                continue;
-            }
-            if let Some(ip) = extract_ipv4(line) {
-                push_ip(&mut found, ip);
-            }
-        }
+    if let Some(text) = command_output(&["ipconfig"], &[]) {
+        collect_windows_addresses(&text, &mut found);
     }
     #[cfg(unix)]
     {
-        let text = command_output("ip", &["-4", "addr", "show"])
-            .or_else(|| command_output("/sbin/ip", &["-4", "addr", "show"]))
-            .or_else(|| command_output("/usr/sbin/ip", &["-4", "addr", "show"]))
-            .or_else(|| command_output("ifconfig", &[]))
-            .or_else(|| command_output("/sbin/ifconfig", &[]))
-            .or_else(|| command_output("/usr/sbin/ifconfig", &[]))
+        let text = command_output(&["ip", "/sbin/ip", "/usr/sbin/ip"], &["-4", "addr", "show"])
+            .or_else(|| command_output(&["ifconfig", "/sbin/ifconfig", "/usr/sbin/ifconfig"], &[]))
             .unwrap_or_default();
-        for line in text.lines() {
-            let trimmed = line.trim_start();
-            if !trimmed.starts_with("inet ") {
-                continue;
-            }
-            if let Some(ip) = extract_ipv4(trimmed) {
-                push_ip(&mut found, ip);
-            }
-        }
+        collect_unix_addresses(&text, &mut found);
     }
     if found.is_empty() {
         if let Some(ip) = primary_ipv4() {
@@ -126,22 +120,91 @@ fn local_ipv4_addresses() -> Vec<String> {
     found.into_iter().map(|ip| ip.to_string()).collect()
 }
 
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program);
-    command.args(args);
-    #[cfg(unix)]
-    command.env("LC_ALL", "C");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+#[cfg(unix)]
+fn collect_unix_addresses(text: &str, found: &mut Vec<Ipv4Addr>) {
+    let mut skipped = false;
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            let mut parts = line
+                .split(|ch: char| ch == ':' || ch.is_whitespace())
+                .filter(|part| !part.is_empty());
+            let first = parts.next().unwrap_or_default();
+            let name = if first.chars().all(|ch| ch.is_ascii_digit()) {
+                parts.next().unwrap_or_default()
+            } else {
+                first
+            };
+            skipped = interface_excluded(name);
+            continue;
+        }
+        if skipped {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("inet ") {
+            continue;
+        }
+        if let Some(ip) = extract_ipv4(trimmed) {
+            push_ip(found, ip);
+        }
     }
-    let output = command.output().ok()?;
-    if !output.status.success() {
-        return None;
+}
+
+#[cfg(any(unix, test))]
+fn interface_excluded(name: &str) -> bool {
+    const EXCLUDED: [&str; 14] = [
+        "lo", "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "utun", "tun", "tap",
+        "bridge", "podman", "cni", "flannel",
+    ];
+    let lower = name.trim().to_ascii_lowercase();
+    !lower.is_empty() && EXCLUDED.iter().any(|prefix| lower.starts_with(prefix))
+}
+
+#[cfg(windows)]
+fn collect_windows_addresses(text: &str, found: &mut Vec<Ipv4Addr>) {
+    let mut skipped = false;
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            skipped = adapter_excluded(line);
+            continue;
+        }
+        if skipped || !line.contains("IPv4") {
+            continue;
+        }
+        if let Some(ip) = extract_ipv4(line) {
+            push_ip(found, ip);
+        }
     }
-    Some(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+#[cfg(any(windows, test))]
+fn adapter_excluded(header: &str) -> bool {
+    const EXCLUDED: [&str; 13] = [
+        "vethernet", "hyper-v", "wsl", "loopback", "teredo", "isatap", "bluetooth", "vmware",
+        "virtualbox", "docker", "tailscale", "zerotier", "tap-windows",
+    ];
+    let lower = header.to_ascii_lowercase();
+    EXCLUDED.iter().any(|keyword| lower.contains(keyword))
+}
+
+fn command_output(programs: &[&str], args: &[&str]) -> Option<String> {
+    programs.iter().find_map(|program| {
+        let mut command = Command::new(program);
+        command.args(args);
+        #[cfg(unix)]
+        command.env("LC_ALL", "C");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.output().ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).to_string())
+    })
 }
 
 fn detect_firewall(port: u16, program: Option<&Path>) -> FirewallState {
@@ -154,12 +217,12 @@ fn detect_firewall(port: u16, program: Option<&Path>) -> FirewallState {
         let _ = program;
         macos_firewall(port)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
         let _ = program;
         linux_firewall(port)
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (port, program);
         FirewallState::Unknown
@@ -168,7 +231,7 @@ fn detect_firewall(port: u16, program: Option<&Path>) -> FirewallState {
 
 #[cfg(windows)]
 fn windows_firewall(port: u16, program: Option<&Path>) -> FirewallState {
-    let Some(state) = command_output("netsh", &["advfirewall", "show", "allprofiles", "state"])
+    let Some(state) = command_output(&NETSH, &["advfirewall", "show", "allprofiles", "state"])
     else {
         return FirewallState::Unknown;
     };
@@ -177,7 +240,7 @@ fn windows_firewall(port: u16, program: Option<&Path>) -> FirewallState {
         return FirewallState::Allowed;
     }
     match command_output(
-        "netsh",
+        &NETSH,
         &[
             "advfirewall",
             "firewall",
@@ -425,24 +488,18 @@ fn netsh_rules_firewall(
     active: [bool; 3],
     program: Option<&str>,
 ) -> FirewallState {
-    let mut allowed = false;
-    let mut blocked = false;
+    let mut parsed: Vec<NetshRule> = Vec::new();
     let mut current = NetshRule::default();
-    let mut evaluate = |rule: &NetshRule| {
-        if !netsh_rule_applies(rule, port, active, program) {
-            return;
-        }
-        if rule.block {
-            blocked = true;
-        } else if rule.allow {
-            allowed = true;
-        }
-    };
+    let mut current_parsed = false;
     for line in rules.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            evaluate(&current);
-            current = NetshRule::default();
+            if current_parsed {
+                parsed.push(std::mem::take(&mut current));
+            } else {
+                current = NetshRule::default();
+            }
+            current_parsed = false;
             continue;
         }
         let Some((key, value)) = trimmed.split_once(':') else {
@@ -450,18 +507,20 @@ fn netsh_rules_firewall(
         };
         let key = key.trim().to_ascii_lowercase();
         let value = value.trim();
-        match key.as_str() {
+        let recognized = match key.as_str() {
             "enabled" | "已启用" | "已啟用" => {
                 current.enabled = value.eq_ignore_ascii_case("yes")
                     || value == "是"
                     || value == "启用"
                     || value == "啟用";
+                true
             }
             "direction" | "方向" => {
                 current.inbound = value.eq_ignore_ascii_case("in")
                     || value == "入"
                     || value == "入站"
                     || value == "inbound";
+                true
             }
             "action" | "操作" | "動作" => {
                 current.allow = value.eq_ignore_ascii_case("allow")
@@ -471,14 +530,17 @@ fn netsh_rules_firewall(
                     || value == "阻止"
                     || value == "封锁"
                     || value == "封鎖";
+                true
             }
             "protocol" | "协议" | "協定" | "通訊協定" => {
                 current.protocol_tcp = value.eq_ignore_ascii_case("tcp")
                     || value.eq_ignore_ascii_case("any")
                     || value == "任何";
+                true
             }
             "localport" | "本地端口" | "本機連接埠" => {
                 current.local_port = Some(value.to_string());
+                true
             }
             "program" | "程序" | "程式" => {
                 let program_any = value.is_empty()
@@ -490,20 +552,41 @@ fn netsh_rules_firewall(
                 } else {
                     Some(value.to_string())
                 };
+                true
             }
             "profiles" | "配置文件" | "設定檔" => {
                 let profiles = netsh_rule_profiles(value);
                 current.profiles = profiles;
                 current.profiles_any = profiles == [true; 3];
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if recognized {
+            current_parsed = true;
         }
     }
-    evaluate(&current);
+    if current_parsed {
+        parsed.push(current);
+    }
+    let mut allowed = false;
+    let mut blocked = false;
+    for rule in &parsed {
+        if !netsh_rule_applies(rule, port, active, program) {
+            continue;
+        }
+        if rule.block {
+            blocked = true;
+        } else if rule.allow {
+            allowed = true;
+        }
+    }
     if blocked {
         FirewallState::Blocked
     } else if allowed {
         FirewallState::Allowed
+    } else if parsed.is_empty() {
+        FirewallState::Unknown
     } else {
         FirewallState::Blocked
     }
@@ -563,24 +646,18 @@ fn pf_rules_firewall(rules: &str, port: u16) -> Option<FirewallState> {
 
 #[cfg(target_os = "macos")]
 fn macos_firewall(port: u16) -> FirewallState {
-    let Some(global) = command_output(
-        "/usr/libexec/ApplicationFirewall/socketfilterfw",
-        &["--getglobalstate"],
-    ) else {
+    let Some(global) = command_output(&SOCKETFILTERFW, &["--getglobalstate"]) else {
         return FirewallState::Unknown;
     };
     if let Some(state) = macos_global_state(&global) {
         return state;
     }
-    if let Some(block_all) = command_output(
-        "/usr/libexec/ApplicationFirewall/socketfilterfw",
-        &["--getblockall"],
-    ) {
+    if let Some(block_all) = command_output(&SOCKETFILTERFW, &["--getblockall"]) {
         if macos_block_all_enabled(&block_all) == Some(true) {
             return FirewallState::Blocked;
         }
     }
-    if let Some(rules) = command_output("/sbin/pfctl", &["-s", "rules"]) {
+    if let Some(rules) = command_output(&PFCTL, &["-s", "rules"]) {
         if let Some(state) = pf_rules_firewall(&rules, port) {
             return state;
         }
@@ -588,7 +665,7 @@ fn macos_firewall(port: u16) -> FirewallState {
     FirewallState::Unknown
 }
 
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+#[cfg(any(test, target_os = "linux"))]
 fn ufw_target_matches(target: &str, port: u16) -> bool {
     let target = target.trim();
     if target.eq_ignore_ascii_case("anywhere") || target.eq_ignore_ascii_case("any") {
@@ -615,7 +692,7 @@ fn ufw_target_matches(target: &str, port: u16) -> bool {
     base.parse::<u16>() == Ok(port)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+#[cfg(any(test, target_os = "linux"))]
 fn ufw_status_firewall(status: &str, port: u16) -> FirewallState {
     let lower = status.to_ascii_lowercase();
     if lower.contains("status: inactive") {
@@ -644,7 +721,7 @@ fn ufw_status_firewall(status: &str, port: u16) -> FirewallState {
     }
 }
 
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+#[cfg(any(test, target_os = "linux"))]
 fn ufw_conf_enabled(text: &str) -> Option<bool> {
     for line in text.lines() {
         let trimmed = line.trim();
@@ -662,7 +739,7 @@ fn ufw_conf_enabled(text: &str) -> Option<bool> {
     None
 }
 
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+#[cfg(any(test, target_os = "linux"))]
 fn firewalld_ports_allow(ports: &str, port: u16) -> bool {
     for token in ports.split_whitespace() {
         let (base, proto) = match token.split_once('/') {
@@ -689,19 +766,21 @@ fn firewalld_ports_allow(ports: &str, port: u16) -> bool {
     false
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn command_any_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .output()
-        .ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).to_string())
+#[cfg(target_os = "linux")]
+fn command_any_stdout(programs: &[&str], args: &[&str]) -> Option<String> {
+    programs.iter().find_map(|program| {
+        Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
+    })
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 fn linux_firewall(port: u16) -> FirewallState {
-    if let Some(status) = command_output("ufw", &["status"]) {
+    if let Some(status) = command_output(&UFW, &["status"]) {
         return ufw_status_firewall(&status, port);
     }
     if let Ok(conf) = std::fs::read_to_string("/etc/ufw/ufw.conf") {
@@ -709,18 +788,18 @@ fn linux_firewall(port: u16) -> FirewallState {
             return FirewallState::Allowed;
         }
     }
-    if let Some(state) = command_any_stdout("systemctl", &["is-active", "ufw"]) {
+    if let Some(state) = command_any_stdout(&SYSTEMCTL, &["is-active", "ufw"]) {
         match state.trim() {
             "inactive" | "failed" => return FirewallState::Allowed,
             "active" | "activating" => return FirewallState::Unknown,
             _ => {}
         }
     }
-    if let Some(state) = command_output("firewall-cmd", &["--state"]) {
+    if let Some(state) = command_output(&FIREWALL_CMD, &["--state"]) {
         match state.trim() {
             "not running" => return FirewallState::Allowed,
             "running" => {
-                if let Some(ports) = command_output("firewall-cmd", &["--list-ports"]) {
+                if let Some(ports) = command_output(&FIREWALL_CMD, &["--list-ports"]) {
                     return if firewalld_ports_allow(&ports, port) {
                         FirewallState::Allowed
                     } else {
@@ -732,7 +811,7 @@ fn linux_firewall(port: u16) -> FirewallState {
             _ => {}
         }
     }
-    if let Some(state) = command_any_stdout("systemctl", &["is-active", "firewalld"]) {
+    if let Some(state) = command_any_stdout(&SYSTEMCTL, &["is-active", "firewalld"]) {
         match state.trim() {
             "inactive" | "failed" => return FirewallState::Allowed,
             "active" | "activating" => return FirewallState::Unknown,
@@ -746,6 +825,32 @@ fn linux_firewall(port: u16) -> FirewallState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn returns_unknown_when_netsh_rules_unparsable() {
+        assert_eq!(
+            netsh_rules_firewall("", 7890, [true; 3], None),
+            FirewallState::Unknown
+        );
+        assert_eq!(
+            netsh_rules_firewall("規則名稱:  x\n已啟用2:  是\n", 7890, [true; 3], None),
+            FirewallState::Unknown
+        );
+    }
+
+    #[test]
+    fn excludes_virtual_interfaces_from_lan_addresses() {
+        assert!(interface_excluded("docker0"));
+        assert!(interface_excluded("br-1a2b3c"));
+        assert!(interface_excluded("veth9f1c"));
+        assert!(interface_excluded("utun3"));
+        assert!(interface_excluded("lo0"));
+        assert!(!interface_excluded("eth0"));
+        assert!(!interface_excluded("en0"));
+        assert!(adapter_excluded("以太网适配器 vEthernet (WSL):"));
+        assert!(adapter_excluded("以太网适配器 vEthernet (Default Switch):"));
+        assert!(!adapter_excluded("以太网适配器 以太网:"));
+        assert!(!adapter_excluded("Wireless LAN adapter Wi-Fi:"));
+    }
     #[test]
     fn extracts_first_usable_ipv4() {
         assert_eq!(

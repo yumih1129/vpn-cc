@@ -511,12 +511,31 @@ impl MihomoCore {
         names
     }
 
+    fn known_core_paths(&self) -> Vec<PathBuf> {
+        let mut known: Vec<PathBuf> = CoreKind::ALL
+            .iter()
+            .flat_map(|kind| paths::core_candidates(*kind))
+            .collect();
+        if let Ok(path) = self.resolve_core_path() {
+            known.push(path);
+        }
+        known
+            .into_iter()
+            .map(|path| paths::canonical_path(&path))
+            .collect()
+    }
+
     pub fn is_running(&self) -> bool {
         self.lock().state == CoreState::Running || self.live_session().is_some()
     }
 
     pub fn external_running(&self) -> bool {
         self.lock().pid.is_none() && self.live_session().is_some()
+    }
+
+    pub fn hosted_by_daemon(&self) -> bool {
+        self.live_session()
+            .is_some_and(|session| session.mode == HOST_MODE_DAEMON)
     }
 
     pub fn attach_live_monitor(&self) -> bool {
@@ -686,6 +705,7 @@ impl MihomoCore {
         if proxies.is_empty() {
             return Err(AppError::conflict("请先导入订阅，再启动代理"));
         }
+        crate::config::check_dns_for(kind, &dns)?;
         let executable = self.resolve_core_path()?;
         assert_port_free(mixed_port)?;
         if kind != CoreKind::Xray {
@@ -1065,7 +1085,10 @@ impl MihomoCore {
     }
 
     fn core_process_alive(&self, pid: u32) -> bool {
-        process_name(pid).is_some_and(|name| self.is_core_process_name(&name))
+        if !process_name(pid).is_some_and(|name| self.is_core_process_name(&name)) {
+            return false;
+        }
+        cfg!(windows) || process_is_running(pid)
     }
 
     async fn port_core_owners(&self, port: u16) -> Vec<u32> {
@@ -1074,14 +1097,22 @@ impl MihomoCore {
             .unwrap_or_default()
             .remove(&port)
             .unwrap_or_default();
+        let known = self.known_core_paths();
         let mut owners = Vec::new();
         for pid in pids {
             if pid == std::process::id() {
                 continue;
             }
-            if process_name(pid).is_some_and(|name| self.is_core_process_name(&name)) {
-                owners.push(pid);
+            if !process_name(pid).is_some_and(|name| self.is_core_process_name(&name)) {
+                continue;
             }
+            if let Some(exe) = crate::system_proxy::process_path(pid) {
+                let exe = paths::canonical_path(&exe);
+                if !known.iter().any(|item| *item == exe) {
+                    continue;
+                }
+            }
+            owners.push(pid);
         }
         owners.sort_unstable();
         owners.dedup();
@@ -1108,7 +1139,7 @@ impl MihomoCore {
                 return Ok(());
             }
             for pid in &lingering {
-                terminate_process(*pid);
+                terminate_core(*pid).await;
             }
             if Instant::now() >= deadline {
                 let list = lingering
@@ -1181,10 +1212,10 @@ impl MihomoCore {
         if !graceful {
             for pid in &tracked {
                 if self.core_process_alive(*pid) {
-                    terminate_process(*pid);
+                    terminate_core(*pid).await;
                 }
             }
-            terminate_process(owner);
+            terminate_core(owner).await;
             graceful = crate::daemon::wait_exit(owner, crate::daemon::FORCE_WAIT).await;
         }
         crate::daemon::clear_request(&request);
@@ -1241,7 +1272,7 @@ impl MihomoCore {
             }
             if !exited {
                 if let Some(pid) = pid {
-                    terminate_process(pid);
+                    terminate_core(pid).await;
                     for _ in 0..30 {
                         if self.lock().pid.is_none() {
                             break;
@@ -1252,7 +1283,7 @@ impl MihomoCore {
             }
         } else if pid.is_none() {
             if let Some(session) = self.live_session() {
-                terminate_process(session.pid);
+                terminate_core(session.pid).await;
                 for _ in 0..30 {
                     if !process_is_running(session.pid) {
                         break;
@@ -1785,18 +1816,25 @@ pub fn parse_core_version(output: &str) -> Option<String> {
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+async fn terminate_core(pid: u32) {
+    let _ = tokio::task::spawn_blocking(move || terminate_process(pid)).await;
+}
+
 pub async fn probe_version(kind: CoreKind, executable: &std::path::Path) -> Option<String> {
     let arg = match kind {
         CoreKind::Mihomo => "-v",
         CoreKind::Xray | CoreKind::SingBox => "version",
     };
-    let output = tokio::time::timeout(
-        VERSION_PROBE_TIMEOUT,
-        tokio::process::Command::new(executable).arg(arg).output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut command = tokio::process::Command::new(executable);
+    command.arg(arg);
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = tokio::time::timeout(VERSION_PROBE_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     parse_core_version(&text)
 }

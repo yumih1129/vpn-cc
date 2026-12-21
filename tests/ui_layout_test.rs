@@ -373,6 +373,42 @@ fn renders_formal_confirm_dialog() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn stop_dialog_mentions_daemon_host() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-daemon-dialog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(
+        Store::load(None, Some(&dir)).expect("加载设置"),
+    ));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.stop_daemon_hosted = true;
+    app.confirm = Some(ConfirmAction::StopCore);
+    let terminal = render(&mut app);
+    let text = buffer_text(&terminal);
+    let compact_text = compact(&text);
+    for expected in [
+        "停止后台服务",
+        "确认停止后台托管的代理服务？",
+        "可用vpn-ccstart--daemon重启",
+        "确认停止[Y/Enter]",
+        "取消[N/Esc]",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "后台托管确认弹窗缺少：{expected}\n{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn node(name: &str, delay: Option<u32>) -> PublicNode {
     PublicNode {
         name: name.to_string(),

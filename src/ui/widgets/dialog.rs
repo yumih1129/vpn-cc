@@ -21,8 +21,14 @@ struct ConfirmCopy {
     confirm: &'static str,
 }
 
-fn copy_of(action: ConfirmAction) -> ConfirmCopy {
+fn copy_of(action: ConfirmAction, daemon_hosted: bool) -> ConfirmCopy {
     match action {
+        ConfirmAction::StopCore if daemon_hosted => ConfirmCopy {
+            title: "停止后台服务",
+            question: "确认停止后台托管的代理服务？",
+            note: "将结束后台守护进程并还原系统代理，连接会中断；可用 vpn-cc start --daemon 重启。",
+            confirm: "确认停止",
+        },
         ConfirmAction::StopCore => ConfirmCopy {
             title: "停止核心",
             question: "确认停止本地代理服务？",
@@ -67,7 +73,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let theme = app.theme;
-    let copy = copy_of(action);
+    let copy = copy_of(action, app.stop_daemon_hosted);
 
     let confirm = confirm_label(&copy);
     let actions_width =

@@ -374,15 +374,18 @@ fn push_rule_set(
 
 fn port_match(payload: &str) -> Value {
     let text = payload.trim();
-    if text.contains(':') || text.contains('-') {
-        json!({ "port_range": [text] })
-    } else {
-        let value = match text.parse::<u16>() {
-            Ok(port) => json!(port),
-            Err(_) => json!(text),
-        };
-        json!({ "port": [value] })
+    if let Some((start, end)) = text.split_once('-') {
+        let range = format!("{}:{}", start.trim(), end.trim());
+        return json!({ "port_range": [range] });
     }
+    if text.contains(':') {
+        return json!({ "port_range": [text] });
+    }
+    let value = match text.parse::<u16>() {
+        Ok(port) => json!(port),
+        Err(_) => json!(text),
+    };
+    json!({ "port": [value] })
 }
 
 fn build_route(
@@ -408,14 +411,13 @@ fn build_route(
             continue;
         };
         if kind == "MATCH" {
-            match parts
-                .get(1)
-                .map(|raw| raw.trim().to_ascii_uppercase())
-                .as_deref()
-            {
-                Some("DIRECT") => final_tag = "DIRECT".to_string(),
-                Some("REJECT") => final_reject = true,
-                _ => final_tag = "PROXY".to_string(),
+            match parts.get(1).map(|raw| raw.trim()) {
+                Some(raw) => match target_policy(raw, node_tags) {
+                    Some(RulePolicy::Outbound(tag)) => final_tag = tag,
+                    Some(RulePolicy::Reject) => final_reject = true,
+                    None => final_tag = "PROXY".to_string(),
+                },
+                None => final_tag = "PROXY".to_string(),
             }
             continue;
         }
