@@ -81,10 +81,15 @@ fn normalize_dir(dir: &str) -> String {
 pub fn parse_reg_query(text: &str) -> Option<(String, String)> {
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"Path") {
+        let Some(prefix) = trimmed.get(..4) else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case("Path") {
             continue;
         }
-        let rest = &trimmed[4..];
+        let Some(rest) = trimmed.get(4..) else {
+            continue;
+        };
         if !rest.starts_with(char::is_whitespace) {
             continue;
         }
@@ -305,10 +310,17 @@ mod imp {
             .unwrap_or_default()
     }
 
+    fn run_reg(args: &[&str]) -> std::io::Result<std::process::Output> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = Command::new("reg");
+        command.args(args);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command.output()
+    }
+
     fn query_user_path() -> AppResult<Option<(String, String)>> {
-        let output = Command::new("reg")
-            .args(["query", KEY])
-            .output()
+        let output = run_reg(&["query", KEY])
             .map_err(|error| AppError::internal(format!("调用注册表命令 reg 失败：{error}")))?;
         if !output.status.success() {
             let detail = crate::console::decode_output(&output.stderr)
@@ -329,9 +341,7 @@ mod imp {
     }
 
     fn write_user_path(kind: &str, value: &str) -> AppResult<()> {
-        let output = Command::new("reg")
-            .args(["add", KEY, "/v", NAME, "/t", kind, "/d", value, "/f"])
-            .output()
+        let output = run_reg(&["add", KEY, "/v", NAME, "/t", kind, "/d", value, "/f"])
             .map_err(|error| AppError::internal(format!("调用注册表命令 reg 失败：{error}")))?;
         if !output.status.success() {
             let detail = crate::console::decode_output(&output.stderr)
@@ -467,6 +477,11 @@ mod tests {
         let (kind, value) = parse_reg_query(lower).expect("解析小写 PATH");
         assert_eq!(kind, "REG_EXPAND_SZ");
         assert_eq!(value, r"C:\Tools");
+        let mixed = "\r\nHKEY_CURRENT_USER\\Environment\r\n    路径    REG_SZ    C:\\工具\r\n    Path    REG_EXPAND_SZ    C:\\Tools\r\n";
+        let (kind, value) = parse_reg_query(mixed).expect("跳过非 ASCII 值名后解析 Path");
+        assert_eq!(kind, "REG_EXPAND_SZ");
+        assert_eq!(value, r"C:\Tools");
+        assert!(parse_reg_query("    路径    REG_SZ    C:\\工具").is_none());
     }
 
     #[test]

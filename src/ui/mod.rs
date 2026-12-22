@@ -163,8 +163,11 @@ fn terminate_pid(pid: u32) {
 
 #[cfg(windows)]
 fn terminate_pid(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
 }
 
@@ -192,7 +195,8 @@ fn spawn_install(
         let outcome: Result<(), String> = async {
             let exe = std::env::current_exe().map_err(|error| format!("无法定位运行文件：{error}"))?;
             INSTALL_CANCELLED.store(false, Ordering::SeqCst);
-            let mut child = tokio::process::Command::new(exe)
+            let mut command = tokio::process::Command::new(exe);
+            command
                 .args(target.command_args())
                 .env("CORE_MIRROR", &mirror_env)
                 .env("CORE_MIRROR_MODE", &mirror_mode)
@@ -200,7 +204,13 @@ fn spawn_install(
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
+                .kill_on_drop(true);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = command
                 .spawn()
                 .map_err(|error| format!("无法启动下载进程：{error}"))?;
             if let Some(pid) = child.id() {
@@ -276,6 +286,7 @@ fn spawn_install(
             level,
             message,
             refresh: true,
+            settings_saved: false,
             install_failed,
             core_version: None,
             platform_info: None,
@@ -398,11 +409,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         break;
                     }
                 }
-                Ok(Event::Resize(_, _)) => {
-                    if key_sender.send(UiEvent::Resize).is_err() {
-                        break;
-                    }
-                }
+                Ok(Event::Resize(_, _)) if key_sender.send(UiEvent::Resize).is_err() => break,
                 _ => {}
             },
             Ok(false) => {}
@@ -450,6 +457,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         loop {
             if app.poll_store_changes() {
                 dirty = true;
+                nodes_refresh_pending = true;
             }
             if app.platform_info_pending {
                 app.platform_info_pending = false;
@@ -504,14 +512,12 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
             if running {
                 let due = node_test_pending
                     || node_test_at.is_some_and(|at| tokio::time::Instant::now() >= at);
-                if due {
-                    if spawn_node_test(app.core.clone(), &sender, &node_test_busy) {
-                        node_test_pending = false;
-                        node_test_at = Some(
-                            tokio::time::Instant::now()
-                                + Duration::from_secs(app.refresh_minutes() as u64 * 60),
-                        );
-                    }
+                if due && spawn_node_test(app.core.clone(), &sender, &node_test_busy) {
+                    node_test_pending = false;
+                    node_test_at = Some(
+                        tokio::time::Instant::now()
+                            + Duration::from_secs(app.refresh_minutes() as u64 * 60),
+                    );
                 }
             }
             if dirty && last_draw.elapsed() >= MIN_FRAME_INTERVAL {
@@ -526,7 +532,9 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 maybe = receiver.recv() => {
                     match maybe {
                         Some(UiEvent::Key(key)) => {
-                            let _ = app.poll_store_changes();
+                            if app.poll_store_changes() {
+                                nodes_refresh_pending = true;
+                            }
                             for command in app.handle_key(key) {
                                 match app.execute(command)? {
                                     CommandOutcome::Quit => return Ok(()),

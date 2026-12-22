@@ -21,6 +21,19 @@ use crate::ui::theme::Theme;
 pub const TRAFFIC_SAMPLES: usize = 60;
 const MAX_LOG_LINES: usize = 200;
 const TOAST_TICKS: u16 = 20;
+const CORE_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(PartialEq, Eq)]
+struct CoreFileStamp {
+    path: std::path::PathBuf,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Overview,
@@ -324,6 +337,7 @@ pub struct BackgroundResult {
     pub level: ToastLevel,
     pub message: String,
     pub refresh: bool,
+    pub settings_saved: bool,
     pub core_version: Option<String>,
     pub platform_info: Option<PlatformInfo>,
     pub mirror_probe: Option<Vec<crate::install::MirrorProbe>>,
@@ -402,7 +416,15 @@ pub struct App {
     pub lan_snapshot: crate::lan::LanSnapshot,
     lan_checked_at: Option<std::time::Instant>,
     lan_stale: bool,
-    store_stamp: Option<std::time::SystemTime>,
+    store_stamp: Option<[u8; 32]>,
+    core_stamp: Option<CoreFileStamp>,
+    core_probe_at: Option<std::time::Instant>,
+    config_env_stamp: Option<[u8; 32]>,
+    config_core_dir: Option<String>,
+    config_mihomo_path: Option<String>,
+    config_core_dir_explicit: bool,
+    config_mihomo_path_explicit: bool,
+    config_env_missing: bool,
     pub stop_daemon_hosted: bool,
 }
 
@@ -463,9 +485,19 @@ impl App {
             lan_checked_at: None,
             lan_stale: true,
             store_stamp: None,
+            core_stamp: None,
+            core_probe_at: None,
+            config_env_stamp: None,
+            config_core_dir: None,
+            config_mihomo_path: None,
+            config_core_dir_explicit: false,
+            config_mihomo_path_explicit: false,
+            config_env_missing: false,
             stop_daemon_hosted: false,
         };
         app.store_stamp = app.store_file_stamp();
+        app.reload_core_stamp();
+        app.init_config_env_state();
         app
     }
 
@@ -521,6 +553,7 @@ impl App {
     }
 
     pub fn apply_background(&mut self, result: BackgroundResult) {
+        let settings_saved = result.settings_saved;
         if !result.message.is_empty() {
             self.push_toast(result.level, result.message);
         }
@@ -552,14 +585,19 @@ impl App {
         if result.install_done {
             self.install_task = None;
             self.install_failed = None;
-            self.core_version_pending = true;
-            self.update_state.clear();
+            self.reset_core_runtime_state();
+            self.core_stamp = None;
+            self.core_probe_at = None;
+            self.reload_core_stamp();
         }
         if let Some(failed) = result.install_failed {
             self.install_failed = Some(failed);
         }
         self.refresh_local();
         self.sync_texts();
+        if settings_saved {
+            self.sync_store_stamp();
+        }
     }
 
     fn apply_update_versions(&mut self, versions: Vec<(InstallTarget, Option<String>)>) {
@@ -635,27 +673,230 @@ impl App {
         self.clamp_selection();
     }
 
-    fn store_file_stamp(&self) -> Option<std::time::SystemTime> {
+    fn store_file_stamp(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
         let path = lock_store(&self.store).file_path().to_path_buf();
-        std::fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok()
+        let content = std::fs::read(&path).ok()?;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(&content));
+        Some(digest)
     }
 
-    /// 检测并载入其他进程对设置文件的修改；返回是否发生重载。
-    pub fn poll_store_changes(&mut self) -> bool {
-        let stamp = self.store_file_stamp();
-        if stamp.is_none() || stamp == self.store_stamp {
+    fn core_file_stamp(path: &std::path::Path) -> Option<CoreFileStamp> {
+        let metadata = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(CoreFileStamp {
+                path: path.to_path_buf(),
+                modified: metadata.modified().ok(),
+                created: metadata.created().ok(),
+                len: metadata.len(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(CoreFileStamp {
+                path: path.to_path_buf(),
+                modified: metadata.modified().ok(),
+                created: metadata.created().ok(),
+                len: metadata.len(),
+            })
+        }
+    }
+
+    fn resolve_core_executable_stamp(&self) -> Option<CoreFileStamp> {
+        let path = self.core.resolve_core_path().ok()?;
+        Self::core_file_stamp(&path)
+    }
+
+    fn cached_core_executable_stamp(&self) -> Option<CoreFileStamp> {
+        let stamp = self.core_stamp.as_ref()?;
+        Self::core_file_stamp(&stamp.path)
+    }
+
+    fn reload_core_stamp(&mut self) {
+        self.core_stamp = self.resolve_core_executable_stamp();
+        self.core_probe_at = Some(std::time::Instant::now());
+    }
+
+    fn config_file_stamp(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let content = std::fs::read(paths::config_file()).ok()?;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(&content));
+        Some(digest)
+    }
+
+    fn reload_config_env_stamp(&mut self) {
+        self.config_env_stamp = self.config_file_stamp();
+        self.config_env_missing = false;
+        let (core_dir, mihomo_path) = paths::config_file_env_values();
+        self.config_core_dir = core_dir;
+        self.config_mihomo_path = mihomo_path;
+    }
+
+    fn init_config_env_state(&mut self) {
+        self.reload_config_env_stamp();
+        let env_core_dir = std::env::var("CORE_DIR")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.config_core_dir_explicit =
+            env_core_dir.is_some() && !paths::config_env_key_loaded("CORE_DIR");
+        let env_mihomo_path = std::env::var("MIHOMO_PATH")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.config_mihomo_path_explicit =
+            env_mihomo_path.is_some() && !paths::config_env_key_loaded("MIHOMO_PATH");
+    }
+
+    fn apply_config_env_values(
+        &mut self,
+        core_dir: Option<String>,
+        mihomo_path: Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        if core_dir != self.config_core_dir {
+            if !self.config_core_dir_explicit {
+                paths::set_runtime_core_dir(core_dir.as_deref().unwrap_or(""));
+                changed = true;
+            }
+            self.config_core_dir = core_dir;
+        }
+        if mihomo_path != self.config_mihomo_path {
+            if !self.config_mihomo_path_explicit {
+                paths::set_runtime_mihomo_path(mihomo_path.as_deref());
+                changed = true;
+            }
+            self.config_mihomo_path = mihomo_path;
+        }
+        if changed {
+            self.core_stamp = None;
+            self.core_probe_at = None;
+            self.reload_core_stamp();
+            self.reset_core_runtime_state();
+            self.refresh_local();
+            self.invalidate_lan();
+        }
+        changed
+    }
+
+    fn apply_config_env_changes(&mut self) -> bool {
+        use sha2::Digest;
+
+        let content = match std::fs::read(paths::config_file()) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.config_env_stamp.is_some() && self.config_env_missing {
+                    self.config_env_missing = false;
+                    self.config_env_stamp = None;
+                    return self.apply_config_env_values(None, None);
+                }
+                self.config_env_missing = self.config_env_stamp.is_some();
+                return false;
+            }
+            Err(_) => return false,
+        };
+        self.config_env_missing = false;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&sha2::Sha256::digest(&content));
+        if Some(digest) == self.config_env_stamp {
             return false;
         }
-        let result = lock_store(&self.store).reload();
-        self.store_stamp = self.store_file_stamp();
-        if result.is_err() {
+        self.config_env_stamp = Some(digest);
+        let content = String::from_utf8_lossy(&content);
+        let (core_dir, mihomo_path) = paths::parse_config_env_values(&content);
+        self.apply_config_env_values(core_dir, mihomo_path)
+    }
+
+    fn sync_store_stamp(&mut self) {
+        self.store_stamp = lock_store(&self.store).settings_digest();
+    }
+
+    fn reset_core_runtime_state(&mut self) {
+        self.core_version.clear();
+        self.core_version_pending = true;
+        self.update_state.clear();
+        self.update_check_pending = false;
+    }
+
+    fn refresh_core_stamp(&mut self) -> bool {
+        let mut probed = false;
+        let stamp = if let Some(stamp) = self.cached_core_executable_stamp() {
+            Some(stamp)
+        } else {
+            if self.core_stamp.is_none()
+                && self
+                    .core_probe_at
+                    .is_some_and(|at| at.elapsed() < CORE_PROBE_INTERVAL)
+            {
+                return false;
+            }
+            probed = true;
+            self.resolve_core_executable_stamp()
+        };
+        if probed {
+            self.core_probe_at = Some(std::time::Instant::now());
+        }
+        if stamp == self.core_stamp {
             return false;
         }
-        self.sync_texts();
+        self.core_stamp = stamp;
+        self.reset_core_runtime_state();
         self.refresh_local();
+        self.invalidate_lan();
         true
+    }
+
+    /// 检测并载入其他进程对设置文件或核心文件的修改；返回是否发生刷新。
+    pub fn poll_store_changes(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(stamp) = self.store_file_stamp() {
+            if Some(stamp) != self.store_stamp {
+                let before_kind = {
+                    let store = lock_store(&self.store);
+                    store.settings().core_type
+                };
+                let result = lock_store(&self.store).reload();
+                self.store_stamp = Some(stamp);
+                match result {
+                    Ok(()) => {
+                        let core_kind_changed = {
+                            let store = lock_store(&self.store);
+                            store.settings().core_type != before_kind
+                        };
+                        self.sync_texts();
+                        self.refresh_local();
+                        self.invalidate_lan();
+                        if core_kind_changed {
+                            self.reset_core_runtime_state();
+                            self.core_stamp = None;
+                            self.core_probe_at = None;
+                        }
+                        changed = true;
+                    }
+                    Err(error) => {
+                        self.push_toast(
+                            ToastLevel::Error,
+                            format!("设置自动重载失败：{}", error.message),
+                        );
+                    }
+                }
+            }
+        }
+        if self.apply_config_env_changes() {
+            changed = true;
+        }
+        if self.refresh_core_stamp() {
+            changed = true;
+        }
+        changed
     }
 
     pub fn sync_texts(&mut self) {
@@ -902,7 +1143,9 @@ impl App {
             KeyCode::Tab => self.view = self.view.next(),
             KeyCode::BackTab => self.view = self.view.previous(),
             KeyCode::Char('T') => self.theme = self.theme.toggle(),
-            KeyCode::Char('r') if self.view != View::Subscription || has_refresh_modifier(&key) => {
+            KeyCode::Char('r') | KeyCode::Char('R')
+                if self.view != View::Subscription || has_refresh_modifier(&key) =>
+            {
                 return vec![AppCommand::RefreshAll]
             }
             KeyCode::Char('s') => return self.toggle_core_commands(),
@@ -938,10 +1181,11 @@ impl App {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.subscription_input.clear();
             }
-            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.subscription_input.chars().count() < 4096 {
-                    self.subscription_input.push(character);
-                }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.subscription_input.chars().count() < 4096 =>
+            {
+                self.subscription_input.push(character);
             }
             _ => {}
         }
@@ -1117,7 +1361,7 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.subscription_focus = self.subscription_focus.previous()
             }
-            KeyCode::Char('r') if !has_refresh_modifier(&key) => {
+            KeyCode::Char('r') | KeyCode::Char('R') if !has_refresh_modifier(&key) => {
                 let url = self.saved_subscription_url();
                 if url.trim().is_empty() {
                     self.push_toast(
@@ -1332,6 +1576,7 @@ impl App {
                     };
                     match result {
                         Ok(()) => {
+                            self.sync_store_stamp();
                             self.mirror_probe.remove(&removed);
                             let rows = self.cdn_row_count();
                             self.cdn_selected = index.min(rows.saturating_sub(1));
@@ -1520,10 +1765,13 @@ impl App {
                 .map_err(|error| error.message)
         };
         match result {
-            Ok(()) => self.push_toast(
-                ToastLevel::Success,
-                format!("CDN 模式已切换为 {}", next.label()),
-            ),
+            Ok(()) => {
+                self.sync_store_stamp();
+                self.push_toast(
+                    ToastLevel::Success,
+                    format!("CDN 模式已切换为 {}", next.label()),
+                );
+            }
             Err(message) => self.push_toast(ToastLevel::Error, message),
         }
         Vec::new()
@@ -1548,6 +1796,7 @@ impl App {
                 };
                 match result {
                     Ok(saved) => {
+                        self.sync_store_stamp();
                         let normalized =
                             crate::install::normalize_mirror_prefix(&edit.input).unwrap_or_default();
                         let saved_index = saved
@@ -1642,10 +1891,11 @@ impl App {
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.core_dir_input.clear();
             }
-            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.core_dir_input.chars().count() < 512 {
-                    self.core_dir_input.push(character);
-                }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.core_dir_input.chars().count() < 512 =>
+            {
+                self.core_dir_input.push(character);
             }
             _ => {}
         }
@@ -1710,6 +1960,8 @@ impl App {
                 self.invalidate_lan();
                 self.core_version_pending = true;
                 self.platform_info_pending = true;
+                self.core_stamp = None;
+                self.core_probe_at = None;
                 return Ok(CommandOutcome::Background(background_refresh()));
             }
             AppCommand::SelectNode(name) => {
@@ -1750,7 +2002,10 @@ impl App {
                 match result {
                     Ok(()) => self.push_toast(
                         ToastLevel::Success,
-                        format!("测速刷新周期已设置为 {minutes} 分钟"),
+                        format!(
+                            "测速刷新周期已设置为 {}",
+                            crate::store::refresh_period_label(minutes)
+                        ),
                     ),
                     Err(message) => self.push_toast(ToastLevel::Error, message),
                 }
@@ -1771,6 +2026,7 @@ impl App {
                         self.core.clear_delays();
                         self.invalidate_lan();
                         self.core_version_pending = true;
+                        self.reload_core_stamp();
                         let expected = paths::core_dir().join(kind.file_name());
                         if expected.is_file() {
                             self.push_toast(
@@ -1879,6 +2135,8 @@ impl App {
             AppCommand::SetCoreDir(value) => match paths::save_core_dir(&value) {
                 Ok(()) => {
                     self.core_version_pending = true;
+                    self.reload_config_env_stamp();
+                    self.reload_core_stamp();
                     self.invalidate_lan();
                     let dir = paths::core_dir();
                     let kind = self.current_core_kind();
@@ -1905,6 +2163,7 @@ impl App {
         }
         self.refresh_local();
         self.sync_texts();
+        self.sync_store_stamp();
         Ok(CommandOutcome::Done)
     }
 }
@@ -1918,6 +2177,7 @@ fn background_result(
         level,
         message: message.into(),
         refresh,
+        settings_saved: false,
         core_version: None,
         platform_info: None,
         mirror_probe: None,
@@ -1925,6 +2185,16 @@ fn background_result(
         install_failed: None,
         update_versions: None,
     }
+}
+
+fn background_result_saved(
+    level: ToastLevel,
+    message: impl Into<String>,
+    refresh: bool,
+) -> BackgroundResult {
+    let mut result = background_result(level, message, refresh);
+    result.settings_saved = true;
+    result
 }
 
 fn rule_mode_geo_hint(store: &Arc<Mutex<Store>>) -> Option<String> {
@@ -1967,6 +2237,7 @@ pub fn background_probe_version(core: Arc<MihomoCore>) -> BackgroundFuture {
             level: ToastLevel::Info,
             message: String::new(),
             refresh: false,
+            settings_saved: false,
             core_version: Some(core.detect_version().await.unwrap_or_default()),
             platform_info: None,
             mirror_probe: None,
@@ -1983,6 +2254,7 @@ pub fn background_detect_platform() -> BackgroundFuture {
             level: ToastLevel::Info,
             message: String::new(),
             refresh: false,
+            settings_saved: false,
             core_version: None,
             platform_info: Some(crate::platform_info::detect().await),
             mirror_probe: None,
@@ -1999,6 +2271,7 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
             level: ToastLevel::Info,
             message: String::new(),
             refresh: false,
+            settings_saved: false,
             core_version: None,
             platform_info: None,
             mirror_probe: Some(crate::install::probe_mirrors(mirrors, true).await),
@@ -2033,6 +2306,7 @@ pub fn background_check_updates() -> BackgroundFuture {
             level: ToastLevel::Info,
             message: String::new(),
             refresh: false,
+            settings_saved: false,
             core_version: None,
             platform_info: None,
             mirror_probe: None,
@@ -2119,7 +2393,11 @@ fn background_refresh() -> BackgroundFuture {
 fn background_select_node(core: Arc<MihomoCore>, name: String) -> BackgroundFuture {
     Box::pin(async move {
         match core.select_node(&name, true).await {
-            Ok(()) => background_result(ToastLevel::Success, format!("已切换节点：{name}"), true),
+            Ok(()) => background_result_saved(
+                ToastLevel::Success,
+                format!("已切换节点：{name}"),
+                true,
+            ),
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
     })
@@ -2175,7 +2453,7 @@ fn background_set_mode(
                     }
                     _ => format!("代理模式已切换为 {}", mode.label()),
                 };
-                background_result(ToastLevel::Success, message, true)
+                background_result_saved(ToastLevel::Success, message, true)
             }
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
@@ -2185,7 +2463,7 @@ fn background_set_mode(
 fn background_save_rules(core: Arc<MihomoCore>, rules: Vec<String>) -> BackgroundFuture {
     Box::pin(async move {
         match core.set_rules(&rules).await {
-            Ok(saved) => background_result(
+            Ok(saved) => background_result_saved(
                 ToastLevel::Success,
                 format!("分流规则已保存，共 {} 条", saved.len()),
                 false,
@@ -2198,7 +2476,7 @@ fn background_save_rules(core: Arc<MihomoCore>, rules: Vec<String>) -> Backgroun
 fn background_reset_rules(core: Arc<MihomoCore>) -> BackgroundFuture {
     Box::pin(async move {
         match core.reset_rules().await {
-            Ok(saved) => background_result(
+            Ok(saved) => background_result_saved(
                 ToastLevel::Success,
                 format!("分流规则已重置为默认，共 {} 条", saved.len()),
                 false,
@@ -2286,14 +2564,12 @@ async fn apply_subscription(
         message.push_str("；Geo 数据缺失，已在后台开始下载（规则代理下载完成后自动重启核心）");
     }
     match restart_error {
-        Some(error) => {
-            return background_result(
-                ToastLevel::Error,
-                format!("{message}；重启核心失败：{}", error.message),
-                true,
-            )
-        }
-        None => background_result(ToastLevel::Success, message, true),
+        Some(error) => background_result_saved(
+            ToastLevel::Error,
+            format!("{message}；重启核心失败：{}", error.message),
+            true,
+        ),
+        None => background_result_saved(ToastLevel::Success, message, true),
     }
 }
 

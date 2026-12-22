@@ -187,7 +187,7 @@ pub fn spawn_detached(extra_args: &[String], log_path: &Path) -> AppResult<u32> 
         use std::os::unix::process::CommandExt;
         unsafe {
             command.pre_exec(|| {
-                if unsafe { setsid() } == -1 {
+                if setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())

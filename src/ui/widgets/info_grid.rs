@@ -73,15 +73,13 @@ pub fn row(frame: &mut Frame, area: Rect, theme: Theme, cells: &[InfoCell]) {
         });
         let value_width = display_width(&cell.value).max(1);
         let fits = |label: &str, lead: usize| {
-            lead + display_width(label) + 1 + value_width + 1 <= inner.width as usize
+            lead + display_width(label) + 1 + value_width < inner.width as usize
         };
         let short = cell.short_label.unwrap_or(cell.label);
         let (label, lead) = if fits(cell.label, 1) {
             (cell.label, 1usize)
         } else if fits(short, 1) {
             (short, 1usize)
-        } else if fits(short, 0) {
-            (short, 0usize)
         } else {
             (short, 0usize)
         };

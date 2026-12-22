@@ -10,7 +10,7 @@ use crate::daemon;
 use crate::error::{AppError, AppResult};
 use crate::install::MirrorMode;
 use crate::paths;
-use crate::store::{lock_store, Store};
+use crate::store::{lock_store, refresh_period_label, Store};
 use crate::subscription::fetch_subscription;
 use crate::ui;
 
@@ -244,14 +244,6 @@ fn print_json(value: &Value) {
     match serde_json::to_string_pretty(value) {
         Ok(text) => println!("{text}"),
         Err(_) => println!("{{}}"),
-    }
-}
-
-fn refresh_period_label(minutes: u32) -> String {
-    if minutes >= 60 && minutes % 60 == 0 {
-        format!("{} 小时", minutes / 60)
-    } else {
-        format!("{minutes} 分钟")
     }
 }
 
@@ -1769,12 +1761,10 @@ fn ui_bytes(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn formats_refresh_period_like_the_tui() {
-        assert_eq!(refresh_period_label(15), "15 分钟");
-        assert_eq!(refresh_period_label(30), "30 分钟");
-        assert_eq!(refresh_period_label(60), "1 小时");
+        assert_eq!(crate::store::refresh_period_label(15), "15 分钟");
+        assert_eq!(crate::store::refresh_period_label(30), "30 分钟");
+        assert_eq!(crate::store::refresh_period_label(60), "1 小时");
     }
 }

@@ -5,6 +5,7 @@ fn load_env_file(path: &std::path::Path) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
+    let config_file = vpn_cc::paths::config_file();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -17,6 +18,9 @@ fn load_env_file(path: &std::path::Path) {
         let value = value.trim().trim_matches('"').trim_matches('\'');
         if !key.is_empty() && std::env::var_os(key).is_none() {
             std::env::set_var(key, value);
+            if path == config_file.as_path() {
+                vpn_cc::paths::mark_config_env_key(key);
+            }
         }
     }
 }

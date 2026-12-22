@@ -2,7 +2,7 @@ pub mod linux;
 pub mod macos;
 pub mod windows;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -249,6 +249,86 @@ impl SystemProxyManager {
     }
 }
 
+#[cfg(unix)]
+fn ps_pid_exists(pid_text: &str) -> bool {
+    for program in ["/bin/ps", "ps"] {
+        if let Ok(output) = std::process::Command::new(program)
+            .args(["-o", "pid=", "-p", pid_text])
+            .output()
+        {
+            return output.status.success()
+                && String::from_utf8_lossy(&output.stdout).trim() == pid_text;
+        }
+    }
+    false
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn ps_process_state(pid_text: &str) -> Result<Option<String>, ()> {
+    for program in ["/bin/ps", "ps"] {
+        match std::process::Command::new(program)
+            .args(["-o", "stat=", "-p", pid_text])
+            .output()
+        {
+            Ok(output) => {
+                if !output.status.success() {
+                    return Ok(None);
+                }
+                let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok((!state.is_empty()).then_some(state));
+            }
+            Err(_) => continue,
+        }
+    }
+    Err(())
+}
+
+#[cfg(unix)]
+fn kill_zero(pid_text: &str) -> Option<bool> {
+    for program in ["/bin/kill", "kill"] {
+        if let Ok(status) = std::process::Command::new(program)
+            .args(["-0", pid_text])
+            .status()
+        {
+            return Some(status.success());
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn process_is_running_fallback(pid: u32) -> bool {
+    let pid_text = pid.to_string();
+    match kill_zero(&pid_text) {
+        Some(true) => !process_is_zombie(pid),
+        Some(false) => ps_pid_exists(&pid_text) && !process_is_zombie(pid),
+        None => !ps_pid_exists(&pid_text) || !process_is_zombie(pid),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_running_unix(pid: u32) -> bool {
+    if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return !process_is_zombie(pid);
+    }
+    process_is_running_fallback(pid)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_is_running_unix(pid: u32) -> bool {
+    let pid_text = pid.to_string();
+    match ps_process_state(&pid_text) {
+        Ok(Some(state)) => !ps_stat_is_zombie(&state),
+        Ok(None) => kill_zero(&pid_text) == Some(true) && !process_is_zombie(pid),
+        Err(()) => process_is_running_fallback(pid),
+    }
+}
+
+#[cfg(not(unix))]
+fn process_is_running_unix(_pid: u32) -> bool {
+    false
+}
+
 pub fn process_is_running(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -256,37 +336,7 @@ pub fn process_is_running(pid: u32) -> bool {
     if cfg!(windows) {
         return process_name(pid).is_some();
     }
-    if process_is_zombie(pid) {
-        return false;
-    }
-    if Path::new(&format!("/proc/{pid}")).exists() {
-        return true;
-    }
-    let pid_text = pid.to_string();
-    let mut kill_available = false;
-    for program in ["/bin/kill", "kill"] {
-        if let Ok(status) = std::process::Command::new(program)
-            .args(["-0", &pid_text])
-            .status()
-        {
-            kill_available = true;
-            if status.success() {
-                return true;
-            }
-            break;
-        }
-    }
-    let ps_alive = ["/bin/ps", "ps"].into_iter().any(|program| {
-        std::process::Command::new(program)
-            .args(["-o", "pid=", "-p", &pid_text])
-            .output()
-            .ok()
-            .is_some_and(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).trim() == pid_text
-            })
-    });
-    ps_alive || !kill_available
+    process_is_running_unix(pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -300,8 +350,23 @@ fn process_is_zombie(pid: u32) -> bool {
     matches!(rest.trim_start().chars().next(), Some('Z') | Some('X'))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn process_is_zombie(_pid: u32) -> bool {
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
+fn ps_stat_is_zombie(text: &str) -> bool {
+    matches!(text.trim_start().chars().next(), Some('Z') | Some('X'))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_is_zombie(pid: u32) -> bool {
+    let pid_text = pid.to_string();
+    for program in ["/bin/ps", "ps"] {
+        if let Ok(output) = std::process::Command::new(program)
+            .args(["-o", "stat=", "-p", &pid_text])
+            .output()
+        {
+            return output.status.success()
+                && ps_stat_is_zombie(&String::from_utf8_lossy(&output.stdout));
+        }
+    }
     false
 }
 
@@ -471,4 +536,20 @@ pub(super) async fn run_command(program: &str, args: &[&str]) -> AppResult<Strin
         return Err(AppError::internal(format!("{program} 执行失败：{stderr}")));
     }
     Ok(crate::console::decode_output(&output.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_zombie_ps_stat() {
+        assert!(ps_stat_is_zombie("Z"));
+        assert!(ps_stat_is_zombie("Z+"));
+        assert!(ps_stat_is_zombie(" ZN"));
+        assert!(ps_stat_is_zombie("X"));
+        assert!(!ps_stat_is_zombie("S+"));
+        assert!(!ps_stat_is_zombie("R"));
+        assert!(!ps_stat_is_zombie(""));
+    }
 }

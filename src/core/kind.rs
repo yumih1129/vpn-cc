@@ -1,19 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum CoreKind {
     #[serde(rename = "mihomo")]
+    #[default]
     Mihomo,
     #[serde(rename = "xray")]
     Xray,
     #[serde(rename = "sing-box", alias = "singbox")]
     SingBox,
-}
-
-impl Default for CoreKind {
-    fn default() -> Self {
-        Self::Mihomo
-    }
 }
 
 impl CoreKind {

@@ -1494,6 +1494,90 @@ fn app_reloads_settings_changed_by_other_process() {
         ],
         "取消编辑应还原到最新的外部规则"
     );
+
+    app.core_version = "old".to_string();
+    app.core_version_pending = false;
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    {
+        let mut external = Store::load(None, Some(&dir)).expect("外部进程加载设置");
+        external
+            .set_core_kind(vpn_cc::core::CoreKind::Xray)
+            .expect("外部进程保存核心类型");
+    }
+    assert!(app.poll_store_changes(), "核心类型变化应触发重载");
+    assert!(
+        app.core_version_pending,
+        "外部切换核心类型后应重新探测核心版本"
+    );
+    assert!(
+        app.core_version.is_empty(),
+        "外部切换核心类型后应清理旧核心版本：{}",
+        app.core_version
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(dir.join("settings.json"), "{invalid").expect("写入损坏设置");
+    assert!(!app.poll_store_changes(), "损坏设置不应视为重载成功");
+    let message = app
+        .toast
+        .as_ref()
+        .map(|toast| toast.message.clone())
+        .unwrap_or_default();
+    assert!(
+        message.contains("设置自动重载失败"),
+        "外部设置损坏时应给出重载失败提示：{message}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn own_settings_save_does_not_trigger_store_reload() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-own-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.execute(AppCommand::SetRefreshMinutes(60))
+        .expect("保存刷新周期");
+    assert!(
+        !app.poll_store_changes(),
+        "TUI 自身保存设置后不应再次触发自动重载"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_core_file_change_refreshes_runtime_state() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-core-stamp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let core_file = dir.join("mihomo");
+    std::fs::write(&core_file, b"v1").expect("写入临时核心");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: Some(core_file.clone()),
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.core_version = "old".to_string();
+    app.core_version_pending = false;
+    std::fs::write(&core_file, b"v2-updated").expect("替换临时核心");
+    assert!(
+        app.poll_store_changes(),
+        "核心文件变化应触发运行时状态刷新"
+    );
+    assert!(app.core_version.is_empty());
+    assert!(app.core_version_pending);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1781,34 +1865,44 @@ fn subscription_view_r_refreshes_saved_subscription_or_prompts_when_missing() {
     );
     assert!(app.toast.is_none(), "已配置订阅时不应再弹出未配置提示");
 
-    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::SHIFT));
-    assert_eq!(
-        commands,
-        vec![AppCommand::RefreshSubscription(
-            "https://b.bbydy.org/sub?token=secret".to_string()
-        )],
-        "SHIFT 不改变订阅管理 r 语义：{commands:?}"
-    );
+    for code in [KeyCode::Char('r'), KeyCode::Char('R')] {
+        let commands = app.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT));
+        assert_eq!(
+            commands,
+            vec![AppCommand::RefreshSubscription(
+                "https://b.bbydy.org/sub?token=secret".to_string()
+            )],
+            "SHIFT 不改变订阅管理 r / R 语义：{commands:?}"
+        );
+    }
 
     app.view = View::Overview;
-    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
-    assert_eq!(
-        commands,
-        vec![AppCommand::RefreshAll],
-        "其他视图的 r 仍为全局刷新：{commands:?}"
-    );
+    for code in [KeyCode::Char('r'), KeyCode::Char('R')] {
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            let commands = app.handle_key(KeyEvent::new(code, modifiers));
+            assert_eq!(
+                commands,
+                vec![AppCommand::RefreshAll],
+                "其他视图的 r / R 仍为全局刷新：{commands:?}"
+            );
+        }
+    }
 
     app.view = View::Subscription;
-    for modifiers in [
-        KeyModifiers::CONTROL,
-        KeyModifiers::ALT,
-        KeyModifiers::SUPER,
+    for (code, modifiers) in [
+        (KeyCode::Char('r'), KeyModifiers::CONTROL),
+        (KeyCode::Char('r'), KeyModifiers::ALT),
+        (KeyCode::Char('r'), KeyModifiers::SUPER),
+        (
+            KeyCode::Char('R'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
     ] {
-        let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), modifiers));
+        let commands = app.handle_key(KeyEvent::new(code, modifiers));
         assert_eq!(
             commands,
             vec![AppCommand::RefreshAll],
-            "带修饰键的 r 在订阅管理视图仍应为全局刷新（{modifiers:?}）：{commands:?}"
+            "带修饰键的 r / R 在订阅管理视图仍应为全局刷新（{modifiers:?}）：{commands:?}"
         );
     }
 
@@ -2538,6 +2632,7 @@ fn cdn_and_core_list_panels_and_keys() {
             level: vpn_cc::app::ToastLevel::Info,
             message: String::new(),
             refresh: false,
+            settings_saved: false,
             core_version: None,
             platform_info: None,
             mirror_probe: None,

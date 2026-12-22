@@ -839,18 +839,8 @@ impl MihomoCore {
             inner.version.clear();
         }
         if kind == CoreKind::Xray {
-            let probe = tokio::time::timeout(
-                VERSION_PROBE_TIMEOUT,
-                tokio::process::Command::new(&executable)
-                    .arg("version")
-                    .output(),
-            )
-            .await;
-            if let Ok(Ok(output)) = probe {
-                let text = String::from_utf8_lossy(&output.stdout);
-                if let Some(version) = parse_core_version(&text) {
-                    self.lock().version = version;
-                }
+            if let Some(version) = probe_version(CoreKind::Xray, &executable).await {
+                self.lock().version = version;
             }
         }
         let child = process::spawn_core(
@@ -1108,7 +1098,7 @@ impl MihomoCore {
             }
             if let Some(exe) = crate::system_proxy::process_path(pid) {
                 let exe = paths::canonical_path(&exe);
-                if !known.iter().any(|item| *item == exe) {
+                if !known.contains(&exe) {
                     continue;
                 }
             }
@@ -1835,7 +1825,7 @@ pub async fn probe_version(kind: CoreKind, executable: &std::path::Path) -> Opti
         .await
         .ok()?
         .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = crate::console::decode_output(&output.stdout);
     parse_core_version(&text)
 }
 

@@ -137,6 +137,22 @@ pub fn resolve_core_dir(root: &Path, raw: Option<&str>) -> PathBuf {
 
 static CORE_DIR_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
     std::sync::OnceLock::new();
+static MIHOMO_PATH_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<Option<String>>>> =
+    std::sync::OnceLock::new();
+static CONFIG_ENV_KEYS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+pub fn mark_config_env_key(key: &str) {
+    let slot = CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut guard) = slot.lock() {
+        guard.insert(key.to_string());
+    }
+}
+
+pub fn config_env_key_loaded(key: &str) -> bool {
+    let slot = CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    slot.lock().ok().is_some_and(|guard| guard.contains(key))
+}
 
 fn core_dir_override() -> Option<String> {
     let slot = CORE_DIR_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None));
@@ -147,6 +163,58 @@ fn set_core_dir_override(value: &str) {
     let slot = CORE_DIR_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(value.to_string());
+    }
+}
+
+fn mihomo_path_override() -> Option<Option<String>> {
+    let slot = MIHOMO_PATH_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None));
+    slot.lock().ok().and_then(|value| value.as_ref().cloned())
+}
+
+pub fn set_runtime_core_dir(raw: &str) {
+    let value = normalize_core_dir(raw);
+    if value.is_empty() {
+        set_core_dir_override("core");
+    } else {
+        set_core_dir_override(&value);
+    }
+}
+
+pub fn set_runtime_mihomo_path(raw: Option<&str>) {
+    let value = raw
+        .map(|text| text.trim().trim_matches('"').trim_matches('\'').to_string())
+        .filter(|text| !text.is_empty());
+    let slot = MIHOMO_PATH_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(value);
+    }
+}
+
+pub fn parse_config_env_values(content: &str) -> (Option<String>, Option<String>) {
+    let mut core_dir = None;
+    let mut mihomo_path = None;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        match key.trim() {
+            "CORE_DIR" => core_dir = Some(value.to_string()),
+            "MIHOMO_PATH" => mihomo_path = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    (core_dir, mihomo_path)
+}
+
+pub fn config_file_env_values() -> (Option<String>, Option<String>) {
+    match fs::read_to_string(config_file()) {
+        Ok(content) => parse_config_env_values(&content),
+        Err(_) => (None, None),
     }
 }
 
@@ -232,7 +300,11 @@ pub fn config_file() -> PathBuf {
 
 pub fn core_candidates(kind: CoreKind) -> Vec<PathBuf> {
     if kind == CoreKind::Mihomo {
-        if let Some(explicit) = env_value("MIHOMO_PATH") {
+        let explicit = match mihomo_path_override() {
+            Some(value) => value,
+            None => env_value("MIHOMO_PATH"),
+        };
+        if let Some(explicit) = explicit {
             return vec![PathBuf::from(explicit)];
         }
     }
@@ -345,6 +417,15 @@ mod tests {
     #[test]
     fn rejects_core_dir_with_newline() {
         assert!(save_core_dir("bad\npath").is_err());
+    }
+
+    #[test]
+    fn parses_config_file_env_values() {
+        let content = "# comment\nMIHOMO_PATH=\"/opt/mihomo\"\nCORE_DIR='cores/xray'\nIGNORED=1\n";
+        let (core_dir, mihomo_path) = parse_config_env_values(content);
+        assert_eq!(core_dir.as_deref(), Some("cores/xray"));
+        assert_eq!(mihomo_path.as_deref(), Some("/opt/mihomo"));
+        assert_eq!(parse_config_env_values(""), (None, None));
     }
 
     #[test]

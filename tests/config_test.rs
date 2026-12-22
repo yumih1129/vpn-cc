@@ -393,7 +393,7 @@ fn rule_support_lists_match_translators() {
             format!("{kind},sample,DIRECT")
         };
         assert!(
-            xray::unsupported_rule_kinds(&[rule.clone()]).is_empty(),
+            xray::unsupported_rule_kinds(std::slice::from_ref(&rule)).is_empty(),
             "xray 支持列表与判定不一致：{kind}"
         );
         let config = create_xray_config(
@@ -433,7 +433,7 @@ fn rule_support_lists_match_translators() {
             format!("{kind},sample,DIRECT")
         };
         assert!(
-            singbox::unsupported_rule_kinds(&[rule.clone()]).is_empty(),
+            singbox::unsupported_rule_kinds(std::slice::from_ref(&rule)).is_empty(),
             "sing-box 支持列表与判定不一致：{kind}"
         );
         let config = create_singbox_config(
@@ -563,6 +563,24 @@ fn detects_geo_rules_nested_in_logical_rules() {
     assert!(is_geoip_rule("NOT,((GEOIP,cn)),DIRECT"));
     assert!(is_geo_rule("OR,((GEOSITE,cn),(DOMAIN,a.com)),PROXY"));
     assert!(!is_geo_rule("DOMAIN,a.com,DIRECT"));
+    assert!(
+        !is_geo_rule("AND,((DOMAIN-SUFFIX,geosite),(DOMAIN,a.com)),PROXY"),
+        "逻辑规则载荷中的 geosite 不应被误判为 GEOSITE 规则类型"
+    );
+    assert!(
+        !is_geo_rule("AND,((DOMAIN-KEYWORD,geoip),(NETWORK,tcp)),PROXY"),
+        "逻辑规则载荷中的 geoip 不应被误判为 GEOIP 规则类型"
+    );
+    assert!(
+        !is_geo_rule("AND,((DOMAIN-REGEX,(GEOSITE,.*)),(NETWORK,tcp)),PROXY"),
+        "正则载荷中的 (GEOSITE, 不应被误判为 GEOSITE 子规则"
+    );
+    assert!(
+        is_geosite_rule(
+            "AND,((OR,((GEOSITE,cn),(DOMAIN,a.com))),(NETWORK,tcp)),PROXY"
+        ),
+        "嵌套逻辑规则内的 GEOSITE 应被识别"
+    );
 }
 
 #[test]

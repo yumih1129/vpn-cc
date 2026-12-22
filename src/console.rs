@@ -1,14 +1,11 @@
 //! 控制台命令输出的文本解码。
 
-/// 解码外部命令输出：优先 UTF-8，Windows 上回退到控制台/OEM 代码页。
+/// 解码外部命令输出：Windows 按 OEM 代码页解码，其他平台按 UTF-8 解码。
 pub fn decode_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_string();
-    }
-    platform::decode_legacy(bytes)
+    platform::decode(bytes)
 }
 
 #[cfg(windows)]
@@ -29,41 +26,119 @@ mod platform {
         ) -> i32;
     }
 
+    // CREATE_NO_WINDOW 子进程默认使用 OEM 控制台代码页。
     pub(super) fn code_page() -> u32 {
-        let console = unsafe { GetConsoleOutputCP() };
-        if console != 0 {
-            console
+        let oem = unsafe { GetOEMCP() };
+        if oem != 0 {
+            oem
         } else {
-            unsafe { GetOEMCP() }
+            unsafe { GetConsoleOutputCP() }
         }
     }
 
-    pub(super) fn decode_legacy(bytes: &[u8]) -> String {
-        let code_page = code_page();
-        if code_page == 0 || code_page == 65001 {
-            return String::from_utf8_lossy(bytes).into_owned();
+    pub(super) fn decode(bytes: &[u8]) -> String {
+        if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            return String::from_utf8_lossy(rest).into_owned();
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            return decode_utf16(rest, true);
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+            return decode_utf16(rest, false);
+        }
+        let primary = code_page();
+        let console = unsafe { GetConsoleOutputCP() };
+        if primary == 65001 {
+            let fallback = if console != 65001 { console } else { 0 };
+            return decode_utf8_with_fallback(bytes, fallback);
+        }
+        if let Some(text) = decode_valid_code_page(primary, bytes) {
+            return text;
+        }
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return text.to_string();
+        }
+        if console != 0 && console != primary {
+            if let Some(text) = decode_valid_code_page(console, bytes) {
+                return text;
+            }
+        }
+        if let Some(text) = decode_with_code_page(primary, bytes) {
+            return text;
+        }
+        if console != 0 && console != primary {
+            if let Some(text) = decode_with_code_page(console, bytes) {
+                return text;
+            }
+        }
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    pub(super) fn decode_utf8_with_fallback(bytes: &[u8], fallback_code_page: u32) -> String {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return text.to_string();
+        }
+        if fallback_code_page != 0 && fallback_code_page != 65001 {
+            if let Some(text) = decode_valid_code_page(fallback_code_page, bytes) {
+                return text;
+            }
+            if let Some(text) = decode_with_code_page(fallback_code_page, bytes) {
+                return text;
+            }
+        }
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|chunk| {
+                if little_endian {
+                    u16::from_le_bytes([chunk[0], chunk[1]])
+                } else {
+                    u16::from_be_bytes([chunk[0], chunk[1]])
+                }
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    fn decode_valid_code_page(code_page: u32, bytes: &[u8]) -> Option<String> {
+        decode_with_code_page_flags(code_page, bytes, 0x0000_0008)
+    }
+
+    fn decode_with_code_page(code_page: u32, bytes: &[u8]) -> Option<String> {
+        decode_with_code_page_flags(code_page, bytes, 0)
+    }
+
+    fn decode_with_code_page_flags(code_page: u32, bytes: &[u8], flags: u32) -> Option<String> {
+        if code_page == 0 {
+            return None;
         }
         let len = bytes.len().min(i32::MAX as usize) as i32;
         let needed =
-            unsafe { MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, ptr::null_mut(), 0) };
+            unsafe { MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, ptr::null_mut(), 0) };
         if needed <= 0 {
-            return String::from_utf8_lossy(bytes).into_owned();
+            return None;
         }
         let mut wide = vec![0u16; needed as usize];
         let written = unsafe {
-            MultiByteToWideChar(code_page, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+            MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
         };
         if written <= 0 {
-            return String::from_utf8_lossy(bytes).into_owned();
+            return None;
         }
         wide.truncate(written as usize);
-        String::from_utf16_lossy(&wide)
+        Some(String::from_utf16_lossy(&wide))
     }
 }
 
 #[cfg(not(windows))]
 mod platform {
-    pub(super) fn decode_legacy(bytes: &[u8]) -> String {
+    pub(super) fn decode(bytes: &[u8]) -> String {
+        let bytes = bytes
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(bytes);
         String::from_utf8_lossy(bytes).into_owned()
     }
 }
@@ -75,7 +150,14 @@ mod tests {
     #[test]
     fn decodes_utf8_bytes() {
         let text = "路径：C:\\Users\\张三\\bin";
+        #[cfg(not(windows))]
         assert_eq!(decode_output(text.as_bytes()), text);
+        #[cfg(windows)]
+        {
+            if platform::code_page() == 65001 {
+                assert_eq!(decode_output(text.as_bytes()), text);
+            }
+        }
     }
 
     #[test]
@@ -86,9 +168,45 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn decodes_gbk_bytes_on_chinese_code_page() {
+    fn decodes_utf8_bom_regardless_of_code_page() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("路径".as_bytes());
+        assert_eq!(decode_output(&bytes), "路径");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_legacy_code_page_bytes() {
         if platform::code_page() == 936 {
             assert_eq!(decode_output(&[0xD5, 0xC5, 0xC8, 0xFD]), "张三");
+            assert_eq!(
+                decode_output(&[0xC2, 0xB7]),
+                "路",
+                "GBK 字节恰好为合法 UTF-8 时仍应按代码页解码"
+            );
+            assert_eq!(
+                decode_output("路径".as_bytes()),
+                "路径",
+                "OEM 代码页无法严格解码的 UTF-8 字节应回退 UTF-8"
+            );
         }
+        if platform::code_page() == 65001 {
+            assert_eq!(decode_output("路径".as_bytes()), "路径");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn utf8_decode_falls_back_to_oem_code_page() {
+        assert_eq!(
+            platform::decode_utf8_with_fallback("路径".as_bytes(), 936),
+            "路径"
+        );
+        assert_eq!(
+            platform::decode_utf8_with_fallback(&[0xD5, 0xC5, 0xC8, 0xFD], 936),
+            "张三",
+            "UTF-8 代码页下遇到非 UTF-8 字节应回退 OEM 代码页"
+        );
+        let _ = platform::decode_utf8_with_fallback(&[0xFF], 65001);
     }
 }

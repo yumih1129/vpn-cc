@@ -171,18 +171,13 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MirrorMode {
+    #[default]
     Mixed,
     Direct,
     Mirror,
-}
-
-impl Default for MirrorMode {
-    fn default() -> Self {
-        Self::Mixed
-    }
 }
 
 impl MirrorMode {

@@ -183,9 +183,7 @@ fn split_host_port(
 fn detect_singbox_chain(message: &str) -> Option<&'static str> {
     let index = message.find("outbound/")?;
     let rest = &message[index + "outbound/".len()..];
-    let end = rest
-        .find(|ch: char| ch == '[' || ch == ']' || ch == ':' || ch == ' ')
-        .unwrap_or(rest.len());
+    let end = rest.find(['[', ']', ':', ' ']).unwrap_or(rest.len());
     classify_outbound(&rest[..end])
 }
 
@@ -430,9 +428,7 @@ fn parse_singbox(line: &str, stream_level: &str) -> Option<ParsedLog> {
     let millis = take_fraction_ms(&mut tail);
     tail = tail.trim_start();
     let mut level = stream_level.to_string();
-    let token_end = tail
-        .find(|ch: char| ch == ' ' || ch == '[')
-        .unwrap_or(tail.len());
+    let token_end = tail.find([' ', '[']).unwrap_or(tail.len());
     if token_end > 0 {
         if let Some(parsed_level) = normalize_level(&tail[..token_end]) {
             level = parsed_level;

@@ -152,9 +152,11 @@ fn collect_unix_addresses(text: &str, found: &mut Vec<Ipv4Addr>) {
 
 #[cfg(any(unix, test))]
 fn interface_excluded(name: &str) -> bool {
-    const EXCLUDED: [&str; 14] = [
+    const EXCLUDED: [&str; 33] = [
         "lo", "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "utun", "tun", "tap",
-        "bridge", "podman", "cni", "flannel",
+        "bridge", "podman", "cni", "flannel", "tailscale", "zerotier", "zt", "wg", "wireguard",
+        "nordlynx", "mullvad", "proton", "warp", "cloudflarewarp", "cilium", "calico", "vxlan",
+        "ipsec", "gif", "stf", "awdl", "llw", "anpi",
     ];
     let lower = name.trim().to_ascii_lowercase();
     !lower.is_empty() && EXCLUDED.iter().any(|prefix| lower.starts_with(prefix))
@@ -179,9 +181,11 @@ fn collect_windows_addresses(text: &str, found: &mut Vec<Ipv4Addr>) {
 
 #[cfg(any(windows, test))]
 fn adapter_excluded(header: &str) -> bool {
-    const EXCLUDED: [&str; 13] = [
-        "vethernet", "hyper-v", "wsl", "loopback", "teredo", "isatap", "bluetooth", "vmware",
-        "virtualbox", "docker", "tailscale", "zerotier", "tap-windows",
+    const EXCLUDED: [&str; 29] = [
+        "vethernet", "hyper-v", "wsl", "loopback", "回环", "环回", "teredo", "isatap",
+        "bluetooth", "蓝牙", "vmware", "virtualbox", "virtual", "虚拟", "docker", "tailscale",
+        "zerotier", "tap-windows", "6to4", "pseudo-interface", "nordlynx", "mullvad", "proton",
+        "warp", "cilium", "calico", "wi-fi direct", "local area connection*", "本地连接*",
     ];
     let lower = header.to_ascii_lowercase();
     EXCLUDED.iter().any(|keyword| lower.contains(keyword))
@@ -653,7 +657,7 @@ fn pf_rules_firewall(rules: &str, port: u16) -> Option<FirewallState> {
             continue;
         }
         let tokens: Vec<&str> = lower.split_whitespace().collect();
-        if tokens.iter().any(|token| *token == "pass") {
+        if tokens.contains(&"pass") {
             state = Some(FirewallState::Allowed);
         } else if tokens
             .iter()
@@ -865,10 +869,25 @@ mod tests {
         assert!(interface_excluded("veth9f1c"));
         assert!(interface_excluded("utun3"));
         assert!(interface_excluded("lo0"));
+        assert!(interface_excluded("tailscale0"));
+        assert!(interface_excluded("zt7a1b2c3"));
+        assert!(interface_excluded("wg0"));
+        assert!(interface_excluded("nordlynx"));
+        assert!(interface_excluded("mullvad0"));
+        assert!(interface_excluded("proton0"));
+        assert!(interface_excluded("awdl0"));
+        assert!(interface_excluded("llw0"));
         assert!(!interface_excluded("eth0"));
         assert!(!interface_excluded("en0"));
         assert!(adapter_excluded("以太网适配器 vEthernet (WSL):"));
         assert!(adapter_excluded("以太网适配器 vEthernet (Default Switch):"));
+        assert!(adapter_excluded("蓝牙网络连接:"));
+        assert!(adapter_excluded("回环伪接口 1:"));
+        assert!(adapter_excluded("NordLynx"));
+        assert!(adapter_excluded("Proton VPN Tunneling Adapter"));
+        assert!(adapter_excluded("Microsoft Wi-Fi Direct Virtual Adapter"));
+        assert!(adapter_excluded("无线局域网适配器 本地连接* 10:"));
+        assert!(adapter_excluded("Wireless LAN adapter Local Area Connection* 10:"));
         assert!(!adapter_excluded("以太网适配器 以太网:"));
         assert!(!adapter_excluded("Wireless LAN adapter Wi-Fi:"));
     }

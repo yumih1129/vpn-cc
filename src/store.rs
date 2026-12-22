@@ -23,6 +23,14 @@ pub const REFRESH_MINUTE_OPTIONS: [u32; 3] = [15, 30, 60];
 pub const DEFAULT_REFRESH_MINUTES: u32 = 30;
 pub const SETTINGS_VERSION: u32 = 2;
 
+pub fn refresh_period_label(minutes: u32) -> String {
+    if minutes >= 60 && minutes % 60 == 0 {
+        format!("{} 小时", minutes / 60)
+    } else {
+        format!("{minutes} 分钟")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -96,16 +104,18 @@ impl Store {
             settings: Settings::default(),
             file_path: file_path.clone(),
         };
-        if file_path != legacy_path && !legacy_path.as_os_str().is_empty() {
-            if legacy_path.is_file() && !file_path.is_file() {
-                if let Some(parent) = file_path.parent() {
-                    fs::create_dir_all(parent).map_err(|_| {
-                        AppError::internal("无法创建数据目录，请检查路径权限".to_string())
-                    })?;
-                    restrict_dir(parent);
-                }
-                let _ = fs::copy(&legacy_path, &file_path);
+        if file_path != legacy_path
+            && !legacy_path.as_os_str().is_empty()
+            && legacy_path.is_file()
+            && !file_path.is_file()
+        {
+            if let Some(parent) = file_path.parent() {
+                fs::create_dir_all(parent).map_err(|_| {
+                    AppError::internal("无法创建数据目录，请检查路径权限".to_string())
+                })?;
+                restrict_dir(parent);
             }
+            let _ = fs::copy(&legacy_path, &file_path);
         }
         store.read()?;
         Ok(store)
@@ -184,6 +194,15 @@ impl Store {
 
     pub fn reload(&mut self) -> AppResult<()> {
         self.read()
+    }
+
+    pub fn settings_digest(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let body = json_body(&self.settings).ok()?;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&Sha256::digest(body.as_bytes()));
+        Some(digest)
     }
 
     pub fn settings(&self) -> &Settings {
@@ -393,8 +412,13 @@ pub fn atomic_write_text(file_path: &Path, body: &str, private: bool) -> AppResu
     Ok(())
 }
 
-pub fn atomic_write_json<T: Serialize>(file_path: &Path, value: &T) -> AppResult<()> {
+fn json_body<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
     let mut body = serde_json::to_string_pretty(value)?;
     body.push('\n');
+    Ok(body)
+}
+
+pub fn atomic_write_json<T: Serialize>(file_path: &Path, value: &T) -> AppResult<()> {
+    let body = json_body(value)?;
     atomic_write_text(file_path, &body, true)
 }

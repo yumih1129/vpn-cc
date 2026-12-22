@@ -158,7 +158,7 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
             used += display_width(&text);
             spans.push(chip_span(selected, text, theme));
         }
-        if clipped && used + 1 <= available {
+        if clipped && used < available {
             spans.push(Span::styled("…", Style::default().fg(theme.muted)));
         }
     }
@@ -537,7 +537,7 @@ fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
     let visible = list_rect.height as usize;
     let selected_pos = selected_row
         .and_then(|row| items.iter().position(|(item_row, _)| *item_row == Some(row)));
-    let selected_pos = selected_pos.or_else(|| edit_pos);
+    let selected_pos = selected_pos.or(edit_pos);
     let offset = match selected_pos {
         Some(pos) if pos >= visible => pos + 1 - visible,
         _ => 0,

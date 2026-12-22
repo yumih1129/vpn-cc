@@ -389,8 +389,46 @@ fn contains_rule_kind(rule: &str, target: &str) -> bool {
     if !matches!(kind.as_str(), "AND" | "OR" | "NOT") {
         return false;
     }
-    rule.split(|ch: char| matches!(ch, '(' | ')' | ',' | ' '))
-        .any(|part| part.trim().eq_ignore_ascii_case(target))
+    split_rule_fields(rule)
+        .get(1)
+        .is_some_and(|expression| expression_contains_rule_kind(expression, target, 16))
+}
+
+fn expression_contains_rule_kind(expression: &str, target: &str, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let expression = expression.trim();
+    let Some(inner) = expression
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    for group in split_rule_fields(inner) {
+        let Some(content) = group
+            .strip_prefix('(')
+            .and_then(|rest| rest.strip_suffix(')'))
+        else {
+            continue;
+        };
+        let fields = split_rule_fields(content);
+        let Some(kind) = fields.first() else {
+            continue;
+        };
+        let kind = kind.to_ascii_uppercase();
+        if kind == target {
+            return true;
+        }
+        if matches!(kind.as_str(), "AND" | "OR" | "NOT")
+            && fields.get(1).is_some_and(|nested| {
+                expression_contains_rule_kind(nested, target, depth - 1)
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_match_rule(rule: &str) -> bool {
