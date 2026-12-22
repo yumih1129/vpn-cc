@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/illustrations/banner.svg" alt="VPN-CC 本地代理控制台" width="100%">
   <p>
-    <img alt="version" src="https://img.shields.io/badge/version-0.2.1-38bdf8?style=flat-square">
+    <img alt="version" src="https://img.shields.io/badge/version-0.2.2-38bdf8?style=flat-square">
     <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
     <img alt="rust" src="https://img.shields.io/badge/rust-1.80%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
@@ -165,6 +165,8 @@ bin/                 预留目录
 | `CORE_MIRROR` | 自定义 CDN 镜像前缀（`,` 分隔），`direct` 仅直连 |
 | `CORE_MIRROR_MODE` | CDN 模式：`mixed` / `direct` / `mirror` |
 
+读取优先级：进程环境变量 > `config/.env` > 程序目录 `.env`（开发构建额外读取项目根 `.env`）；界面会热加载 `CORE_DIR` 与 `MIHOMO_PATH` 的 `.env` 变更。
+
 默认值：监听端口 `7890`、代理模式 `全局`、测速刷新周期 `30 分钟`、CDN 模式 `混合探索`、内置 5 条镜像线路。
 
 ## 安装与打包
@@ -175,22 +177,22 @@ bin/                 预留目录
 
 | 你的系统 | 下载文件 |
 | --- | --- |
-| macOS（Apple Silicon） | `vpn-cc-0.2.1-macos-arm64` |
-| Linux x64 | `vpn-cc-0.2.1-linux-x64` |
-| Windows x64 | `vpn-cc-0.2.1-windows-x64.exe` |
+| macOS（Apple Silicon） | `vpn-cc-0.2.2-macos-arm64` |
+| Linux x64 | `vpn-cc-0.2.2-linux-x64` |
+| Windows x64 | `vpn-cc-0.2.2-windows-x64.exe` |
 
 文件名格式为 `vpn-cc-<版本>-<平台>-<架构>`：版本号同 `Cargo.toml`，架构为 `arm64` / `x64`。
 
 下载后免安装：macOS / Linux 加执行权限即可运行，Windows 保持 `vpn-cc.exe` 原名直接运行；建议先改回默认名，与下文命令一致：
 
 ```bash
-chmod +x vpn-cc-0.2.1-macos-arm64        # macOS / Linux
-mv vpn-cc-0.2.1-macos-arm64 vpn-cc
+chmod +x vpn-cc-0.2.2-macos-arm64        # macOS / Linux
+mv vpn-cc-0.2.2-macos-arm64 vpn-cc
 ./vpn-cc
 ```
 
 - 保持默认名（`vpn-cc` / `vpn-cc.exe`）：命令名固定，`vpn-cc cli remove` 能正常移除已注册的链接。
-- 直接用带后缀的名字：功能相同（`--version` 仍显示 `vpn-cc 0.2.1`，界面与数据目录不变），差异有三：
+- 直接用带后缀的名字：功能相同（`--version` 仍显示 `vpn-cc 0.2.2`，界面与数据目录不变），差异有三：
   - `--help` 的 `Usage:` 行显示实际文件名，而非 `vpn-cc`；
   - Windows 的 `cli install` 按 exe 文件名注册命令，之后需输入完整文件名；
   - Unix 的 `cli install` 仍生成 `vpn-cc` 命令，但 `cli remove` 暂不会移除该链接，需手动删除（如 `rm ~/.local/bin/vpn-cc`）。
@@ -209,13 +211,13 @@ scripts\package.ps1              # Windows → dist\vpn-cc.exe（scripts\package
 打包脚本默认输出 `vpn-cc`（Windows 为 `vpn-cc.exe`）；也可传入输出名直接得到 Release 附件名（Windows 自动补 `.exe`）：
 
 ```bash
-bash scripts/package-mac.sh vpn-cc-0.2.1-macos-arm64
-bash scripts/package-linux.sh vpn-cc-0.2.1-linux-x64
-.\scripts\package.ps1 -Name vpn-cc-0.2.1-windows-x64
-scripts\package.cmd vpn-cc-0.2.1-windows-x64
+bash scripts/package-mac.sh vpn-cc-0.2.2-macos-arm64
+bash scripts/package-linux.sh vpn-cc-0.2.2-linux-x64
+.\scripts\package.ps1 -Name vpn-cc-0.2.2-windows-x64
+scripts\package.cmd vpn-cc-0.2.2-windows-x64
 ```
 
-上传到 Release 时即用上述附件名；也可用 `gh release upload v0.2.1 dist/vpn-cc#vpn-cc-0.2.1-macos-arm64` 上传时改名。
+上传到 Release 时即用上述附件名；也可用 `gh release upload v0.2.2 dist/vpn-cc#vpn-cc-0.2.2-macos-arm64` 上传时改名。
 
 ### 注册命令行命令
 

@@ -12,10 +12,19 @@ pub fn decode_output(bytes: &[u8]) -> String {
 mod platform {
     use std::ptr;
 
+    #[repr(C)]
+    struct CpInfo {
+        max_char_size: u32,
+        default_char: [u8; 2],
+        #[allow(dead_code)]
+        _lead_byte: [u8; 12],
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetConsoleOutputCP() -> u32;
         fn GetOEMCP() -> u32;
+        fn GetCPInfo(code_page: u32, info: *mut CpInfo) -> i32;
         fn MultiByteToWideChar(
             code_page: u32,
             flags: u32,
@@ -48,25 +57,55 @@ mod platform {
         }
         let primary = code_page();
         let console = unsafe { GetConsoleOutputCP() };
+        decode_with_code_pages(bytes, primary, console)
+    }
+
+    pub(super) fn decode_with_code_pages(bytes: &[u8], primary: u32, console: u32) -> String {
+        let console = if console == primary { 0 } else { console };
         if primary == 65001 {
-            let fallback = if console != 65001 { console } else { 0 };
+            let fallback = if console != 0 && console != 65001 {
+                console
+            } else {
+                0
+            };
             return decode_utf8_with_fallback(bytes, fallback);
         }
-        if let Some(text) = decode_valid_code_page(primary, bytes) {
-            return text;
+        if primary != 0 && is_dbcs_code_page(primary) {
+            if let Some(text) = decode_code_page_checked(primary, bytes) {
+                return text;
+            }
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return text.to_string();
+            }
+            if console != 0 {
+                if let Some(text) = decode_code_page_checked(console, bytes) {
+                    return text;
+                }
+            }
+            if let Some(text) = decode_with_code_page(primary, bytes) {
+                return text;
+            }
+            if console != 0 {
+                if let Some(text) = decode_with_code_page(console, bytes) {
+                    return text;
+                }
+            }
+            return String::from_utf8_lossy(bytes).into_owned();
         }
         if let Ok(text) = std::str::from_utf8(bytes) {
             return text.to_string();
         }
-        if console != 0 && console != primary {
-            if let Some(text) = decode_valid_code_page(console, bytes) {
+        if console != 0 && is_dbcs_code_page(console) {
+            if let Some(text) = decode_code_page_checked(console, bytes) {
                 return text;
             }
         }
-        if let Some(text) = decode_with_code_page(primary, bytes) {
-            return text;
+        if primary != 0 {
+            if let Some(text) = decode_with_code_page(primary, bytes) {
+                return text;
+            }
         }
-        if console != 0 && console != primary {
+        if console != 0 {
             if let Some(text) = decode_with_code_page(console, bytes) {
                 return text;
             }
@@ -79,10 +118,7 @@ mod platform {
             return text.to_string();
         }
         if fallback_code_page != 0 && fallback_code_page != 65001 {
-            if let Some(text) = decode_valid_code_page(fallback_code_page, bytes) {
-                return text;
-            }
-            if let Some(text) = decode_with_code_page(fallback_code_page, bytes) {
+            if let Some(text) = decode_code_page_checked(fallback_code_page, bytes) {
                 return text;
             }
         }
@@ -90,8 +126,9 @@ mod platform {
     }
 
     fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
+        let mut chunks = bytes.chunks_exact(2);
+        let mut units: Vec<u16> = chunks
+            .by_ref()
             .map(|chunk| {
                 if little_endian {
                     u16::from_le_bytes([chunk[0], chunk[1]])
@@ -100,7 +137,66 @@ mod platform {
                 }
             })
             .collect();
+        if !chunks.remainder().is_empty() {
+            units.push(0xFFFD);
+        }
         String::from_utf16_lossy(&units)
+    }
+
+    fn cp_info(code_page: u32) -> Option<CpInfo> {
+        if code_page == 0 {
+            return None;
+        }
+        let mut info = CpInfo {
+            max_char_size: 0,
+            default_char: [0; 2],
+            _lead_byte: [0; 12],
+        };
+        (unsafe { GetCPInfo(code_page, &mut info) } != 0).then_some(info)
+    }
+
+    fn is_dbcs_code_page(code_page: u32) -> bool {
+        code_page != 65001 && cp_info(code_page).is_some_and(|info| info.max_char_size > 1)
+    }
+
+    fn code_page_default_char(code_page: u32) -> Option<char> {
+        let info = cp_info(code_page)?;
+        let byte = info.default_char[0];
+        (byte < 0x80).then_some(byte as char)
+    }
+
+    fn decode_code_page_checked(code_page: u32, bytes: &[u8]) -> Option<String> {
+        if code_page == 0 || code_page == 65001 {
+            return None;
+        }
+        if let Some(text) = decode_valid_code_page(code_page, bytes) {
+            return Some(text);
+        }
+        if is_dbcs_code_page(code_page) {
+            return decode_dbcs_checked(code_page, bytes);
+        }
+        decode_with_code_page(code_page, bytes)
+    }
+
+    fn decode_dbcs_checked(code_page: u32, bytes: &[u8]) -> Option<String> {
+        let text = decode_with_code_page(code_page, bytes)?;
+        if text.contains('\u{FFFD}') {
+            return None;
+        }
+        if let Some(default_char) = code_page_default_char(code_page) {
+            let source_defaults = bytes
+                .iter()
+                .filter(|&&byte| byte < 0x80 && byte as char == default_char)
+                .count();
+            let decoded_defaults = text
+                .chars()
+                .filter(|character| *character == default_char)
+                .count();
+            if decoded_defaults > source_defaults {
+                return None;
+            }
+        }
+        Some(text)
     }
 
     fn decode_valid_code_page(code_page: u32, bytes: &[u8]) -> Option<String> {
@@ -193,6 +289,34 @@ mod tests {
         if platform::code_page() == 65001 {
             assert_eq!(decode_output("路径".as_bytes()), "路径");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decodes_explicit_code_pages_by_script() {
+        assert_eq!(
+            platform::decode_with_code_pages("路径".as_bytes(), 936, 936),
+            "路径",
+            "DBCS 代码页无法严格解码的 UTF-8 字节应回退 UTF-8"
+        );
+        assert_eq!(
+            platform::decode_with_code_pages(&[0xC2, 0xB7], 936, 936),
+            "路",
+            "GBK 字节恰好为合法 UTF-8 时仍应按代码页解码"
+        );
+        assert_eq!(
+            platform::decode_with_code_pages(&[0xD5, 0xC5, 0xC8, 0xFD], 936, 0),
+            "张三"
+        );
+        assert_eq!(
+            platform::decode_with_code_pages("路径".as_bytes(), 437, 437),
+            "路径",
+            "单字节代码页下无 BOM 的 UTF-8 输出应优先按 UTF-8 解码"
+        );
+        assert_eq!(
+            platform::decode_with_code_pages(&[0x82], 437, 437),
+            "é"
+        );
     }
 
     #[cfg(windows)]

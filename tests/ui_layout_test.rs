@@ -1436,6 +1436,7 @@ fn cursor_fallback_mode_draws_line_glyph() {
 
 #[test]
 fn app_reloads_settings_changed_by_other_process() {
+    let _layout = lock_core_layout();
     let dir = std::env::temp_dir().join(format!("vpn-cc-reload-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -1527,6 +1528,18 @@ fn app_reloads_settings_changed_by_other_process() {
         message.contains("设置自动重载失败"),
         "外部设置损坏时应给出重载失败提示：{message}"
     );
+    app.tick();
+    app.tick();
+    let remaining = app.toast.as_ref().map(|toast| toast.remaining).unwrap_or(0);
+    assert!(
+        !app.poll_store_changes(),
+        "损坏设置未变化时不应重复触发重载"
+    );
+    assert_eq!(
+        app.toast.as_ref().map(|toast| toast.remaining).unwrap_or(0),
+        remaining,
+        "损坏设置未变化时不应重复推送错误提示"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1550,6 +1563,34 @@ fn own_settings_save_does_not_trigger_store_reload() {
         !app.poll_store_changes(),
         "TUI 自身保存设置后不应再次触发自动重载"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn switching_core_kind_clears_version_and_update_state() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-core-kind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.core_version = "old".to_string();
+    app.core_version_pending = false;
+    app.update_state.insert(
+        vpn_cc::app::InstallTarget::Geo,
+        vpn_cc::app::UpdateState::NoVersion,
+    );
+    app.execute(AppCommand::SetCoreKind(vpn_cc::core::CoreKind::Xray))
+        .expect("切换核心类型");
+    assert!(app.core_version.is_empty(), "内部切换核心类型后应清除旧版本");
+    assert!(app.core_version_pending, "内部切换核心类型后应重新探测版本");
+    assert!(app.update_state.is_empty(), "内部切换核心类型后应清空更新状态");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

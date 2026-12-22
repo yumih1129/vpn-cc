@@ -5,7 +5,7 @@ fn load_env_file(path: &std::path::Path) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
-    let config_file = vpn_cc::paths::config_file();
+    let mut entries: Vec<(String, Option<String>)> = Vec::new();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -15,26 +15,41 @@ fn load_env_file(path: &std::path::Path) {
             continue;
         };
         let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
         let value = value.trim().trim_matches('"').trim_matches('\'');
-        if !key.is_empty() && std::env::var_os(key).is_none() {
-            std::env::set_var(key, value);
-            if path == config_file.as_path() {
-                vpn_cc::paths::mark_config_env_key(key);
-            }
+        let value = if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        };
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|(existing, _)| existing.as_str() == key)
+        {
+            entry.1 = value;
+        } else {
+            entries.push((key.to_string(), value));
+        }
+    }
+    let values = entries
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, value)));
+    for (key, value) in values {
+        let can_set = match std::env::var_os(&key) {
+            None => true,
+            Some(current) => current.is_empty(),
+        };
+        if can_set {
+            std::env::set_var(&key, value);
+            vpn_cc::paths::mark_env_file_key(&key);
         }
     }
 }
 
 fn load_env_files() {
-    let mut candidates = vec![
-        vpn_cc::paths::layout_root().join(".env"),
-        vpn_cc::paths::config_file(),
-    ];
-    if vpn_cc::paths::is_dev_build_exe() {
-        candidates.insert(0, vpn_cc::paths::manifest_dir().join(".env"));
-    }
-    candidates.dedup();
-    for path in candidates {
+    for path in vpn_cc::paths::env_file_paths() {
         load_env_file(&path);
     }
 }

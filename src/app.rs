@@ -420,11 +420,11 @@ pub struct App {
     core_stamp: Option<CoreFileStamp>,
     core_probe_at: Option<std::time::Instant>,
     config_env_stamp: Option<[u8; 32]>,
+    config_env_files: Vec<std::path::PathBuf>,
     config_core_dir: Option<String>,
     config_mihomo_path: Option<String>,
     config_core_dir_explicit: bool,
     config_mihomo_path_explicit: bool,
-    config_env_missing: bool,
     pub stop_daemon_hosted: bool,
 }
 
@@ -488,11 +488,11 @@ impl App {
             core_stamp: None,
             core_probe_at: None,
             config_env_stamp: None,
+            config_env_files: paths::env_file_paths(),
             config_core_dir: None,
             config_mihomo_path: None,
             config_core_dir_explicit: false,
             config_mihomo_path_explicit: false,
-            config_env_missing: false,
             stop_daemon_hosted: false,
         };
         app.store_stamp = app.store_file_stamp();
@@ -723,21 +723,46 @@ impl App {
         self.core_probe_at = Some(std::time::Instant::now());
     }
 
-    fn config_file_stamp(&self) -> Option<[u8; 32]> {
+    fn snapshot_env_files(
+        files: &[std::path::PathBuf],
+    ) -> Option<([u8; 32], Option<String>, Option<String>)> {
         use sha2::{Digest, Sha256};
 
-        let content = std::fs::read(paths::config_file()).ok()?;
+        let mut hasher = Sha256::new();
+        let mut contents: Vec<String> = Vec::new();
+        for path in files {
+            hasher.update(path.to_string_lossy().as_bytes());
+            hasher.update([0u8]);
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    hasher.update([1u8]);
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(&bytes);
+                    contents.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    hasher.update([0u8]);
+                }
+                Err(_) => return None,
+            }
+        }
         let mut digest = [0u8; 32];
-        digest.copy_from_slice(&Sha256::digest(&content));
-        Some(digest)
+        digest.copy_from_slice(&hasher.finalize());
+        let (core_dir, mihomo_path) = paths::env_values_from_files(&contents);
+        Some((digest, core_dir, mihomo_path))
     }
 
     fn reload_config_env_stamp(&mut self) {
-        self.config_env_stamp = self.config_file_stamp();
-        self.config_env_missing = false;
-        let (core_dir, mihomo_path) = paths::config_file_env_values();
-        self.config_core_dir = core_dir;
-        self.config_mihomo_path = mihomo_path;
+        match Self::snapshot_env_files(&self.config_env_files) {
+            Some((stamp, core_dir, mihomo_path)) => {
+                self.config_env_stamp = Some(stamp);
+                self.config_core_dir = core_dir;
+                self.config_mihomo_path = mihomo_path;
+            }
+            None => {
+                self.config_env_stamp = None;
+            }
+        }
     }
 
     fn init_config_env_state(&mut self) {
@@ -747,13 +772,13 @@ impl App {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         self.config_core_dir_explicit =
-            env_core_dir.is_some() && !paths::config_env_key_loaded("CORE_DIR");
+            env_core_dir.is_some() && !paths::env_file_key_loaded("CORE_DIR");
         let env_mihomo_path = std::env::var("MIHOMO_PATH")
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         self.config_mihomo_path_explicit =
-            env_mihomo_path.is_some() && !paths::config_env_key_loaded("MIHOMO_PATH");
+            env_mihomo_path.is_some() && !paths::env_file_key_loaded("MIHOMO_PATH");
     }
 
     fn apply_config_env_values(
@@ -788,30 +813,15 @@ impl App {
     }
 
     fn apply_config_env_changes(&mut self) -> bool {
-        use sha2::Digest;
-
-        let content = match std::fs::read(paths::config_file()) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if self.config_env_stamp.is_some() && self.config_env_missing {
-                    self.config_env_missing = false;
-                    self.config_env_stamp = None;
-                    return self.apply_config_env_values(None, None);
-                }
-                self.config_env_missing = self.config_env_stamp.is_some();
-                return false;
-            }
-            Err(_) => return false,
+        let Some((stamp, core_dir, mihomo_path)) =
+            Self::snapshot_env_files(&self.config_env_files)
+        else {
+            return false;
         };
-        self.config_env_missing = false;
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&sha2::Sha256::digest(&content));
-        if Some(digest) == self.config_env_stamp {
+        if Some(stamp) == self.config_env_stamp {
             return false;
         }
-        self.config_env_stamp = Some(digest);
-        let content = String::from_utf8_lossy(&content);
-        let (core_dir, mihomo_path) = paths::parse_config_env_values(&content);
+        self.config_env_stamp = Some(stamp);
         self.apply_config_env_values(core_dir, mihomo_path)
     }
 
@@ -2025,7 +2035,7 @@ impl App {
                     Ok(()) => {
                         self.core.clear_delays();
                         self.invalidate_lan();
-                        self.core_version_pending = true;
+                        self.reset_core_runtime_state();
                         self.reload_core_stamp();
                         let expected = paths::core_dir().join(kind.file_name());
                         if expected.is_file() {
@@ -2134,7 +2144,7 @@ impl App {
             }
             AppCommand::SetCoreDir(value) => match paths::save_core_dir(&value) {
                 Ok(()) => {
-                    self.core_version_pending = true;
+                    self.reset_core_runtime_state();
                     self.reload_config_env_stamp();
                     self.reload_core_stamp();
                     self.invalidate_lan();
@@ -2577,5 +2587,40 @@ fn push_sample(samples: &mut VecDeque<u64>, value: u64) {
     samples.push_back(value);
     while samples.len() > TRAFFIC_SAMPLES {
         samples.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_snapshot_tracks_priority_changes_and_deletion() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-env-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let high = dir.join("config.env");
+        let low = dir.join("root.env");
+        std::fs::write(&high, "CORE_DIR=/high\nMIHOMO_PATH=/hm\n").expect("写入高优先级环境文件");
+        std::fs::write(&low, "CORE_DIR=/low\n").expect("写入低优先级环境文件");
+        let files = vec![high.clone(), low.clone()];
+        let (stamp, core_dir, mihomo_path) =
+            App::snapshot_env_files(&files).expect("读取环境文件");
+        assert_eq!(core_dir.as_deref(), Some("/high"));
+        assert_eq!(mihomo_path.as_deref(), Some("/hm"));
+
+        std::fs::remove_file(&high).expect("删除高优先级环境文件");
+        let (stamp_after_delete, core_dir, mihomo_path) =
+            App::snapshot_env_files(&files).expect("读取删除后的环境文件");
+        assert_ne!(stamp, stamp_after_delete);
+        assert_eq!(core_dir.as_deref(), Some("/low"));
+        assert_eq!(mihomo_path, None);
+
+        std::fs::write(&low, "CORE_DIR=/low-next\n").expect("更新低优先级环境文件");
+        let (stamp_after_update, core_dir, _) =
+            App::snapshot_env_files(&files).expect("读取更新后的环境文件");
+        assert_ne!(stamp_after_delete, stamp_after_update);
+        assert_eq!(core_dir.as_deref(), Some("/low-next"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -142,14 +142,14 @@ static MIHOMO_PATH_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<Option<
 static CONFIG_ENV_KEYS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
 
-pub fn mark_config_env_key(key: &str) {
+pub fn mark_env_file_key(key: &str) {
     let slot = CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     if let Ok(mut guard) = slot.lock() {
         guard.insert(key.to_string());
     }
 }
 
-pub fn config_env_key_loaded(key: &str) -> bool {
+pub fn env_file_key_loaded(key: &str) -> bool {
     let slot = CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     slot.lock().ok().is_some_and(|guard| guard.contains(key))
 }
@@ -190,7 +190,7 @@ pub fn set_runtime_mihomo_path(raw: Option<&str>) {
     }
 }
 
-pub fn parse_config_env_values(content: &str) -> (Option<String>, Option<String>) {
+pub fn parse_env_values(content: &str) -> (Option<String>, Option<String>) {
     let mut core_dir = None;
     let mut mihomo_path = None;
     for line in content.lines() {
@@ -203,19 +203,53 @@ pub fn parse_config_env_values(content: &str) -> (Option<String>, Option<String>
         };
         let value = value.trim().trim_matches('"').trim_matches('\'');
         match key.trim() {
-            "CORE_DIR" => core_dir = Some(value.to_string()),
-            "MIHOMO_PATH" => mihomo_path = Some(value.to_string()),
+            "CORE_DIR" => {
+                core_dir = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                }
+            }
+            "MIHOMO_PATH" => {
+                mihomo_path = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                }
+            }
             _ => {}
         }
     }
     (core_dir, mihomo_path)
 }
 
-pub fn config_file_env_values() -> (Option<String>, Option<String>) {
-    match fs::read_to_string(config_file()) {
-        Ok(content) => parse_config_env_values(&content),
-        Err(_) => (None, None),
+pub fn env_values_from_files(contents: &[String]) -> (Option<String>, Option<String>) {
+    let mut core_dir = None;
+    let mut mihomo_path = None;
+    for content in contents {
+        let (dir, mihomo) = parse_env_values(content);
+        if core_dir.is_none() {
+            core_dir = dir;
+        }
+        if mihomo_path.is_none() {
+            mihomo_path = mihomo;
+        }
     }
+    (core_dir, mihomo_path)
+}
+
+pub fn env_file_paths() -> Vec<PathBuf> {
+    let mut candidates = vec![config_file(), layout_root().join(".env")];
+    if is_dev_build_exe() {
+        candidates.push(manifest_dir().join(".env"));
+    }
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(candidates.len());
+    for path in candidates {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 pub fn core_dir_raw() -> String {
@@ -420,12 +454,39 @@ mod tests {
     }
 
     #[test]
-    fn parses_config_file_env_values() {
+    fn parses_env_values() {
         let content = "# comment\nMIHOMO_PATH=\"/opt/mihomo\"\nCORE_DIR='cores/xray'\nIGNORED=1\n";
-        let (core_dir, mihomo_path) = parse_config_env_values(content);
+        let (core_dir, mihomo_path) = parse_env_values(content);
         assert_eq!(core_dir.as_deref(), Some("cores/xray"));
         assert_eq!(mihomo_path.as_deref(), Some("/opt/mihomo"));
-        assert_eq!(parse_config_env_values(""), (None, None));
+        assert_eq!(parse_env_values(""), (None, None));
+    }
+
+    #[test]
+    fn merges_env_files_by_priority_and_absence() {
+        let files = vec![
+            "CORE_DIR=/config/core\nMIHOMO_PATH=/config/mihomo\n".to_string(),
+            "CORE_DIR=/root/core\n".to_string(),
+        ];
+        assert_eq!(
+            env_values_from_files(&files),
+            (
+                Some("/config/core".to_string()),
+                Some("/config/mihomo".to_string())
+            )
+        );
+        let empty_override = vec!["CORE_DIR=\n".to_string(), "CORE_DIR=/root/core\n".to_string()];
+        assert_eq!(
+            env_values_from_files(&empty_override),
+            (Some("/root/core".to_string()), None),
+            "空值不应屏蔽低优先级文件"
+        );
+        assert_eq!(env_values_from_files(&[]), (None, None));
+        let fallback = vec!["CORE_DIR=/root/core\n".to_string()];
+        assert_eq!(
+            env_values_from_files(&fallback),
+            (Some("/root/core".to_string()), None)
+        );
     }
 
     #[test]

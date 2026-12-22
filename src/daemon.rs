@@ -246,7 +246,7 @@ mod tests {
     fn matches_vpn_cc_process_names() {
         assert!(process_looks_like_vpn_cc("vpn-cc"));
         assert!(process_looks_like_vpn_cc("vpn-cc.exe"));
-        assert!(process_looks_like_vpn_cc("VPN-CC-0.2.1-windows-x64.exe"));
+        assert!(process_looks_like_vpn_cc("VPN-CC-0.2.2-windows-x64.exe"));
         assert!(process_looks_like_vpn_cc("\"vpn-cc.exe\""));
         assert!(!process_looks_like_vpn_cc("xray.exe"));
         assert!(!process_looks_like_vpn_cc("mihomo"));
