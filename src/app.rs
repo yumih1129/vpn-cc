@@ -2252,7 +2252,12 @@ async fn apply_subscription(
     url: String,
     action: SubscriptionAction,
 ) -> BackgroundResult {
-    let result = match fetch_subscription(&url).await {
+    let proxy_port = if core.is_running() {
+        Some(lock_store(&store).settings().mixed_port)
+    } else {
+        None
+    };
+    let result = match fetch_subscription(&url, proxy_port).await {
         Ok(result) => result,
         Err(error) => return background_result(ToastLevel::Error, error.message, false),
     };

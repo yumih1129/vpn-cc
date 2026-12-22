@@ -164,20 +164,28 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
     })
 }
 
-pub async fn fetch_subscription(url: &str) -> AppResult<SubResult> {
-    let parsed = url::Url::parse(url.trim()).map_err(|_| AppError::bad_request("订阅地址无效"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AppError::bad_request("订阅地址仅支持：HTTP / HTTPS"));
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECONDS))
-        .build()
-        .map_err(|error| {
+fn subscription_client(proxy_port: Option<u16>) -> AppResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECONDS));
+    if let Some(port) = proxy_port {
+        let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|error| {
             AppError::internal(redact(&format!(
-                "无法创建订阅请求：{}",
+                "无法创建订阅代理：{}",
                 error.without_url()
             )))
         })?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|error| {
+        AppError::internal(redact(&format!(
+            "无法创建订阅请求：{}",
+            error.without_url()
+        )))
+    })
+}
+
+async fn fetch_with_client(client: reqwest::Client, parsed: url::Url) -> AppResult<SubResult> {
     let response = client
         .get(parsed)
         .header("Accept", "text/yaml, application/yaml, text/plain, application/octet-stream")
@@ -223,6 +231,37 @@ pub async fn fetch_subscription(url: &str) -> AppResult<SubResult> {
     parse_subscription(&content)
 }
 
+pub async fn fetch_subscription(url: &str, proxy_port: Option<u16>) -> AppResult<SubResult> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| AppError::bad_request("订阅地址无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::bad_request("订阅地址仅支持：HTTP / HTTPS"));
+    }
+    let direct_error = match fetch_with_client(subscription_client(None)?, parsed.clone()).await {
+        Ok(result) => return Ok(result),
+        Err(error) => error,
+    };
+    let Some(port) = proxy_port else {
+        return Err(direct_error);
+    };
+    if !matches!(direct_error.code, 502 | 504) {
+        return Err(direct_error);
+    }
+    match fetch_with_client(subscription_client(Some(port))?, parsed).await {
+        Ok(result) => Ok(result),
+        Err(proxy_error) => {
+            let message = if direct_error.message == proxy_error.message {
+                format!("直连与经本地代理重试均失败：{}", proxy_error.message)
+            } else {
+                format!(
+                    "{}；经本地代理重试失败：{}",
+                    direct_error.message, proxy_error.message
+                )
+            };
+            Err(AppError::new(message, proxy_error.code))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +299,44 @@ mod tests {
         assert_eq!(proxies.len(), MAX_NODES);
         assert_eq!(skipped.len(), 1);
         assert!(skipped[0].reason.contains("上限"));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_local_proxy_when_direct_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let direct_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定直连端口");
+        let direct_port = direct_listener.local_addr().expect("直连地址").port();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = direct_listener.accept().await {
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定代理端口");
+        let proxy_port = proxy_listener.local_addr().expect("代理地址").port();
+        let body = "trojan://pass@tr.example.com:443#NodeA";
+        tokio::spawn(async move {
+            let (mut stream, _) = proxy_listener.accept().await.expect("接受代理连接");
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+
+        let url = format!("http://127.0.0.1:{direct_port}/sub");
+        let result = fetch_subscription(&url, Some(proxy_port))
+            .await
+            .expect("经本地代理拉取订阅");
+        assert_eq!(result.proxies.len(), 1);
     }
 }

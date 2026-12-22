@@ -282,6 +282,11 @@ fn geo_files(values: &[String]) -> AppResult<Vec<&'static str>> {
     Ok(files)
 }
 
+fn local_proxy_port(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> Option<u16> {
+    core.is_running()
+        .then(|| lock_store(store).settings().mixed_port)
+}
+
 async fn ensure_geo_after_start(
     core: &Arc<MihomoCore>,
     store: &Arc<Mutex<Store>>,
@@ -1169,7 +1174,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
         },
         Command::Subscription { cmd } => match cmd {
             SubscriptionCommand::Import { url } => {
-                let result = fetch_subscription(&url).await?;
+                let result = fetch_subscription(&url, local_proxy_port(&core, &store)).await?;
                 {
                     let mut store = lock_store(&store);
                     store.set_subscription(&url, &result)?;
@@ -1203,7 +1208,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "尚未保存订阅地址；请先执行 vpn-cc subscription import <url>",
                     ));
                 }
-                let result = fetch_subscription(&saved).await?;
+                let result = fetch_subscription(&saved, local_proxy_port(&core, &store)).await?;
                 {
                     let mut store = lock_store(&store);
                     store.set_subscription(&saved, &result)?;
