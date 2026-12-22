@@ -124,7 +124,7 @@ impl DaemonLock {
                     if let Some(pid) = holder {
                         if process_is_running(pid) {
                             return Err(AppError::conflict(format!(
-                                "已有后台守护进程运行（PID {pid}），如需重启请先执行 vpn-cc stop"
+                                "已有后台守护进程运行（PID {pid}）；如需重启，请先执行 vpn-cc stop"
                             )));
                         }
                     }

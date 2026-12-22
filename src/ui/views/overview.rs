@@ -177,8 +177,8 @@ fn node_block(frame: &mut Frame, area: Rect, app: &App) {
     ];
     widgets::info_grid::row(frame, rows[0], theme, &first);
     let second = [
-        widgets::info_grid::InfoCell::new("订阅地址", origin),
-        widgets::info_grid::InfoCell::new("出口节点", node_name),
+        widgets::info_grid::InfoCell::new("订阅来源", origin),
+        widgets::info_grid::InfoCell::new("当前节点", node_name),
         widgets::info_grid::InfoCell::new("转发延迟", delay_text),
     ];
     widgets::info_grid::row(frame, rows[1], theme, &second);

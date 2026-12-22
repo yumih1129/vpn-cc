@@ -10,6 +10,7 @@ use crate::config::{ProxyMode, PublicNode};
 use crate::core::{
     Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore,
 };
+use crate::editor;
 use crate::error::AppResult;
 use crate::paths;
 use crate::platform_info::PlatformInfo;
@@ -305,6 +306,7 @@ pub enum AppCommand {
     TestNode(String),
     TestAll,
     ImportSubscription(String),
+    RefreshSubscription(String),
     SetMode(ProxyMode),
     SaveRules(Vec<String>),
     ResetRules,
@@ -338,6 +340,15 @@ pub enum CommandOutcome {
     Background(BackgroundFuture),
 }
 
+fn has_refresh_modifier(key: &KeyEvent) -> bool {
+    let command_modifiers = KeyModifiers::CONTROL
+        | KeyModifiers::ALT
+        | KeyModifiers::SUPER
+        | KeyModifiers::HYPER
+        | KeyModifiers::META;
+    key.modifiers.intersects(command_modifiers)
+}
+
 pub struct App {
     pub core: Arc<MihomoCore>,
     pub store: Arc<Mutex<Store>>,
@@ -369,6 +380,10 @@ pub struct App {
     pub subscription_editing: bool,
     pub rules_text: String,
     pub rules_editing: bool,
+    pub rules_cursor: usize,
+    pub rules_goal_column: Option<usize>,
+    pub rules_scroll: usize,
+    pub cursor_glyph_fallback: bool,
     pub confirm: Option<ConfirmAction>,
     pub toast: Option<Toast>,
     pub core_version: String,
@@ -387,13 +402,14 @@ pub struct App {
     pub lan_snapshot: crate::lan::LanSnapshot,
     lan_checked_at: Option<std::time::Instant>,
     lan_stale: bool,
+    store_stamp: Option<std::time::SystemTime>,
     pub stop_daemon_hosted: bool,
 }
 
 impl App {
     pub fn new(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> Self {
         let status = core.status();
-        Self {
+        let mut app = Self {
             core,
             store,
             theme: Theme::dark(),
@@ -424,6 +440,10 @@ impl App {
             subscription_editing: false,
             rules_text: String::new(),
             rules_editing: false,
+            rules_cursor: 0,
+            rules_goal_column: None,
+            rules_scroll: 0,
+            cursor_glyph_fallback: false,
             confirm: None,
             toast: None,
             core_version: String::new(),
@@ -442,8 +462,11 @@ impl App {
             lan_snapshot: crate::lan::LanSnapshot::default(),
             lan_checked_at: None,
             lan_stale: true,
+            store_stamp: None,
             stop_daemon_hosted: false,
-        }
+        };
+        app.store_stamp = app.store_file_stamp();
+        app
     }
 
     pub fn bootstrap_local(&mut self) {
@@ -576,12 +599,12 @@ impl App {
         if newer.is_empty() {
             self.push_toast(
                 ToastLevel::Info,
-                "已是最新版本：没有需要更新的核心".to_string(),
+                "无可更新内容：全部核心均为最新版本".to_string(),
             );
         } else {
             self.push_toast(
                 ToastLevel::Info,
-                format!("发现可更新：{}（选中后按 u 更新）", newer.join("、")),
+                format!("发现可更新：{}；选中后按 u 更新", newer.join("、")),
             );
         }
     }
@@ -612,6 +635,29 @@ impl App {
         self.clamp_selection();
     }
 
+    fn store_file_stamp(&self) -> Option<std::time::SystemTime> {
+        let path = lock_store(&self.store).file_path().to_path_buf();
+        std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    }
+
+    /// 检测并载入其他进程对设置文件的修改；返回是否发生重载。
+    pub fn poll_store_changes(&mut self) -> bool {
+        let stamp = self.store_file_stamp();
+        if stamp.is_none() || stamp == self.store_stamp {
+            return false;
+        }
+        let result = lock_store(&self.store).reload();
+        self.store_stamp = self.store_file_stamp();
+        if result.is_err() {
+            return false;
+        }
+        self.sync_texts();
+        self.refresh_local();
+        true
+    }
+
     pub fn sync_texts(&mut self) {
         let (rules, url) = {
             let store = lock_store(&self.store);
@@ -622,6 +668,9 @@ impl App {
         };
         if !self.rules_editing {
             self.rules_text = rules;
+            self.rules_cursor = editor::char_len(&self.rules_text);
+            self.rules_goal_column = None;
+            self.rules_scroll = 0;
         }
         if !self.subscription_editing {
             self.subscription_input = url;
@@ -853,7 +902,9 @@ impl App {
             KeyCode::Tab => self.view = self.view.next(),
             KeyCode::BackTab => self.view = self.view.previous(),
             KeyCode::Char('T') => self.theme = self.theme.toggle(),
-            KeyCode::Char('r') => return vec![AppCommand::RefreshAll],
+            KeyCode::Char('r') if self.view != View::Subscription || has_refresh_modifier(&key) => {
+                return vec![AppCommand::RefreshAll]
+            }
             KeyCode::Char('s') => return self.toggle_core_commands(),
             _ => {}
         }
@@ -898,27 +949,96 @@ impl App {
     }
 
     fn handle_rules_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-            self.rules_editing = false;
-            let rules: Vec<String> = self
-                .rules_text
-                .lines()
-                .map(|line| line.trim().to_string())
-                .filter(|line| !line.is_empty())
-                .collect();
-            return vec![AppCommand::SaveRules(rules)];
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    let rules: Vec<String> = editor::split_lines(&self.rules_text)
+                        .iter()
+                        .map(|line| line.trim().to_string())
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    match crate::config::normalize_rules(&rules) {
+                        Ok(_) => {
+                            self.rules_editing = false;
+                            return vec![AppCommand::SaveRules(rules)];
+                        }
+                        Err(error) => {
+                            self.push_toast(ToastLevel::Error, error.message);
+                            return Vec::new();
+                        }
+                    }
+                }
+                KeyCode::Home => {
+                    self.rules_cursor = 0;
+                    self.rules_goal_column = None;
+                }
+                KeyCode::End => {
+                    self.rules_cursor = editor::char_len(&self.rules_text);
+                    self.rules_goal_column = None;
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    editor::delete_line(&mut self.rules_text, &mut self.rules_cursor);
+                    self.rules_goal_column = None;
+                }
+                KeyCode::Char('u') | KeyCode::Char('U') => {
+                    editor::clear_line(&mut self.rules_text, &mut self.rules_cursor);
+                    self.rules_goal_column = None;
+                }
+                _ => {}
+            }
+            return Vec::new();
         }
         match key.code {
             KeyCode::Esc => {
                 self.rules_editing = false;
                 self.rules_text = self.saved_rules_text();
+                self.rules_cursor = editor::char_len(&self.rules_text);
+                self.rules_goal_column = None;
+                self.rules_scroll = 0;
             }
-            KeyCode::Enter => self.rules_text.push('\n'),
+            KeyCode::Enter => {
+                editor::insert_char(&mut self.rules_text, &mut self.rules_cursor, '\n');
+                self.rules_goal_column = None;
+            }
             KeyCode::Backspace => {
-                self.rules_text.pop();
+                editor::delete_backward(&mut self.rules_text, &mut self.rules_cursor);
+                self.rules_goal_column = None;
             }
-            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.rules_text.push(character);
+            KeyCode::Delete => {
+                editor::delete_forward(&mut self.rules_text, &mut self.rules_cursor);
+                self.rules_goal_column = None;
+            }
+            KeyCode::Left => {
+                self.rules_cursor = editor::move_left(&self.rules_text, self.rules_cursor);
+                self.rules_goal_column = None;
+            }
+            KeyCode::Right => {
+                self.rules_cursor = editor::move_right(&self.rules_text, self.rules_cursor);
+                self.rules_goal_column = None;
+            }
+            KeyCode::Up => {
+                let (cursor, goal) =
+                    editor::move_up(&self.rules_text, self.rules_cursor, self.rules_goal_column);
+                self.rules_cursor = cursor;
+                self.rules_goal_column = goal;
+            }
+            KeyCode::Down => {
+                let (cursor, goal) =
+                    editor::move_down(&self.rules_text, self.rules_cursor, self.rules_goal_column);
+                self.rules_cursor = cursor;
+                self.rules_goal_column = goal;
+            }
+            KeyCode::Home => {
+                self.rules_cursor = editor::move_home(&self.rules_text, self.rules_cursor);
+                self.rules_goal_column = None;
+            }
+            KeyCode::End => {
+                self.rules_cursor = editor::move_end(&self.rules_text, self.rules_cursor);
+                self.rules_goal_column = None;
+            }
+            KeyCode::Char(character) => {
+                editor::insert_char(&mut self.rules_text, &mut self.rules_cursor, character);
+                self.rules_goal_column = None;
             }
             _ => {}
         }
@@ -997,6 +1117,17 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.subscription_focus = self.subscription_focus.previous()
             }
+            KeyCode::Char('r') if !has_refresh_modifier(&key) => {
+                let url = self.saved_subscription_url();
+                if url.trim().is_empty() {
+                    self.push_toast(
+                        ToastLevel::Error,
+                        "尚未配置订阅地址；请先按 Enter 填写地址并导入订阅".to_string(),
+                    );
+                } else {
+                    return vec![AppCommand::RefreshSubscription(url)];
+                }
+            }
             KeyCode::Left => match self.subscription_focus {
                 SubscriptionField::Mode => {
                     if let Some(mode) = self.previous_mode() {
@@ -1028,7 +1159,13 @@ impl App {
                 SubscriptionField::Refresh => {
                     return vec![AppCommand::SetRefreshMinutes(self.next_refresh_minutes())];
                 }
-                SubscriptionField::Rules => self.rules_editing = true,
+                SubscriptionField::Rules => {
+                    self.rules_text = self.saved_rules_text();
+                    self.rules_cursor = editor::char_len(&self.rules_text);
+                    self.rules_goal_column = None;
+                    self.rules_scroll = 0;
+                    self.rules_editing = true;
+                }
             },
             KeyCode::Char('x') => self.confirm = Some(ConfirmAction::ResetRules),
             _ => {}
@@ -1076,7 +1213,7 @@ impl App {
                     self.core_dir_editing = true;
                 }
                 CoreField::Port => {
-                    if self.core_locked("修改代理端口") {
+                    if self.core_locked("修改监听端口") {
                         return Vec::new();
                     }
                     self.port_input = self.status.mixed_port.to_string();
@@ -1172,7 +1309,7 @@ impl App {
                 if mirrors.len() >= crate::install::MAX_MIRRORS {
                     self.push_toast(
                         ToastLevel::Error,
-                        format!("自定义镜像最多 {} 条", crate::install::MAX_MIRRORS),
+                        format!("自定义 CDN 镜像最多 {} 条", crate::install::MAX_MIRRORS),
                     );
                     return Vec::new();
                 }
@@ -1208,7 +1345,7 @@ impl App {
                 } else {
                     self.push_toast(
                         ToastLevel::Info,
-                        "请选中一条 CDN 镜像再删除（直连为固定项）".to_string(),
+                        "请先选中一条 CDN 镜像（直连为固定项，不可删除）".to_string(),
                     );
                 }
             }
@@ -1248,21 +1385,21 @@ impl App {
                 if self.target_installed(target) {
                     let hint = match self.update_state.get(&target) {
                         Some(UpdateState::Newer { latest, .. }) => {
-                            format!("{} 已安装，发现有新版本 {latest}，按 u 更新", target.label())
+                            format!("{} 已安装，发现新版本 {latest}；按 u 更新", target.label())
                         }
                         Some(UpdateState::UpToDate(_)) => {
-                            format!("{} 已安装且已是最新版本，无需重新下载", target.label())
+                            format!("{} 已安装且为最新版本，无需重新下载", target.label())
                         }
                         Some(UpdateState::NoVersion) => format!(
-                            "{} 已安装（无版本号），按 u 可直接重新下载",
+                            "{} 已安装（无版本号）；按 u 可重新下载",
                             target.label()
                         ),
                         _ if target == InstallTarget::Geo => format!(
-                            "{} 已安装（无版本号），按 u 可直接重新下载",
+                            "{} 已安装（无版本号）；按 u 可重新下载",
                             target.label()
                         ),
                         _ => format!(
-                            "{} 已安装，无需重新下载；按 u 检查是否有新版本",
+                            "{} 已安装，无需重新下载；按 u 检查新版本",
                             target.label()
                         ),
                     };
@@ -1276,7 +1413,10 @@ impl App {
                     return Vec::new();
                 };
                 if self.install_task.is_some() {
-                    self.push_toast(ToastLevel::Info, "有下载任务在进行，稍后再检查更新".to_string());
+                    self.push_toast(
+                        ToastLevel::Info,
+                        "已有下载任务进行中，请稍后再检查更新".to_string(),
+                    );
                     return Vec::new();
                 }
                 if target == InstallTarget::Geo {
@@ -1289,7 +1429,7 @@ impl App {
                     }
                     self.push_toast(
                         ToastLevel::Info,
-                        "Geo 数据 未安装，按 Enter 下载".to_string(),
+                        "Geo 数据未安装，按 Enter 下载".to_string(),
                     );
                     return Vec::new();
                 }
@@ -1353,7 +1493,7 @@ impl App {
                 } else {
                     self.push_toast(
                         ToastLevel::Info,
-                        "下载进程尚未就绪，请稍候再按 Esc 取消".to_string(),
+                        "下载进程尚未就绪，请稍候后再按 Esc 取消".to_string(),
                     );
                 }
             }
@@ -1382,7 +1522,7 @@ impl App {
         match result {
             Ok(()) => self.push_toast(
                 ToastLevel::Success,
-                format!("CDN 模式已切换为：{}", next.label()),
+                format!("CDN 模式已切换为 {}", next.label()),
             ),
             Err(message) => self.push_toast(ToastLevel::Error, message),
         }
@@ -1479,7 +1619,7 @@ impl App {
         if self.status.state == CoreState::Stopped {
             return false;
         }
-        self.push_toast(ToastLevel::Error, format!("请先停止核心再{action}"));
+        self.push_toast(ToastLevel::Error, format!("请先停止核心，再{action}"));
         true
     }
 
@@ -1518,7 +1658,7 @@ impl App {
             KeyCode::Enter => {
                 self.port_editing = false;
                 let raw = self.port_input.trim().to_string();
-                match crate::config::validate_port(raw.parse::<u32>().unwrap_or(0), "代理端口") {
+                match crate::config::validate_port(raw.parse::<u32>().unwrap_or(0), "监听端口") {
                     Ok(port) => return vec![AppCommand::SetProxyPort(port)],
                     Err(error) => self.push_toast(ToastLevel::Error, error.message),
                 }
@@ -1589,6 +1729,13 @@ impl App {
                 let store = self.store.clone();
                 return Ok(CommandOutcome::Background(background_import(core, store, url)));
             }
+            AppCommand::RefreshSubscription(url) => {
+                self.push_toast(ToastLevel::Info, "正在刷新订阅…".to_string());
+                let store = self.store.clone();
+                return Ok(CommandOutcome::Background(background_refresh_subscription(
+                    core, store, url,
+                )));
+            }
             AppCommand::SetMode(mode) => {
                 let store = self.store.clone();
                 return Ok(CommandOutcome::Background(background_set_mode(core, mode, store)));
@@ -1603,7 +1750,7 @@ impl App {
                 match result {
                     Ok(()) => self.push_toast(
                         ToastLevel::Success,
-                        format!("刷新周期已设置为 {minutes} 分钟"),
+                        format!("测速刷新周期已设置为 {minutes} 分钟"),
                     ),
                     Err(message) => self.push_toast(ToastLevel::Error, message),
                 }
@@ -1634,7 +1781,7 @@ impl App {
                             self.push_toast(
                                 ToastLevel::Info,
                                 format!(
-                                    "已切换核心类型：{}（未找到 {}，请自行下载后放入 {}，或运行 vpn-cc core install {}）",
+                                    "已切换核心类型：{}；未找到核心文件 {}，请自行下载后放入 {}，或执行 vpn-cc core install {}",
                                     kind.label(),
                                     kind.file_name(),
                                     paths::core_dir().display(),
@@ -1657,7 +1804,7 @@ impl App {
                         self.invalidate_lan();
                         self.push_toast(
                             ToastLevel::Success,
-                            format!("代理端口已设置为 {port}（重启核心后生效）"),
+                            format!("监听端口已设置为 {port}（重启核心后生效）"),
                         );
                     }
                     Err(message) => self.push_toast(ToastLevel::Error, message),
@@ -1675,7 +1822,7 @@ impl App {
                             let firewall_note = match self.lan_snapshot.firewall {
                                 crate::lan::FirewallState::Allowed => "；防火墙已放行",
                                 crate::lan::FirewallState::Blocked => {
-                                    "；防火墙未放行，请放行该端口"
+                                    "；防火墙未放行该端口，请检查防火墙设置"
                                 }
                                 crate::lan::FirewallState::Unknown => {
                                     "；防火墙状态未知，请确认已放行"
@@ -1705,7 +1852,7 @@ impl App {
             }
             AppCommand::InstallCore(target) => {
                 if self.install_task.is_some() {
-                    self.push_toast(ToastLevel::Error, "已有下载任务在进行".to_string());
+                    self.push_toast(ToastLevel::Error, "已有下载任务进行中".to_string());
                     return Ok(CommandOutcome::Done);
                 }
                 self.install_task = Some(InstallTask {
@@ -1745,7 +1892,7 @@ impl App {
                         self.push_toast(
                             ToastLevel::Info,
                             format!(
-                                "核心目录已设置：{}（未找到 {}，请自行下载后放入该目录，或运行 vpn-cc core install {}）",
+                                "核心目录已设置：{}；未找到核心文件 {}，请自行下载后放入核心目录，或执行 vpn-cc core install {}",
                                 dir.display(),
                                 kind.file_name(),
                                 kind.label()
@@ -1797,7 +1944,7 @@ pub fn background_bootstrap(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> 
         let level = ToastLevel::Info;
         if let Some(pid) = core.historical_pid() {
             messages.push(format!(
-                "检测到已在运行的核心（PID {pid}）：按 s 可停止，或运行 vpn-cc stop"
+                "检测到已在运行的核心（PID {pid}）；按 s 可停止，或执行 vpn-cc stop"
             ));
         } else {
             let ready = {
@@ -1908,9 +2055,9 @@ pub fn background_geo(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> Backgr
                 let mut message = "Geo 数据已就绪".to_string();
                 if downloaded && rule && core.status().state == CoreState::Running {
                     match core.restart().await {
-                        Ok(()) => message.push_str("，已重启核心使 GEOSITE / GEOIP 规则生效"),
+                        Ok(()) => message.push_str("，核心已重启，GEOSITE / GEOIP 规则生效"),
                         Err(error) => {
-                            message.push_str(&format!("，但重启核心失败：{}", error.message))
+                            message.push_str(&format!("，重启核心失败：{}", error.message))
                         }
                     }
                 }
@@ -1919,7 +2066,7 @@ pub fn background_geo(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> Backgr
             Err(error) => background_result(
                 ToastLevel::Error,
                 format!(
-                    "Geo 数据下载失败：{}（可运行 vpn-cc geo install 重试）",
+                    "Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
                     error.message
                 ),
                 false,
@@ -1935,10 +2082,10 @@ fn background_start(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> Backgrou
         match core.start().await {
             Ok(()) => {
                 let address = core.status().proxy_address;
-                let mut message = format!("核心已启动：{address}");
+                let mut message = format!("本地代理已启动：{address}");
                 if geo_missing {
                     crate::core::geo::spawn_prepare(&runtime_dir, core.clone());
-                    message.push_str("；Geo 数据缺失，已在后台优先下载");
+                    message.push_str("；Geo 数据缺失，已在后台开始下载");
                 }
                 if let Some(hint) = rule_mode_geo_hint(&store) {
                     message.push('；');
@@ -1954,9 +2101,9 @@ fn background_start(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> Backgrou
 fn background_stop(core: Arc<MihomoCore>, daemon: bool) -> BackgroundFuture {
     Box::pin(async move {
         let message = if daemon {
-            "后台服务已停止，系统代理已恢复原设置"
+            "后台服务已停止，系统代理已还原为原设置"
         } else {
-            "核心已停止，系统代理已恢复原设置"
+            "核心已停止，系统代理已还原为原设置"
         };
         match core.stop().await {
             Ok(()) => background_result(ToastLevel::Success, message, true),
@@ -1983,7 +2130,10 @@ fn background_test_node(core: Arc<MihomoCore>, name: String) -> BackgroundFuture
         match core.test_node(&name).await {
             Ok(result) => background_result(
                 ToastLevel::Success,
-                format!("{}：{} ms", result.name, result.delay.unwrap_or(0)),
+                match (result.delay, result.alive) {
+                    (Some(delay), true) => format!("{}：{} ms", result.name, delay),
+                    _ => format!("{}：超时", result.name),
+                },
                 false,
             ),
             Err(error) => background_result(
@@ -2021,9 +2171,9 @@ fn background_set_mode(
             Ok(mode) => {
                 let message = match rule_mode_geo_hint(&store) {
                     Some(hint) if mode == ProxyMode::Rule => {
-                        format!("代理模式已切换为{}；{hint}", mode.label())
+                        format!("代理模式已切换为 {}；{hint}", mode.label())
                     }
-                    _ => format!("代理模式已切换为{}", mode.label()),
+                    _ => format!("代理模式已切换为 {}", mode.label()),
                 };
                 background_result(ToastLevel::Success, message, true)
             }
@@ -2050,7 +2200,7 @@ fn background_reset_rules(core: Arc<MihomoCore>) -> BackgroundFuture {
         match core.reset_rules().await {
             Ok(saved) => background_result(
                 ToastLevel::Success,
-                format!("分流规则已恢复默认，共 {} 条", saved.len()),
+                format!("分流规则已重置为默认，共 {} 条", saved.len()),
                 false,
             ),
             Err(error) => background_result(ToastLevel::Error, error.message, false),
@@ -2063,44 +2213,83 @@ fn background_import(
     store: Arc<Mutex<Store>>,
     url: String,
 ) -> BackgroundFuture {
-    Box::pin(async move {
-        let result = match fetch_subscription(&url).await {
-            Ok(result) => result,
-            Err(error) => return background_result(ToastLevel::Error, error.message, false),
-        };
-        let saved = {
-            let mut guard = lock_store(&store);
-            guard
-                .set_subscription(&url, &result)
-                .map_err(|error| error.message)
-        };
-        if let Err(message) = saved {
-            return background_result(ToastLevel::Error, message, false);
+    Box::pin(async move { apply_subscription(core, store, url, SubscriptionAction::Import).await })
+}
+
+fn background_refresh_subscription(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    url: String,
+) -> BackgroundFuture {
+    Box::pin(async move { apply_subscription(core, store, url, SubscriptionAction::Refresh).await })
+}
+
+#[derive(Clone, Copy)]
+enum SubscriptionAction {
+    Import,
+    Refresh,
+}
+
+impl SubscriptionAction {
+    fn title(self) -> &'static str {
+        match self {
+            SubscriptionAction::Import => "订阅已导入",
+            SubscriptionAction::Refresh => "订阅已刷新",
         }
-        let restart_error = core.restart().await.err();
-        let geo_missing = !crate::core::geo::is_ready(&crate::paths::runtime_dir());
-        if geo_missing {
-            crate::core::geo::spawn_prepare(&crate::paths::runtime_dir(), core.clone());
+    }
+
+    fn verb(self) -> &'static str {
+        match self {
+            SubscriptionAction::Import => "新增",
+            SubscriptionAction::Refresh => "更新",
         }
-        let mut message = format!(
-            "订阅已更新：导入 {} 个节点，跳过 {} 个",
-            result.proxies.len(),
-            result.skipped.len()
-        );
-        if geo_missing {
-            message.push_str("；Geo 数据缺失，已在后台优先下载（规则代理下载完成后自动重启核心）");
+    }
+}
+
+async fn apply_subscription(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    url: String,
+    action: SubscriptionAction,
+) -> BackgroundResult {
+    let result = match fetch_subscription(&url).await {
+        Ok(result) => result,
+        Err(error) => return background_result(ToastLevel::Error, error.message, false),
+    };
+    let saved = {
+        let mut guard = lock_store(&store);
+        guard
+            .set_subscription(&url, &result)
+            .map_err(|error| error.message)
+    };
+    if let Err(message) = saved {
+        return background_result(ToastLevel::Error, message, false);
+    }
+    let restart_error = core.restart().await.err();
+    let geo_missing = !crate::core::geo::is_ready(&crate::paths::runtime_dir());
+    if geo_missing {
+        crate::core::geo::spawn_prepare(&crate::paths::runtime_dir(), core.clone());
+    }
+    let mut message = format!(
+        "{}：{} {} 个节点，跳过 {} 个",
+        action.title(),
+        action.verb(),
+        result.proxies.len(),
+        result.skipped.len()
+    );
+    if geo_missing {
+        message.push_str("；Geo 数据缺失，已在后台开始下载（规则代理下载完成后自动重启核心）");
+    }
+    match restart_error {
+        Some(error) => {
+            return background_result(
+                ToastLevel::Error,
+                format!("{message}；重启核心失败：{}", error.message),
+                true,
+            )
         }
-        match restart_error {
-            Some(error) => {
-                return background_result(
-                    ToastLevel::Error,
-                    format!("{message}；重启核心失败：{}", error.message),
-                    true,
-                )
-            }
-            None => background_result(ToastLevel::Success, message, true),
-        }
-    })
+        None => background_result(ToastLevel::Success, message, true),
+    }
 }
 
 fn push_sample(samples: &mut VecDeque<u64>, value: u64) {

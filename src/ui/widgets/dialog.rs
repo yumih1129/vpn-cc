@@ -32,14 +32,14 @@ fn copy_of(action: ConfirmAction, daemon_hosted: bool) -> ConfirmCopy {
         ConfirmAction::StopCore => ConfirmCopy {
             title: "停止核心",
             question: "确认停止本地代理服务？",
-            note: "系统代理将恢复为接管前的设置，正在进行的连接会中断。",
+            note: "系统代理将还原为接管前的设置，正在进行的连接会中断。",
             confirm: "确认停止",
         },
         ConfirmAction::ResetRules => ConfirmCopy {
-            title: "恢复默认规则",
-            question: "确认恢复内置默认规则？",
-            note: "当前自定义的分流规则将被丢弃，且无法自动恢复。",
-            confirm: "确认恢复",
+            title: "重置默认规则",
+            question: "确认重置为内置默认规则？",
+            note: "当前自定义的分流规则将被丢弃，且无法还原。",
+            confirm: "确认重置",
         },
     }
 }

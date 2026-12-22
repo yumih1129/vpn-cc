@@ -203,7 +203,7 @@ fn command_output(programs: &[&str], args: &[&str]) -> Option<String> {
         output
             .status
             .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).to_string())
+            .then(|| crate::console::decode_output(&output.stdout))
     })
 }
 
@@ -620,14 +620,35 @@ fn macos_block_all_enabled(text: &str) -> Option<bool> {
 }
 
 #[cfg(any(test, target_os = "macos"))]
+fn contains_port_token(lower: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(found) = lower[start..].find(needle) {
+        let at = start + found;
+        let before_ok = lower[..at]
+            .chars()
+            .next_back()
+            .map_or(true, |ch| !ch.is_ascii_digit());
+        let after_ok = lower[at + needle.len()..]
+            .chars()
+            .next()
+            .map_or(true, |ch| !ch.is_ascii_digit());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + needle.len();
+    }
+    false
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn pf_rules_firewall(rules: &str, port: u16) -> Option<FirewallState> {
     let port = port.to_string();
     let mut state = None;
     for line in rules.lines() {
         let lower = line.to_ascii_lowercase();
-        let mentions_port = lower.contains(&format!("port = {port}"))
-            || lower.contains(&format!("port = {{{port}"))
-            || lower.contains(&format!("{port}/tcp"));
+        let mentions_port = contains_port_token(&lower, &format!("port = {port}"))
+            || contains_port_token(&lower, &format!("port = {{{port}"))
+            || contains_port_token(&lower, &format!("{port}/tcp"));
         if !mentions_port {
             continue;
         }
@@ -1158,6 +1179,12 @@ block in proto tcp from any to any port = 7891
             Some(FirewallState::Blocked)
         );
         assert_eq!(pf_rules_firewall(rules, 7892), None);
+        let prefix_rules = "pass in proto tcp from any to any port = 78900\n";
+        assert_eq!(
+            pf_rules_firewall(prefix_rules, 7890),
+            None,
+            "端口匹配应按数字边界，78900 不应命中 7890"
+        );
     }
 
     #[test]

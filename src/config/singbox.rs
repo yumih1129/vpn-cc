@@ -41,7 +41,7 @@ impl SingBoxSchema {
             (major, minor) if (major, minor) >= (1, 14) => Ok(Self::V14),
             (major, minor) if (major, minor) >= (1, 12) => Ok(Self::V12),
             _ => Err(AppError::conflict(
-                "sing-box 版本过低（需要 1.12 及以上），请运行 vpn-cc core install sing-box 升级",
+                "sing-box 版本过低（需要 1.12 及以上），请执行 vpn-cc core install sing-box 升级",
             )),
         }
     }
@@ -570,10 +570,10 @@ pub fn create_singbox_config(proxies: &[Proxy], options: &SingBoxOptions) -> App
     if proxies.is_empty() {
         return Err(AppError::conflict("请先导入至少一个可用节点"));
     }
-    let mixed_port = validate_port(options.mixed_port as u32, "本地代理端口")?;
+    let mixed_port = validate_port(options.mixed_port as u32, "监听端口")?;
     let controller_port = validate_port(options.controller_port as u32, "核心控制端口")?;
     if mixed_port == controller_port {
-        return Err(AppError::bad_request("本地代理端口与控制端口不能相同"));
+        return Err(AppError::bad_request("监听端口与控制端口不能相同"));
     }
     if options.secret.len() < 24 {
         return Err(AppError::internal("核心控制密钥无效"));

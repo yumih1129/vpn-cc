@@ -1,3 +1,4 @@
+pub mod cursor;
 pub mod layout;
 pub mod theme;
 pub mod views;
@@ -74,14 +75,14 @@ fn concise_install_error(raw: &str) -> String {
     let mut text = raw.trim();
     loop {
         let before = text;
-        for prefix in ["错误：", "部分核心安装失败："] {
+        for prefix in ["错误：", "部分核心安装失败：", "[core] "] {
             if let Some(rest) = text.strip_prefix(prefix) {
                 text = rest.trim();
             }
         }
         for label in ["mihomo", "xray", "sing-box", "Geo 数据"] {
             if let Some(rest) = text.strip_prefix(label) {
-                if let Some(rest) = rest.strip_prefix('：') {
+                if let Some(rest) = rest.strip_prefix('：').or_else(|| rest.strip_prefix(' ')) {
                     text = rest.trim();
                 }
             }
@@ -90,7 +91,12 @@ fn concise_install_error(raw: &str) -> String {
                 text = rest.trim();
             }
         }
-        for prefix in ["安装失败：", "下载失败：", "线路"] {
+        if let Some(rest) = text.strip_prefix("线路 ") {
+            if let Some((_, tail)) = rest.split_once(' ') {
+                text = tail.trim();
+            }
+        }
+        for prefix in ["安装失败：", "下载失败："] {
             if let Some(rest) = text.strip_prefix(prefix) {
                 text = rest.trim();
             }
@@ -361,8 +367,11 @@ fn spawn_lan_detect(
 }
 
 pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResult<()> {
+    let cursor_glyph = cursor::glyph_fallback();
     let mut terminal = ratatui::init();
+    let cursor_guard = cursor::CursorStyleGuard::enter();
     let mut app = App::new(core.clone(), store.clone());
+    app.cursor_glyph_fallback = cursor_glyph;
     app.bootstrap_local();
     if app.status.running {
         app.sync_core().await;
@@ -373,7 +382,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     if !geo_ready {
         app.push_toast(
             ToastLevel::Info,
-            "Geo 数据缺失：已优先在后台下载".to_string(),
+            "Geo 数据缺失：已在后台开始下载".to_string(),
         );
     }
 
@@ -439,6 +448,9 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         let mut dirty = true;
         let mut last_draw = tokio::time::Instant::now();
         loop {
+            if app.poll_store_changes() {
+                dirty = true;
+            }
             if app.platform_info_pending {
                 app.platform_info_pending = false;
                 spawn_command(background_detect_platform(), &sender);
@@ -514,6 +526,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 maybe = receiver.recv() => {
                     match maybe {
                         Some(UiEvent::Key(key)) => {
+                            let _ = app.poll_store_changes();
                             for command in app.handle_key(key) {
                                 match app.execute(command)? {
                                     CommandOutcome::Quit => return Ok(()),
@@ -582,6 +595,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         }
     }
     .await;
+    drop(cursor_guard);
     ratatui::restore();
     let _ = app.core.shutdown().await;
     outcome
@@ -640,8 +654,20 @@ mod tests {
             "下载文件大小异常"
         );
         assert_eq!(
-            concise_install_error("错误：部分核心安装失败：sing-box：下载线路均不可用：5 条线路探测全部失败"),
-            "下载线路均不可用：5 条线路探测…"
+            concise_install_error("[core] mihomo 安装失败：下载文件大小异常"),
+            "下载文件大小异常"
+        );
+        assert_eq!(
+            concise_install_error("[mihomo] 线路 mihomo 下载失败：下载文件大小异常"),
+            "下载文件大小异常"
+        );
+        assert_eq!(
+            concise_install_error("[mihomo] 线路不可用：超时"),
+            "线路不可用：超时"
+        );
+        assert_eq!(
+            concise_install_error("错误：部分核心安装失败：sing-box：下载线路均不可用（5 条线路探测全部失败）"),
+            "下载线路均不可用（5 条线路探测…"
         );
         assert_eq!(
             concise_install_error("mihomo：SHA-256 校验失败：abc"),

@@ -65,7 +65,7 @@ fn add_transport(proxy: &mut Proxy, params: &Params, host: &str) -> AppResult<()
         .unwrap_or("tcp")
         .to_ascii_lowercase();
     if !TRANSPORTS.contains(&network.as_str()) {
-        return Err(AppError::bad_request(format!("不支持的传输方式 {network}")));
+        return Err(AppError::bad_request(format!("不支持的传输方式：{network}")));
     }
     if network != "tcp" {
         proxy.options.insert("network".to_string(), json_text(network.clone()));
@@ -219,7 +219,7 @@ pub fn parse_share_link(line: &str) -> AppResult<Proxy> {
             } else {
                 scheme
             };
-            Err(AppError::bad_request(format!("暂不支持 {label} 协议")))
+            Err(AppError::bad_request(format!("不支持的协议：{label}")))
         }
     }
 }
@@ -321,7 +321,7 @@ fn parse_ss(line: &str) -> AppResult<Proxy> {
             } else {
                 plugin_name
             };
-            return Err(AppError::bad_request(format!("不支持的 SS 插件 {label}")));
+            return Err(AppError::bad_request(format!("不支持的 SS 插件：{label}")));
         }
     }
 

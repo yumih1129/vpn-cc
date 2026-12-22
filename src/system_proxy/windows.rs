@@ -20,13 +20,6 @@ struct RegValue {
     data: String,
 }
 
-async fn read_value(name: &str) -> AppResult<Option<RegValue>> {
-    match run_command("reg", &["query", KEY, "/v", name]).await {
-        Ok(output) => Ok(parse_value(&output)),
-        Err(_) => Ok(None),
-    }
-}
-
 fn split_token(text: &str) -> Option<(&str, &str)> {
     let text = text.trim_start();
     if text.is_empty() {
@@ -38,9 +31,10 @@ fn split_token(text: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn parse_value(output: &str) -> Option<RegValue> {
+fn parse_values(output: &str) -> Vec<(String, RegValue)> {
+    let mut values = Vec::new();
     for line in output.lines() {
-        let Some((_, after_name)) = split_token(line) else {
+        let Some((name, after_name)) = split_token(line) else {
             continue;
         };
         let Some((kind, after_kind)) = split_token(after_name) else {
@@ -49,12 +43,15 @@ fn parse_value(output: &str) -> Option<RegValue> {
         if !kind.starts_with("REG_") {
             continue;
         }
-        return Some(RegValue {
-            kind: kind.to_string(),
-            data: after_kind.trim().to_string(),
-        });
+        values.push((
+            name.to_string(),
+            RegValue {
+                kind: kind.to_string(),
+                data: after_kind.trim().to_string(),
+            },
+        ));
     }
-    None
+    values
 }
 
 async fn write_value(name: &str, value: Option<&RegValue>) -> AppResult<()> {
@@ -73,10 +70,11 @@ async fn write_value(name: &str, value: Option<&RegValue>) -> AppResult<()> {
 }
 
 pub(super) async fn capture() -> AppResult<serde_json::Value> {
+    let output = run_command("reg", &["query", KEY]).await?;
     let mut map = serde_json::Map::new();
-    for name in VALUES {
-        if let Some(value) = read_value(name).await? {
-            map.insert(name.to_string(), serde_json::to_value(value)?);
+    for (name, value) in parse_values(&output) {
+        if VALUES.contains(&name.as_str()) {
+            map.insert(name, serde_json::to_value(value)?);
         }
     }
     Ok(serde_json::Value::Object(map))
@@ -160,14 +158,28 @@ mod tests {
     #[test]
     fn keeps_spacing_inside_registry_values() {
         let output = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyOverride    REG_SZ    localhost;127.*;a  b\r\n";
-        let value = parse_value(output).expect("解析注册表值");
+        let values = parse_values(output);
+        let (name, value) = values.first().expect("解析注册表值");
+        assert_eq!(name, "ProxyOverride");
         assert_eq!(value.kind, "REG_SZ");
         assert_eq!(value.data, "localhost;127.*;a  b");
     }
 
     #[test]
+    fn parses_multiple_values_and_ignores_other_lines() {
+        let output = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n";
+        let values = parse_values(output);
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0].0, "ProxyEnable");
+        assert_eq!(values[1].1.data, "127.0.0.1:7890");
+    }
+
+    #[test]
     fn ignores_lines_without_registry_type() {
-        assert!(parse_value("\r\nHKEY_CURRENT_USER\\Software\r\n").is_none());
-        assert!(parse_value("ERROR: The system was unable to find the specified registry key").is_none());
+        assert!(parse_values("\r\nHKEY_CURRENT_USER\\Software\r\n").is_empty());
+        assert!(
+            parse_values("ERROR: The system was unable to find the specified registry key")
+                .is_empty()
+        );
     }
 }

@@ -185,7 +185,7 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]),
         Line::from(vec![
-            Span::styled(" 本机代理：", Style::default().fg(theme.muted)),
+            Span::styled(" 本地代理：", Style::default().fg(theme.muted)),
             Span::styled(
                 status.proxy_address.clone(),
                 Style::default().fg(theme.fg),
@@ -220,7 +220,7 @@ fn action_hint(view: View) -> &'static str {
             "↑↓ 选择 / 搜索 Enter 切换出口 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速"
         }
         View::Connections => "r 刷新 s 启动/停止核心",
-        View::Subscription => "↑↓ 选择设置项 Enter 确认/编辑 ←→ 切换选项 x 恢复默认规则",
+        View::Subscription => "↑↓ 选择设置项 Enter 确认/编辑 ←→ 切换选项 r 刷新订阅 x 重置默认规则",
         View::Core => "↑↓ 选择 ←→/Enter 切换类型 Enter 编辑目录/端口 s 启动/停止核心",
     }
 }

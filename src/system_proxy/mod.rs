@@ -201,12 +201,12 @@ impl SystemProxyManager {
                             let _ = std::fs::remove_file(&self.backup_path);
                         }
                         Err(AppError::internal(format!(
-                            "无法设置系统代理，已恢复原设置：{}",
+                            "无法设置系统代理，已还原原设置：{}",
                             error.message
                         )))
                     }
                     Err(restore_error) => Err(AppError::internal(format!(
-                        "无法设置系统代理：{}；回滚原设置也失败：{}（备份保留在 {}，可重启 vpn-cc 自动恢复）",
+                        "无法设置系统代理：{}；回滚原设置也失败：{}（备份保留在 {}，可重启 vpn-cc 自动还原）",
                         error.message,
                         restore_error.message,
                         self.backup_path.display()
@@ -220,7 +220,7 @@ impl SystemProxyManager {
         if let Some(backup) = self.read_backup()? {
             if backup.owner_pid != std::process::id() && process_is_running(backup.owner_pid) {
                 return Err(AppError::conflict(format!(
-                    "系统代理由另一个 vpn-cc 进程（PID {}）接管，需由该进程或重新启动 vpn-cc 恢复",
+                    "系统代理由另一个 vpn-cc 进程（PID {}）接管，需由该进程退出或重新启动 vpn-cc 还原",
                     backup.owner_pid
                 )));
             }
@@ -262,16 +262,31 @@ pub fn process_is_running(pid: u32) -> bool {
     if Path::new(&format!("/proc/{pid}")).exists() {
         return true;
     }
-    ["/bin/kill", "kill"]
-        .into_iter()
-        .find_map(|program| {
-            std::process::Command::new(program)
-                .args(["-0", &pid.to_string()])
-                .status()
-                .ok()
-        })
-        .map(|status| status.success())
-        .unwrap_or(true)
+    let pid_text = pid.to_string();
+    let mut kill_available = false;
+    for program in ["/bin/kill", "kill"] {
+        if let Ok(status) = std::process::Command::new(program)
+            .args(["-0", &pid_text])
+            .status()
+        {
+            kill_available = true;
+            if status.success() {
+                return true;
+            }
+            break;
+        }
+    }
+    let ps_alive = ["/bin/ps", "ps"].into_iter().any(|program| {
+        std::process::Command::new(program)
+            .args(["-o", "pid=", "-p", &pid_text])
+            .output()
+            .ok()
+            .is_some_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).trim() == pid_text
+            })
+    });
+    ps_alive || !kill_available
 }
 
 #[cfg(target_os = "linux")]
@@ -323,7 +338,7 @@ pub fn process_name(pid: u32) -> Option<String> {
     }
     if cfg!(windows) {
         let output = windows_process_output(pid)?;
-        return windows_process_name(&String::from_utf8_lossy(&output), pid);
+        return windows_process_name(&crate::console::decode_output(&output), pid);
     }
     if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
         if let Some(name) = exe.file_name().and_then(|value| value.to_str()) {
@@ -452,8 +467,8 @@ pub(super) async fn run_command(program: &str, args: &[&str]) -> AppResult<Strin
         .await
         .map_err(|error| AppError::internal(format!("无法执行 {program}：{error}")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = crate::console::decode_output(&output.stderr).trim().to_string();
         return Err(AppError::internal(format!("{program} 执行失败：{stderr}")));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    Ok(crate::console::decode_output(&output.stdout).trim().to_string())
 }

@@ -81,9 +81,10 @@ fn normalize_dir(dir: &str) -> String {
 pub fn parse_reg_query(text: &str) -> Option<(String, String)> {
     for line in text.lines() {
         let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("Path") else {
+        if trimmed.len() < 4 || !trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"Path") {
             continue;
-        };
+        }
+        let rest = &trimmed[4..];
         if !rest.starts_with(char::is_whitespace) {
             continue;
         }
@@ -161,6 +162,19 @@ mod imp {
         paths::canonical_path(&joined)
     }
 
+    fn exe_on_path(exe: &Path) -> bool {
+        if exe.file_name().and_then(|name| name.to_str()) != Some(BIN_NAME) {
+            return false;
+        }
+        let Some(dir) = exe.parent() else {
+            return false;
+        };
+        let dir = paths::canonical_path(dir);
+        path_dirs()
+            .iter()
+            .any(|entry| paths::canonical_path(entry) == dir)
+    }
+
     fn candidate_entries(exe: &Path) -> Vec<Entry> {
         let exe_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut entries = Vec::new();
@@ -195,11 +209,13 @@ mod imp {
 
     pub fn status(exe: &Path) -> AppResult<Status> {
         let entries = candidate_entries(exe);
+        let linked = entries.iter().any(|entry| entry.current);
+        let direct = exe_on_path(exe);
         Ok(Status {
             exe: exe.to_path_buf(),
             exe_dir: exe.parent().map(Path::to_path_buf).unwrap_or_default(),
-            method: "symlink",
-            registered: entries.iter().any(|entry| entry.current),
+            method: if direct && !linked { "path" } else { "symlink" },
+            registered: linked || direct,
             entries,
             user_path: None,
         })
@@ -213,12 +229,21 @@ mod imp {
                 method: "symlink",
                 location: entry.location.display().to_string(),
                 target: exe.display().to_string(),
-                hint: "新开的终端可直接运行 vpn-cc".to_string(),
+                hint: "提示：新开终端后可直接运行 vpn-cc".to_string(),
+            });
+        }
+        if exe_on_path(exe) {
+            return Ok(InstallOutcome {
+                already: true,
+                method: "path",
+                location: exe.display().to_string(),
+                target: exe.display().to_string(),
+                hint: "提示：可执行文件已在 PATH 中，新开终端后可直接运行 vpn-cc".to_string(),
             });
         }
         if let Some(entry) = entries.first() {
             return Err(AppError::conflict(format!(
-                "PATH 中已存在同名命令：{}（{}），请先自行处理后再注册",
+                "PATH 中已存在同名命令：{}（{}）；请先处理后重试",
                 entry.location.display(),
                 entry.target.display()
             )));
@@ -241,12 +266,12 @@ mod imp {
                     method: "symlink",
                     location: location.display().to_string(),
                     target: exe.display().to_string(),
-                    hint: "新开的终端可在任意目录运行 vpn-cc".to_string(),
+                    hint: "提示：新开终端后可在任意目录运行 vpn-cc".to_string(),
                 });
             }
         }
         Err(AppError::conflict(format!(
-            "PATH 中没有可写目录；可运行：sudo ln -sf \"{}\" /usr/local/bin/{BIN_NAME}，或把 ~/.local/bin 加入 PATH 后重试",
+            "PATH 中无可写目录；请执行 sudo ln -sf \"{}\" /usr/local/bin/{BIN_NAME}，或将 ~/.local/bin 加入 PATH 后重试",
             exe.display()
         )))
     }
@@ -280,25 +305,38 @@ mod imp {
             .unwrap_or_default()
     }
 
-    fn query_user_path() -> Option<(String, String)> {
+    fn query_user_path() -> AppResult<Option<(String, String)>> {
         let output = Command::new("reg")
-            .args(["query", KEY, "/v", NAME])
+            .args(["query", KEY])
             .output()
-            .ok()?;
+            .map_err(|error| AppError::internal(format!("调用注册表命令 reg 失败：{error}")))?;
         if !output.status.success() {
-            return None;
+            let detail = crate::console::decode_output(&output.stderr)
+                .trim()
+                .to_string();
+            return Err(AppError::internal(format!(
+                "读取用户 PATH 失败：{}",
+                if detail.is_empty() {
+                    "未知错误".to_string()
+                } else {
+                    detail
+                }
+            )));
         }
-        let text = String::from_utf8_lossy(&output.stdout).to_string();
-        parse_reg_query(&text)
+        Ok(parse_reg_query(&crate::console::decode_output(
+            &output.stdout,
+        )))
     }
 
     fn write_user_path(kind: &str, value: &str) -> AppResult<()> {
         let output = Command::new("reg")
             .args(["add", KEY, "/v", NAME, "/t", kind, "/d", value, "/f"])
             .output()
-            .map_err(|error| AppError::internal(format!("调用 reg 失败：{error}")))?;
+            .map_err(|error| AppError::internal(format!("调用注册表命令 reg 失败：{error}")))?;
         if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = crate::console::decode_output(&output.stderr)
+                .trim()
+                .to_string();
             return Err(AppError::internal(format!(
                 "写入用户 PATH 失败：{}",
                 if detail.is_empty() {
@@ -313,10 +351,8 @@ mod imp {
 
     pub fn status(exe: &Path) -> AppResult<Status> {
         let dir = exe_dir_text(exe);
-        let current = query_user_path();
-        let (_, value) = current
-            .clone()
-            .unwrap_or((DEFAULT_KIND.to_string(), String::new()));
+        let current = query_user_path()?;
+        let (_, value) = current.unwrap_or((DEFAULT_KIND.to_string(), String::new()));
         let present = path_contains_dir(&value, &dir);
         let entries = if present {
             vec![Entry {
@@ -342,14 +378,14 @@ mod imp {
 
     pub fn install(exe: &Path) -> AppResult<InstallOutcome> {
         let dir = exe_dir_text(exe);
-        let (kind, value) = query_user_path().unwrap_or((DEFAULT_KIND.to_string(), String::new()));
+        let (kind, value) = query_user_path()?.unwrap_or((DEFAULT_KIND.to_string(), String::new()));
         if path_contains_dir(&value, &dir) {
             return Ok(InstallOutcome {
                 already: true,
                 method: "path",
                 location: dir,
                 target: exe.display().to_string(),
-                hint: "新开的终端可直接运行 vpn-cc".to_string(),
+                hint: "提示：新开终端后可直接运行 vpn-cc".to_string(),
             });
         }
         let updated = if value.trim().is_empty() {
@@ -363,13 +399,13 @@ mod imp {
             method: "path",
             location: dir,
             target: exe.display().to_string(),
-            hint: "已追加到用户 PATH（需重新打开终端生效）".to_string(),
+            hint: "提示：已追加至用户 PATH；重新打开终端后生效".to_string(),
         })
     }
 
     pub fn remove(exe: &Path) -> AppResult<RemoveOutcome> {
         let dir = exe_dir_text(exe);
-        let Some((kind, value)) = query_user_path() else {
+        let Some((kind, value)) = query_user_path()? else {
             return Ok(RemoveOutcome {
                 method: "path",
                 removed: Vec::new(),
@@ -427,6 +463,10 @@ mod tests {
         let (kind, value) = parse_reg_query(text).expect("解析 Path");
         assert_eq!(kind, "REG_EXPAND_SZ");
         assert_eq!(value, r"C:\Users\me\bin;%USERPROFILE%\tools");
+        let lower = "\r\nHKEY_CURRENT_USER\\Environment\r\n    PATH    REG_EXPAND_SZ    C:\\Tools\r\n";
+        let (kind, value) = parse_reg_query(lower).expect("解析小写 PATH");
+        assert_eq!(kind, "REG_EXPAND_SZ");
+        assert_eq!(value, r"C:\Tools");
     }
 
     #[test]

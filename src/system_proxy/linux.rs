@@ -50,7 +50,7 @@ pub(super) async fn enable(
     }
     if socks_port.is_none() {
         let schema_name = schema("socks");
-        run_command("gsettings", &["set", &schema_name, "host", ""]).await?;
+        run_command("gsettings", &["set", &schema_name, "host", "''"]).await?;
         run_command("gsettings", &["set", &schema_name, "port", "0"]).await?;
     }
     run_command(

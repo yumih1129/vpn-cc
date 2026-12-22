@@ -10,6 +10,7 @@ use crate::app::{App, CdnRow, CoreField, InstallTarget, MirrorProbeState, Update
 use crate::core::CoreKind;
 use crate::paths;
 use crate::store::lock_store;
+use crate::ui::cursor;
 use crate::ui::layout::display_width;
 use crate::ui::widgets::{info_grid, tail_fit, truncate_width};
 
@@ -182,21 +183,23 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
     );
 
     let editing = app.core_dir_editing;
-    let dir_width = (dir_cell.width as usize).saturating_sub(display_width("存放目录："));
+    let glyph = cursor::glyph(app.cursor_glyph_fallback);
+    let dir_width = (dir_cell.width as usize).saturating_sub(display_width("核心目录："));
+    let tail = if editing {
+        tail_fit(&app.core_dir_input, dir_width.saturating_sub(1))
+    } else {
+        String::new()
+    };
     let (dir_value, dir_style) = if editing {
-        let tail = tail_fit(&app.core_dir_input, dir_width.saturating_sub(1));
-        (
-            format!("{tail}▏"),
-            Style::default().fg(theme.accent),
-        )
+        (format!("{tail}{glyph}"), Style::default().fg(theme.accent))
     } else {
         (
             truncate_width(&display_path(&dir), dir_width),
             Style::default().fg(theme.fg),
         )
     };
-    if editing && dir_cell.width > 0 {
-        let offset = display_width("存放目录：") + display_width(&dir_value).saturating_sub(1);
+    if editing && !app.cursor_glyph_fallback && dir_cell.width > 0 {
+        let offset = display_width("核心目录：") + display_width(&tail);
         let limit = dir_cell.width.saturating_sub(1) as usize;
         let cursor_x = dir_cell.x + offset.min(limit) as u16;
         frame.set_cursor_position(Position::new(cursor_x, dir_cell.y));
@@ -204,7 +207,7 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
-                "存放目录：",
+                "核心目录：",
                 if dir_selected {
                     selected_label_style
                 } else {
@@ -215,18 +218,18 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
         ])),
         dir_cell,
     );
-    let file_width = (file_cell.width as usize).saturating_sub(display_width("识别文件："));
+    let file_width = (file_cell.width as usize).saturating_sub(display_width("核心文件："));
     let (file_value, file_style) = if ready {
         (
             truncate_width(&file_label, file_width),
             Style::default().fg(theme.success),
         )
     } else {
-        ("--".to_string(), Style::default().fg(theme.danger))
+        ("—".to_string(), Style::default().fg(theme.danger))
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("识别文件：", Style::default().fg(theme.muted)),
+            Span::styled("核心文件：", Style::default().fg(theme.muted)),
             Span::styled(file_value, file_style),
         ])),
         file_cell,
@@ -286,12 +289,13 @@ fn runtime_block(frame: &mut Frame, area: Rect, app: &App) {
         status.mixed_port.to_string()
     };
     let cells = [
-        info_grid::InfoCell::new("核心状态", if ready { "已就绪" } else { "未就绪" })
+        info_grid::InfoCell::new("文件状态", if ready { "已找到" } else { "未找到" })
             .short_label("状态"),
         info_grid::InfoCell::new("监听端口", port_value)
             .short_label("端口")
             .focused(port_focused)
-            .editing(app.port_editing),
+            .editing(app.port_editing)
+            .glyph_fallback(app.cursor_glyph_fallback),
         info_grid::InfoCell::new(
             "进程号",
             status
@@ -470,8 +474,9 @@ fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
             ]),
         ));
     }
+    let glyph = cursor::glyph(app.cursor_glyph_fallback);
     let edit_line = |input: &str| -> Line<'static> {
-        let shown = tail_fit(&format!("{input}▏"), width.saturating_sub(caret_w).max(1));
+        let shown = tail_fit(&format!("{input}{glyph}"), width.saturating_sub(caret_w).max(1));
         Line::from(vec![
             Span::styled("›", Style::default().fg(theme.accent)),
             Span::styled(shown, Style::default().fg(theme.accent)),
@@ -518,7 +523,7 @@ fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
             row_line(
                 app,
                 selected,
-                "github 直连",
+                "GitHub 直连",
                 "直连",
                 &status_text,
                 status_style,
@@ -557,14 +562,15 @@ fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
     };
     frame.render_widget(Paragraph::new(lines), row_rect);
     if let Some(pos) = edit_pos {
-        if pos >= offset && pos - offset < visible {
+        if !app.cursor_glyph_fallback && pos >= offset && pos - offset < visible {
             let input = app
                 .mirror_edit
                 .as_ref()
                 .map(|edit| edit.input.clone())
                 .unwrap_or_default();
-            let shown = tail_fit(&format!("{input}▏"), width.saturating_sub(caret_w).max(1));
-            let cursor_x = list_rect.x + (caret_w + display_width(&shown).saturating_sub(1)) as u16;
+            let shown = tail_fit(&format!("{input}{glyph}"), width.saturating_sub(caret_w).max(1));
+            let cursor_x =
+                list_rect.x + (caret_w + display_width(&shown).saturating_sub(display_width(glyph))) as u16;
             let cursor_y = list_rect.y + (pos - offset) as u16;
             frame.set_cursor_position(Position::new(
                 cursor_x.min(list_rect.x + list_rect.width.saturating_sub(1)),
@@ -660,8 +666,8 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
                     }
                     Some(UpdateState::Checking) => "检查中…".to_string(),
                     Some(UpdateState::Unavailable(_)) => "版本未知（按 u 重试）".to_string(),
-                    Some(UpdateState::NoVersion) => "按 u 更新（无版本号）".to_string(),
-                    None if *target == InstallTarget::Geo => "按 u 更新 Geo 数据".to_string(),
+                    Some(UpdateState::NoVersion) => "按 u 重新下载（无版本号）".to_string(),
+                    None if *target == InstallTarget::Geo => "按 u 重新下载 Geo 数据".to_string(),
                     None => "按 u 检查更新".to_string(),
                 }
             } else {

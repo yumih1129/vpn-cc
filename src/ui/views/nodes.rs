@@ -5,6 +5,7 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row, Table};
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::ui::cursor;
 use crate::ui::layout::display_width;
 use crate::ui::widgets::{self, table};
 
@@ -138,7 +139,15 @@ fn condition_box(frame: &mut Frame, area: Rect, app: &App, _shown: usize) {
     let keyword = app.node_search.trim();
     let (search_value, search_style) = if !keyword.is_empty() {
         (
-            format!("{}{}", keyword, if focused { "▏" } else { "" }),
+            format!(
+                "{}{}",
+                keyword,
+                if focused {
+                    cursor::glyph(app.cursor_glyph_fallback)
+                } else {
+                    ""
+                }
+            ),
             Style::default().fg(if focused { theme.accent } else { theme.fg }),
         )
     } else if focused {
@@ -156,7 +165,7 @@ fn condition_box(frame: &mut Frame, area: Rect, app: &App, _shown: usize) {
         ])),
         columns[0],
     );
-    if focused && columns[0].width > 0 {
+    if focused && !app.cursor_glyph_fallback && columns[0].width > 0 {
         let offset = display_width("节点：") + display_width(keyword);
         let limit = columns[0].width.saturating_sub(1) as usize;
         let cursor_x = columns[0].x + offset.min(limit) as u16;

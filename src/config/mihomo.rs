@@ -51,10 +51,10 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
     if proxies.is_empty() {
         return Err(AppError::conflict("请先导入至少一个可用节点"));
     }
-    let mixed_port = validate_port(options.mixed_port as u32, "本地代理端口")?;
+    let mixed_port = validate_port(options.mixed_port as u32, "监听端口")?;
     let controller_port = validate_port(options.controller_port as u32, "核心控制端口")?;
     if mixed_port == controller_port {
-        return Err(AppError::bad_request("本地代理端口与控制端口不能相同"));
+        return Err(AppError::bad_request("监听端口与控制端口不能相同"));
     }
     if options.secret.len() < 24 {
         return Err(AppError::internal("核心控制密钥无效"));

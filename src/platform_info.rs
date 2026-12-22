@@ -52,7 +52,9 @@ async fn run(program: &str, args: &[&str]) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let text = crate::console::decode_output(&output.stdout)
+        .trim()
+        .to_string();
     (!text.is_empty()).then_some(text)
 }
 

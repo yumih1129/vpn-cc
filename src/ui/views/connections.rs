@@ -20,7 +20,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme;
     let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).split(area);
     let summary = [
-        widgets::info_grid::InfoCell::new("活动会话", app.conns.connections.len().to_string()),
+        widgets::info_grid::InfoCell::new("活动连接", app.conns.connections.len().to_string()),
         widgets::info_grid::InfoCell::new("累计下载", widgets::format_bytes(app.conns.download_total)),
         widgets::info_grid::InfoCell::new("累计上传", widgets::format_bytes(app.conns.upload_total)),
     ];

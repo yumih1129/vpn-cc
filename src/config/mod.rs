@@ -106,7 +106,7 @@ impl ProxyMode {
         match value.trim().to_lowercase().as_str() {
             "global" => Ok(Self::Global),
             "rule" => Ok(Self::Rule),
-            _ => Err(AppError::bad_request("代理模式仅支持 global 或 rule")),
+            _ => Err(AppError::bad_request("代理模式仅支持：global / rule")),
         }
     }
 
@@ -540,7 +540,7 @@ pub fn check_rules(core: CoreKind, rules: &[String]) -> Vec<RuleIssue> {
             if kind == "RULE-SET" || kind == "SUB-RULE" {
                 Some("本工具不生成 rule-providers，该类型不会生效".to_string())
             } else {
-                Some(format!("{} 不支持该规则类型", core.label()))
+                Some("不支持该规则类型".to_string())
             }
         } else if core == CoreKind::SingBox && kind == "GEOIP" {
             let payload = split_rule_fields(rule)
@@ -549,7 +549,7 @@ pub fn check_rules(core: CoreKind, rules: &[String]) -> Vec<RuleIssue> {
                 .unwrap_or_default();
             if !singbox_geoip_codable(&payload) {
                 Some(format!(
-                    "sing-box 仅支持国家码或 private / LAN 的 GEOIP：{payload}"
+                    "仅支持国家码或 private / LAN 的 GEOIP：{payload}"
                 ))
             } else {
                 None

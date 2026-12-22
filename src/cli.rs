@@ -28,7 +28,7 @@ pub struct Cli {
     pub core_path: Option<PathBuf>,
     #[arg(long, global = true, help = "自定义数据目录")]
     pub data_dir: Option<PathBuf>,
-    #[arg(long, global = true, help = "覆盖本地代理端口（写入设置文件）")]
+    #[arg(long, global = true, help = "覆盖监听端口（写入设置文件）")]
     pub port: Option<u16>,
     #[arg(long, global = true, help = "以 JSON 格式输出结果")]
     pub json: bool,
@@ -38,7 +38,7 @@ pub struct Cli {
 pub enum Command {
     /// 启动 TUI 界面
     Tui,
-    /// 启动核心并常驻，Ctrl+C 停止并恢复系统代理
+    /// 启动核心并常驻，Ctrl+C 停止并还原系统代理
     Start {
         /// 后台运行：分离出守护进程后立即返回，关闭终端不退出
         #[arg(long, short = 'd')]
@@ -47,7 +47,7 @@ pub enum Command {
     /// 内部：后台守护进程入口
     #[command(name = "__serve", hide = true)]
     Serve,
-    /// 停止核心并恢复系统代理
+    /// 停止核心并还原系统代理
     Stop,
     /// 查看运行状态总览
     Status,
@@ -102,16 +102,16 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
-    /// 查看配置摘要（核心、端口、模式、刷新周期、CDN 模式与镜像）
+    /// 查看配置摘要（核心、端口、模式、测速刷新周期、CDN 模式与镜像）
     Show,
     /// 查看或设置代理模式：global / rule
     Mode {
         /// 代理模式；省略时为查看
         value: Option<String>,
     },
-    /// 查看或设置本地代理端口：1–65535
+    /// 查看或设置监听端口：1–65535
     Port {
-        /// 端口；省略时为查看
+        /// 监听端口；省略时为查看
         value: Option<u16>,
     },
     /// 查看或设置测速刷新周期：15 / 30 / 60（分钟）
@@ -167,7 +167,7 @@ pub enum NodeCommand {
     },
     /// 节点测速：默认单个节点，`--all` 为全部节点（4 并发）
     Test {
-        /// 节点名称；与 --all 二选一
+        /// 节点名称；与 --all 不可同时使用
         name: Option<String>,
         /// 测速全部节点
         #[arg(long)]
@@ -184,7 +184,7 @@ pub enum RulesCommand {
         /// 规则文件；省略或 `-` 为标准输入
         file: Option<String>,
     },
-    /// 恢复默认分流规则
+    /// 重置为默认分流规则
     Reset,
 }
 
@@ -208,7 +208,7 @@ pub enum CoreCommand {
         /// 核心类型
         kind: String,
     },
-    /// 查看或设置核心存放目录（相对运行文件目录或绝对路径）
+    /// 查看或设置核心目录（相对运行文件目录或绝对路径）
     Dir {
         /// 目录；省略时为查看
         value: Option<String>,
@@ -247,6 +247,14 @@ fn print_json(value: &Value) {
     }
 }
 
+fn refresh_period_label(minutes: u32) -> String {
+    if minutes >= 60 && minutes % 60 == 0 {
+        format!("{} 小时", minutes / 60)
+    } else {
+        format!("{minutes} 分钟")
+    }
+}
+
 fn geo_files(values: &[String]) -> AppResult<Vec<&'static str>> {
     if values.is_empty() {
         return Ok(geo::FILES.to_vec());
@@ -261,7 +269,7 @@ fn geo_files(values: &[String]) -> AppResult<Vec<&'static str>> {
             "geoip" | "geoip.dat" => &[geo::GEOIP_FILE],
             _ => {
                 return Err(AppError::conflict(
-                    "Geo 文件仅支持 geosite / mmdb / geoip / all",
+                    "Geo 文件仅支持：geosite / mmdb / geoip / all",
                 ))
             }
         };
@@ -282,12 +290,12 @@ async fn ensure_geo_after_start(
     if geo::is_ready(&runtime_dir) {
         return Ok(());
     }
-    println!("[geo] Geo 数据缺失，正在优先下载…");
+    println!("[geo] Geo 数据缺失，开始下载…");
     let downloaded = geo::ensure_downloaded(&runtime_dir, core.clone())
         .await
         .map_err(|error| {
             AppError::bad_gateway(format!(
-                "Geo 数据下载失败：{}（可运行 vpn-cc geo install 重试）",
+                "Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
                 error.message
             ))
         })?;
@@ -300,8 +308,8 @@ async fn ensure_geo_after_start(
     };
     if rule && core.status().state == CoreState::Running {
         match core.restart().await {
-            Ok(()) => println!("[geo] Geo 数据已就绪，已重启核心使 GEOSITE / GEOIP 规则生效"),
-            Err(error) => eprintln!("[geo] Geo 数据已就绪，但重启核心失败：{}", error.message),
+            Ok(()) => println!("[geo] Geo 数据已就绪，核心已重启，GEOSITE / GEOIP 规则生效"),
+            Err(error) => eprintln!("[geo] Geo 数据已就绪，重启核心失败：{}", error.message),
         }
     } else {
         println!("[geo] Geo 数据已就绪");
@@ -343,7 +351,7 @@ async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> A
             result = &mut geo, if geo_pending => {
                 geo_pending = false;
                 if let Err(error) = result {
-                    eprintln!("{}", error.message);
+                    eprintln!("[geo] {}", error.message);
                     let _ = core.stop().await;
                     return Err(error);
                 }
@@ -357,10 +365,10 @@ async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> A
                     match reload {
                         Ok(()) => {
                             if let Err(error) = core.restart().await {
-                                eprintln!("重载失败：{}", error.message);
+                                eprintln!("[core] 重载失败：{}", error.message);
                             }
                         }
-                        Err(message) => eprintln!("设置重新读取失败：{message}"),
+                        Err(message) => eprintln!("[core] 重新读取设置失败：{message}"),
                     }
                 }
             }
@@ -425,7 +433,7 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
                             Ok(()) => sync_daemon_core_pid(&core),
                             Err(error) => eprintln!("[daemon] 重载失败：{}", error.message),
                         },
-                        Err(message) => eprintln!("[daemon] 设置重新读取失败：{message}"),
+                        Err(message) => eprintln!("[daemon] 重新读取设置失败：{message}"),
                     }
                 }
                 if core.status().state == CoreState::Stopped {
@@ -466,13 +474,13 @@ async fn start_background(
             }));
         } else {
             println!(
-                "后台守护进程已在运行（PID {}，核心 PID {}）",
+                "后台守护进程已运行（守护进程 PID {}，核心 PID {}）",
                 info.pid,
                 info.core_pid
                     .map(|pid| pid.to_string())
                     .unwrap_or_else(|| "—".to_string())
             );
-            println!("日志：{}", info.log_path);
+            println!("日志文件：{}", info.log_path);
         }
         return Ok(());
     }
@@ -487,7 +495,7 @@ async fn start_background(
             }));
         } else {
             println!(
-                "核心已在其他 vpn-cc 进程中运行（PID {}）；如需后台运行请先执行 vpn-cc stop",
+                "核心已在其他 vpn-cc 进程中运行（PID {}）；如需后台运行，请先执行 vpn-cc stop",
                 status
                     .pid
                     .map(|pid| pid.to_string())
@@ -519,20 +527,20 @@ async fn start_background(
                 }));
             } else {
                 println!(
-                    "已在后台启动（守护进程 PID {}，核心 PID {}）",
+                    "后台启动完成（守护进程 PID {}，核心 PID {}）",
                     info.pid,
                     info.core_pid
                         .map(|pid| pid.to_string())
                         .unwrap_or_else(|| "—".to_string())
                 );
-                println!("本地代理解析：{address}");
-                println!("日志：{}", info.log_path);
-                println!("停止：vpn-cc stop");
+                println!("本地代理地址：{address}");
+                println!("日志文件：{}", info.log_path);
+                println!("停止命令：vpn-cc stop");
             }
             Ok(())
         }
         None => Err(AppError::internal(format!(
-            "后台守护进程未在 {} 秒内就绪，请查看日志：{}",
+            "后台守护进程在 {} 秒内未就绪，请查看日志：{}",
             daemon::START_TIMEOUT.as_secs(),
             log_path.display()
         ))),
@@ -555,7 +563,7 @@ fn install_kinds(values: &[String]) -> AppResult<Vec<CoreKind>> {
             continue;
         }
         let kind = CoreKind::from_label(&label)
-            .ok_or_else(|| AppError::conflict("核心类型仅支持 mihomo / xray / sing-box / all"))?;
+            .ok_or_else(|| AppError::conflict("核心类型仅支持：mihomo / xray / sing-box / all"))?;
         if !kinds.contains(&kind) {
             kinds.push(kind);
         }
@@ -643,7 +651,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
     let report = crate::bootstrap::ensure_initialized()?;
     if report.initialized {
         eprintln!(
-            "[vpn-cc] 首次运行：已在 {} 初始化目录 bin/、core/、config/、data/（不预置订阅与核心）",
+            "[vpn-cc] 首次运行：已初始化目录 {}（bin/、core/、config/、data/），未预置订阅与核心",
             report.root.display()
         );
     }
@@ -665,7 +673,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
     core.initialize().await;
     if report.initialized {
         core.add_log(
-            &format!("首次运行已初始化目录：{}", report.root.display()),
+            &format!("首次运行：已初始化目录 {}", report.root.display()),
             "info",
         );
     }
@@ -682,12 +690,12 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             let status = core.status();
             let pid = status.pid;
             println!(
-                "代理已启动：{}（PID {}）",
+                "本地代理已启动：{}（PID {}）",
                 status.proxy_address,
                 pid.map(|pid| pid.to_string())
                     .unwrap_or_else(|| "—".to_string())
             );
-            println!("按 Ctrl+C 停止核心并恢复系统代理");
+            println!("按 Ctrl+C 停止核心并还原系统代理设置");
             if let Some(hint) = rule_mode_hint(&store) {
                 println!("提示：{hint}");
             }
@@ -701,7 +709,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     "pid": pid,
                 }));
             } else {
-                println!("已停止核心并恢复系统代理");
+                println!("已停止核心，系统代理已还原");
             }
             Ok(())
         }
@@ -711,7 +719,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             if json {
                 print_json(&json!({"ok": true, "state": "stopped"}));
             } else {
-                println!("本地代理已停止，系统代理已恢复原设置");
+                println!("本地代理已停止，系统代理已还原为原设置");
             }
             Ok(())
         }
@@ -775,7 +783,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 return Ok(());
             }
             println!(
-                "核心状态：{}（PID {}）",
+                "运行状态：{}（PID {}）",
                 status.state.label(),
                 status
                     .pid
@@ -784,14 +792,14 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             );
             let run_mode_text = match &daemon {
                 Some(info) => format!(
-                    "后台守护（PID {}，日志 {}）",
+                    "后台守护（PID {}，日志文件 {}）",
                     info.pid, info.log_path
                 ),
                 None if status.running => "前台运行".to_string(),
                 None => "未运行".to_string(),
             };
             println!("运行方式：{run_mode_text}");
-            println!("本地代理解析：{}", status.proxy_address);
+            println!("本地代理地址：{}", status.proxy_address);
             println!("数据目录：{}", paths::data_directory().display());
             println!("核心类型：{}", kind.label());
             println!("核心目录：{}", paths::core_dir().display());
@@ -840,7 +848,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 nodes.len()
             );
             println!(
-                "可用节点：{}",
+                "当前节点：{}",
                 nodes
                     .iter()
                     .find(|node| node.selected)
@@ -877,11 +885,11 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 return Ok(());
             }
             if connections.connections.is_empty() {
-                println!("当前没有活动连接（或核心未运行）");
+                println!("当前无活动连接（核心可能未运行）");
                 return Ok(());
             }
             println!(
-                "活动会话：{}  累计下载：{}  累计上传：{}",
+                "活动连接：{}  累计下载：{}  累计上传：{}",
                 connections.connections.len(),
                 ui_bytes(connections.download_total),
                 ui_bytes(connections.upload_total)
@@ -918,7 +926,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 return Ok(());
             }
             if logs.is_empty() {
-                println!("暂无日志（启动核心后会在运行目录写入 core.log）");
+                println!("暂无日志（启动核心后将在运行目录生成 core.log）");
                 return Ok(());
             }
             for entry in logs {
@@ -942,7 +950,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     summary["core"]["dir"].as_str().unwrap_or("—")
                 );
                 println!(
-                    "代理端口：{}（{}）",
+                    "监听端口：{}（{}）",
                     summary["proxy"]["port"],
                     summary["proxy"]["address"].as_str().unwrap_or("—")
                 );
@@ -951,7 +959,10 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     summary["proxy"]["modeLabel"].as_str().unwrap_or("—"),
                     summary["proxy"]["mode"].as_str().unwrap_or("—")
                 );
-                println!("刷新周期：{} 分钟", summary["proxy"]["refreshMinutes"]);
+                let refresh_minutes = summary["proxy"]["refreshMinutes"]
+                    .as_u64()
+                    .unwrap_or(0) as u32;
+                println!("测速刷新周期：{}", refresh_period_label(refresh_minutes));
                 println!(
                     "CDN 模式：{}（{}）",
                     summary["cdn"]["modeLabel"].as_str().unwrap_or("—"),
@@ -996,7 +1007,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "label": parsed.label(),
                         }));
                     } else {
-                        println!("代理模式已切换为{}", parsed.label());
+                        println!("代理模式已切换为 {}", parsed.label());
                     }
                     Ok(())
                 }
@@ -1013,7 +1024,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "address": format!("127.0.0.1:{port}"),
                         }));
                     } else {
-                        println!("代理端口：{port}（127.0.0.1:{port}）");
+                        println!("监听端口：{port}（127.0.0.1:{port}）");
                     }
                     Ok(())
                 }
@@ -1026,7 +1037,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "address": format!("127.0.0.1:{port}"),
                         }));
                     } else {
-                        println!("代理端口已设置为 {port}（重启核心后生效）");
+                        println!("监听端口已设置为 {port}（重启核心后生效）");
                     }
                     Ok(())
                 }
@@ -1040,7 +1051,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     if json {
                         print_json(&json!({ "refreshMinutes": minutes }));
                     } else {
-                        println!("测速刷新周期：{minutes} 分钟");
+                        println!("测速刷新周期：{}", refresh_period_label(minutes));
                     }
                     Ok(())
                 }
@@ -1049,7 +1060,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     if json {
                         print_json(&json!({ "ok": true, "refreshMinutes": minutes }));
                     } else {
-                        println!("测速刷新周期已设置为 {minutes} 分钟");
+                        println!("测速刷新周期已设置为 {}", refresh_period_label(minutes));
                     }
                     Ok(())
                 }
@@ -1072,7 +1083,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 }
                 println!("CDN 模式：{}（{}）", mode.label(), mode.code());
                 if mirrors.is_empty() {
-                    println!("CDN 镜像：无（使用内置默认）");
+                    println!("CDN 镜像：无（使用内置镜像）");
                 } else {
                     for (index, mirror) in mirrors.iter().enumerate() {
                         println!("  {}. {}", index + 1, mirror);
@@ -1090,7 +1101,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 if json {
                     print_json(&json!({ "ok": true, "mirrors": saved }));
                 } else {
-                    println!("已追加 CDN 镜像，共 {} 条：", saved.len());
+                    println!("已追加 CDN 镜像，当前共 {} 条：", saved.len());
                     for (index, mirror) in saved.iter().enumerate() {
                         println!("  {}. {}", index + 1, mirror);
                     }
@@ -1104,7 +1115,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 };
                 let Some(index) = resolve_mirror_index(&mirrors, &target) else {
                     return Err(AppError::conflict(format!(
-                        "未找到 CDN 镜像：{target}（可用 `vpn-cc mirror list` 查看序号）"
+                        "未找到 CDN 镜像：{target}；可执行 vpn-cc mirror list 查看序号"
                     )));
                 };
                 let removed = mirrors.remove(index);
@@ -1139,7 +1150,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     }
                     Some(raw) => {
                         let parsed = MirrorMode::from_code(&raw).ok_or_else(|| {
-                            AppError::conflict("CDN 模式仅支持 mixed / direct / mirror")
+                            AppError::conflict("CDN 模式仅支持：mixed / direct / mirror")
                         })?;
                         lock_store(&store).set_mirror_mode(parsed)?;
                         if json {
@@ -1149,7 +1160,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                                 "label": parsed.label(),
                             }));
                         } else {
-                            println!("CDN 模式已切换为{}（{}）", parsed.label(), parsed.code());
+                            println!("CDN 模式已切换为 {}（{}）", parsed.label(), parsed.code());
                         }
                         Ok(())
                     }
@@ -1174,7 +1185,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     }));
                 } else {
                     println!(
-                        "订阅已更新：导入 {} 个节点，跳过 {} 个（来源：{}）",
+                        "订阅已导入：新增 {} 个节点，跳过 {} 个（来源：{}）",
                         result.proxies.len(),
                         result.skipped.len(),
                         result.source_type
@@ -1188,7 +1199,9 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     store.settings().subscription_url.clone()
                 };
                 if saved.is_empty() {
-                    return Err(AppError::conflict("尚未保存订阅地址"));
+                    return Err(AppError::conflict(
+                        "尚未保存订阅地址；请先执行 vpn-cc subscription import <url>",
+                    ));
                 }
                 let result = fetch_subscription(&saved).await?;
                 {
@@ -1205,7 +1218,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     }));
                 } else {
                     println!(
-                        "订阅刷新完成：{} 个可用节点，跳过 {} 个",
+                        "订阅刷新完成：{} 个节点，跳过 {} 个",
                         result.proxies.len(),
                         result.skipped.len()
                     );
@@ -1238,8 +1251,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     "更新时间：{}",
                     summary.updated_at.unwrap_or_else(|| "—".to_string())
                 );
-                println!("可用节点：{nodes}");
-                println!("跳过节点：{}", summary.skipped.len());
+                println!("节点总数：{nodes}");
+                println!("跳过节点：{} 个", summary.skipped.len());
                 for skipped in summary.skipped.iter().take(10) {
                     println!("  - 第 {} 条：{}", skipped.index, skipped.reason);
                 }
@@ -1256,7 +1269,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     return Ok(());
                 }
                 if nodes.is_empty() {
-                    println!("尚未导入节点");
+                    println!("尚未导入节点；请先执行 vpn-cc subscription import <url>");
                     return Ok(());
                 }
                 for node in nodes {
@@ -1293,7 +1306,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             }
             NodeCommand::Test { name, all } => {
                 if all && name.is_some() {
-                    return Err(AppError::bad_request("节点名称与 --all 只能二选一"));
+                    return Err(AppError::bad_request("节点名称与 --all 不可同时使用"));
                 }
                 if all {
                     let results = core.test_all().await?;
@@ -1313,7 +1326,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     for result in results {
                         let delay = match (result.delay, result.alive) {
                             (Some(delay), true) => format!("{delay} ms"),
-                            _ => "超时或不可用".to_string(),
+                            _ => "超时".to_string(),
                         };
                         println!("{}：{}", result.name, delay);
                     }
@@ -1321,7 +1334,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 }
                 let Some(name) = name else {
                     return Err(AppError::bad_request(
-                        "需要节点名称，或用 --all 测速全部节点",
+                        "请指定节点名称，或使用 --all 测速全部节点",
                     ));
                 };
                 let result = core.test_node(&name).await?;
@@ -1335,10 +1348,10 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     println!(
                         "节点 {}：{}",
                         result.name,
-                        result
-                            .delay
-                            .map(|delay| format!("{delay} ms"))
-                            .unwrap_or_else(|| "未知".to_string())
+                        match (result.delay, result.alive) {
+                            (Some(delay), true) => format!("{delay} ms"),
+                            _ => "超时".to_string(),
+                        }
                     );
                 }
                 Ok(())
@@ -1388,7 +1401,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 if json {
                     print_json(&json!({ "ok": true, "count": saved.len(), "rules": saved }));
                 } else {
-                    println!("分流规则已恢复默认，共 {} 条", saved.len());
+                    println!("分流规则已重置为默认，共 {} 条", saved.len());
                 }
                 Ok(())
             }
@@ -1406,7 +1419,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "path": path.display().to_string(),
                         })),
                         Err(error) => {
-                            eprintln!("[{}] 安装失败：{}", kind.label(), error.message);
+                            eprintln!("[core] {} 安装失败：{}", kind.label(), error.message);
                             failures.push(format!("{}：{}", kind.label(), error.message));
                         }
                     }
@@ -1420,7 +1433,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     }));
                 } else {
                     println!(
-                        "核心安装结束：成功 {} 个，失败 {} 个",
+                        "核心安装完成：成功 {} 个，失败 {} 个",
                         total - failures.len(),
                         failures.len()
                     );
@@ -1445,8 +1458,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 } else {
                     println!("{}", path.display());
                     if !found {
-                        println!(
-                            "提示：未找到该核心文件，可运行 vpn-cc core install {}",
+                        eprintln!(
+                            "提示：未找到核心文件；可执行 vpn-cc core install {}",
                             kind.label()
                         );
                     }
@@ -1478,10 +1491,11 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 Ok(())
             }
             CoreCommand::Use { kind } => {
-                let parsed = CoreKind::from_label(&kind)
-                    .ok_or_else(|| AppError::conflict("核心类型仅支持 mihomo / xray / sing-box"))?;
+                let parsed = CoreKind::from_label(&kind).ok_or_else(|| {
+                    AppError::conflict("核心类型仅支持：mihomo / xray / sing-box")
+                })?;
                 if core.status().state != CoreState::Stopped {
-                    return Err(AppError::conflict("请先停止核心再切换核心类型"));
+                    return Err(AppError::conflict("请先停止核心，再切换核心类型"));
                 }
                 {
                     let mut store = lock_store(&store);
@@ -1501,7 +1515,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     println!("已切换核心类型：{}", parsed.label());
                     if !found {
                         println!(
-                            "未找到 {}，请自行下载后放入 {}，或运行 vpn-cc core install {}",
+                            "未找到核心文件 {}；请自行下载后放入 {}，或执行 vpn-cc core install {}",
                             expected.display(),
                             paths::core_dir().display(),
                             parsed.label()
@@ -1520,14 +1534,14 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "path": resolved.display().to_string(),
                         }));
                     } else {
-                        println!("{raw}");
-                        println!("解析路径：{}", resolved.display());
+                        println!("配置值：{raw}");
+                        println!("解析后路径：{}", resolved.display());
                     }
                     Ok(())
                 }
                 Some(raw) => {
                     if core.status().state != CoreState::Stopped {
-                        return Err(AppError::conflict("请先停止核心再修改核心目录"));
+                        return Err(AppError::conflict("请先停止核心，再修改核心目录"));
                     }
                     paths::save_core_dir(&raw)?;
                     let dir = paths::core_dir();
@@ -1545,7 +1559,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         println!("核心目录已设置：{}", dir.display());
                         if !found {
                             println!(
-                                "未找到 {}，请自行下载后放入该目录，或运行 vpn-cc core install {}",
+                                "未找到核心文件 {}；请自行下载后放入核心目录，或执行 vpn-cc core install {}",
                                 expected.display(),
                                 kind.label()
                             );
@@ -1570,10 +1584,10 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             .collect::<Vec<_>>(),
                     }));
                 } else if installed.is_empty() {
-                    println!("[geo] Geo 数据已齐备，无需下载（--force 可重装）");
+                    println!("[geo] Geo 数据已就绪，无需下载；如需重装请使用 --force");
                 } else {
                     println!(
-                        "[geo] 下载完成：{} 个文件，重启核心后 GEOSITE / GEOIP 规则生效",
+                        "[geo] 下载完成：{} 个文件；重启核心后 GEOSITE / GEOIP 规则生效",
                         installed.len()
                     );
                 }
@@ -1664,7 +1678,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     return Ok(());
                 }
                 if outcome.removed.is_empty() {
-                    println!("未发现注册项（无需取消）");
+                    println!("未发现注册项，无需取消");
                 } else {
                     for item in &outcome.removed {
                         println!("已取消注册：{item}");
@@ -1702,7 +1716,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     other => other,
                 };
                 println!("可执行文件：{}", status.exe.display());
-                println!("目录：{}", status.exe_dir.display());
+                println!("可执行目录：{}", status.exe_dir.display());
                 println!("注册方式：{label}");
                 println!(
                     "注册状态：{}",
@@ -1736,7 +1750,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     }
                 }
                 if !status.registered {
-                    println!("提示：运行 vpn-cc cli install 注册后在任意目录可用 vpn-cc");
+                    println!("提示：执行 vpn-cc cli install 后可在任意目录运行 vpn-cc");
                 }
                 Ok(())
             }
@@ -1746,4 +1760,16 @@ pub async fn run(cli: Cli) -> AppResult<()> {
 
 fn ui_bytes(value: u64) -> String {
     crate::ui::widgets::format_bytes(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_refresh_period_like_the_tui() {
+        assert_eq!(refresh_period_label(15), "15 分钟");
+        assert_eq!(refresh_period_label(30), "30 分钟");
+        assert_eq!(refresh_period_label(60), "1 小时");
+    }
 }

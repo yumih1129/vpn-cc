@@ -60,7 +60,7 @@ fn platform_name() -> AppResult<&'static str> {
         "macos" => Ok("darwin"),
         "linux" => Ok("linux"),
         _ => Err(AppError::internal(
-            "当前平台无法自动安装；请从官方发布页下载核心并放入 core 目录",
+            "当前平台无法自动安装；请从官方发布页下载核心并放入核心目录",
         )),
     }
 }
@@ -70,7 +70,7 @@ fn arch_name() -> AppResult<&'static str> {
         "x86_64" => Ok("amd64"),
         "aarch64" => Ok("arm64"),
         _ => Err(AppError::internal(
-            "当前架构无法自动安装；请从官方发布页下载核心并放入 core 目录",
+            "当前架构无法自动安装；请从官方发布页下载核心并放入核心目录",
         )),
     }
 }
@@ -116,7 +116,7 @@ fn asset_file_name(kind: CoreKind, platform: &str, arch: &str) -> AppResult<Stri
                 ("linux", "arm64") => "linux-arm64-v8a",
                 _ => {
                     return Err(AppError::internal(format!(
-                        "当前平台（{platform}/{arch}）没有可用的 Xray 安装包；请从官方发布页下载核心并放入 core 目录"
+                        "当前平台（{platform}/{arch}）没有可用的 Xray 安装包；请从官方发布页下载核心并放入核心目录"
                     )));
                 }
             };
@@ -477,26 +477,26 @@ pub(crate) async fn usable_lines(
             Ok(None) => break,
             Ok(Some(outcome)) => match outcome.error {
                 None => usable.push((outcome.label, outcome.url, outcome.elapsed)),
-                Some(error) => failures.push(format!("{} 不可用（{error}）", outcome.label)),
+                Some(error) => failures.push(format!("线路 {} 不可用：{error}", outcome.label)),
             },
         }
     }
     if usable.is_empty() {
-        report(format!("[{label}] 线路探测：{}", failures.join("｜")));
+        report(format!("[{label}] 线路不可用：{}", failures.join("｜")));
         report(format!("[{label}] 线路探测失败：{total} 条线路均不可用"));
         report(format!(
-            "[{label}] 提示：检查网络后重试；或用 {MIRROR_ENV}=<镜像前缀> 指定线路（{MIRROR_ENV}=direct 仅走直连）"
+            "[{label}] 提示：检查网络后重试；或设置 {MIRROR_ENV}=<镜像前缀> 指定线路（{MIRROR_ENV}=direct 表示直连）"
         ));
         report(format!("[{label}] {manual_hint}"));
         return Err(AppError::bad_gateway(format!(
-            "下载线路均不可用：{total} 条线路探测全部失败"
+            "下载线路均不可用（{total} 条线路探测全部失败）"
         )));
     }
     if order == LineOrder::Fastest {
         usable.sort_by_key(|(_, _, elapsed)| *elapsed);
     }
     if !failures.is_empty() {
-        report(format!("[{label}] 线路探测：{}", failures.join("｜")));
+        report(format!("[{label}] 线路不可用：{}", failures.join("｜")));
     }
     report(format!(
         "[{label}] 选用线路：{}（{:.2}s），可用线路 {} 条",
@@ -517,12 +517,12 @@ async fn resolve_download_url(
     asset_file: &str,
 ) -> AppResult<Vec<(String, String)>> {
     let mode = mirror_mode();
-    let direct = ("直连".to_string(), asset_url.to_string());
+    let direct = ("GitHub 直连".to_string(), asset_url.to_string());
     let mirrors: Vec<(String, String)> = mirror_prefixes()
         .into_iter()
         .map(|prefix| (mirror_label(&prefix), format!("{prefix}{asset_url}")))
         .collect();
-    let manual = format!("也可手动下载 {asset_file} 放入 core 目录后重试");
+    let manual = format!("也可手动下载 {asset_file} 并放入核心目录后重试");
     let groups = candidate_groups(mode, direct, mirrors);
     let mut last_error: Option<AppError> = None;
     for (index, group) in groups.into_iter().enumerate() {
@@ -744,7 +744,7 @@ async fn download_asset(
             };
             buffer.extend_from_slice(&chunk);
             if buffer.len() > MAX_ASSET_BYTES {
-                return Err(AppError::bad_gateway("安装包超过 100 MB，已中止下载"));
+                return Err(AppError::bad_gateway("安装包超过 100 MB 上限，已中止下载"));
             }
             progress.update(buffer.len() as u64);
         }
@@ -763,7 +763,7 @@ async fn download_asset(
         0.0
     };
     println!(
-        "[{}] 下载完成：{}，用时 {:.1}s，平均 {}/s",
+        "[{}] 下载完成：{}，用时 {:.1}s，平均速率 {}/s",
         kind.label(),
         human_bytes(buffer.len() as u64),
         elapsed.as_secs_f64(),
@@ -794,7 +794,11 @@ fn cleanup_staging(core_dir: &Path) {
 pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
     let target = target_path(kind);
     if !force && target.is_file() {
-        println!("[{}] 已安装：{}", kind.label(), target.display());
+        println!(
+            "[{}] 已就绪：{}（跳过下载，如需重装请使用 --force）",
+            kind.label(),
+            target.display()
+        );
         return Ok(target);
     }
     cleanup_staging(&paths::core_dir());
@@ -812,7 +816,7 @@ pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
             restrict_file(&target);
             make_executable(&target);
             println!(
-                "[{}] 已将本地已有核心复制到：{}",
+                "[{}] 已复用本地核心：{}",
                 kind.label(),
                 target.display()
             );
@@ -931,7 +935,7 @@ pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
         )));
     }
     println!("[{}] 安装完成：{}", kind.label(), target.display());
-    println!("[{}] SHA-256：{hash}", kind.label());
+    println!("[{}] SHA-256 校验值：{hash}", kind.label());
     println!("[{}] 版本：{}", kind.label(), spec.tag);
     Ok(target)
 }
@@ -1019,7 +1023,7 @@ fn extract_gzip(bytes: &[u8], target: &Path) -> AppResult<()> {
         .read_to_end(&mut buffer)
         .map_err(|error| AppError::internal(format!("无法解压安装包：{error}")))?;
     if buffer.len() > MAX_ASSET_BYTES {
-        return Err(AppError::internal("解压后的核心文件超过 100 MB，已中止"));
+        return Err(AppError::internal("解压后的核心文件超过 100 MB 上限，已中止"));
     }
     let mut output = fs::File::create(target)?;
     output.write_all(&buffer)?;
@@ -1040,7 +1044,7 @@ fn extract_tar_gz_binary(
         .read_to_end(&mut archive)
         .map_err(|error| AppError::internal(format!("无法解压安装包：{error}")))?;
     if archive.len() > MAX_ASSET_BYTES {
-        return Err(AppError::internal("解压后的安装包超过 100 MB，已中止"));
+        return Err(AppError::internal("解压后的安装包超过 100 MB 上限，已中止"));
     }
     let mut offset = 0usize;
     while offset + 512 <= archive.len() {
@@ -1324,7 +1328,7 @@ mod tests {
 
     #[test]
     fn plans_candidate_groups_by_mode() {
-        let direct = ("直连".to_string(), "direct-url".to_string());
+        let direct = ("GitHub 直连".to_string(), "direct-url".to_string());
         let mirrors = vec![
             ("gh-proxy.com".to_string(), "mirror-url".to_string()),
             ("ghfast.top".to_string(), "mirror2-url".to_string()),
@@ -1332,7 +1336,7 @@ mod tests {
         let mixed = candidate_groups(MirrorMode::Mixed, direct.clone(), mirrors.clone());
         assert_eq!(mixed.len(), 1);
         assert_eq!(mixed[0].len(), 3);
-        assert_eq!(mixed[0][0].0, "直连");
+        assert_eq!(mixed[0][0].0, "GitHub 直连");
         assert_eq!(line_order(MirrorMode::Mixed), LineOrder::Fastest);
 
         let direct_first = candidate_groups(MirrorMode::Direct, direct.clone(), mirrors.clone());
@@ -1431,7 +1435,7 @@ mod tests {
     async fn probe_accepts_binary_asset_response() {
         let url = serve_once(vec![0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03]).await;
         let client = reqwest::Client::builder().no_proxy().build().expect("客户端");
-        let outcome = probe_candidate(&client, "直连".to_string(), url).await;
+        let outcome = probe_candidate(&client, "GitHub 直连".to_string(), url).await;
         assert!(outcome.error.is_none(), "二进制响应应判定可用：{:?}", outcome.error);
     }
 }

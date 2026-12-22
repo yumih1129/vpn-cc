@@ -25,6 +25,11 @@ case "$name" in
     ;;
 esac
 
+if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+  echo "cargo/rustc not found; install the Rust toolchain first (see README: 安装)" >&2
+  exit 1
+fi
+
 if pgrep -x vpn-cc >/dev/null 2>&1 || pgrep -x vpn >/dev/null 2>&1; then
   echo "vpn-cc is running; exit the TUI before packaging." >&2
   exit 1
@@ -42,6 +47,7 @@ if [ ! -f "$exe" ]; then
 fi
 target="$dist/$name"
 cp -f "$exe" "$target"
+chmod 755 "$target"
 
 if [ -f "$dist/vpn" ]; then
   rm -f "$dist/vpn"

@@ -292,6 +292,7 @@ mod platform {
         programs.into_iter().find_map(|program| {
             Command::new(program)
                 .args(args)
+                .env("LC_ALL", "C")
                 .output()
                 .ok()
                 .filter(|output| output.status.success())
@@ -364,7 +365,7 @@ mod platform {
                 continue;
             };
             matched.extend(super::parse_netstat(
-                &String::from_utf8_lossy(&output.stdout),
+                &crate::console::decode_output(&output.stdout),
                 ports,
             ));
         }
@@ -378,7 +379,7 @@ mod platform {
         else {
             return result;
         };
-        let table = super::parse_tasklist(&String::from_utf8_lossy(&output.stdout));
+        let table = super::parse_tasklist(&crate::console::decode_output(&output.stdout));
         for (port, pid) in matched {
             if let Some(name) = table.get(&pid) {
                 result.insert(port, name.clone());
@@ -398,7 +399,7 @@ mod platform {
                 continue;
             };
             for (port, pid) in
-                super::parse_netstat(&String::from_utf8_lossy(&output.stdout), ports)
+                super::parse_netstat(&crate::console::decode_output(&output.stdout), ports)
             {
                 let owners = result.entry(port).or_default();
                 if !owners.contains(&pid) {

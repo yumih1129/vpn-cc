@@ -4,6 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
+use crate::ui::cursor;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::{display_width, tail_fit, truncate_width};
 
@@ -13,6 +14,7 @@ pub struct InfoCell<'a> {
     pub value: String,
     pub focused: bool,
     pub editing: bool,
+    pub glyph_fallback: bool,
 }
 
 impl<'a> InfoCell<'a> {
@@ -23,6 +25,7 @@ impl<'a> InfoCell<'a> {
             value: value.into(),
             focused: false,
             editing: false,
+            glyph_fallback: false,
         }
     }
 
@@ -38,6 +41,11 @@ impl<'a> InfoCell<'a> {
 
     pub fn editing(mut self, editing: bool) -> Self {
         self.editing = editing;
+        self
+    }
+
+    pub fn glyph_fallback(mut self, fallback: bool) -> Self {
+        self.glyph_fallback = fallback;
         self
     }
 }
@@ -80,11 +88,13 @@ pub fn row(frame: &mut Frame, area: Rect, theme: Theme, cells: &[InfoCell]) {
         let label_span = Span::styled(format!("{}{label}", " ".repeat(lead)), label_style);
         let value_space = (inner.width as usize).saturating_sub(label_span.width() + 1);
         let (value_span, fill) = if cell.editing {
-            let shown = tail_fit(&cell.value, value_space.saturating_sub(1).max(1));
-            let used = display_width(&shown) + 1;
+            let glyph = cursor::glyph(cell.glyph_fallback);
+            let caret_w = display_width(glyph);
+            let shown = tail_fit(&cell.value, value_space.saturating_sub(caret_w).max(1));
+            let used = display_width(&shown) + caret_w;
             (
                 Span::styled(
-                    format!("{shown}▏ "),
+                    format!("{shown}{glyph} "),
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -106,8 +116,8 @@ pub fn row(frame: &mut Frame, area: Rect, theme: Theme, cells: &[InfoCell]) {
         };
         let line = Line::from(vec![label_span, Span::raw(" ".repeat(fill)), value_span]);
         frame.render_widget(Paragraph::new(line), inner);
-        if cell.editing {
-            let cursor_x = inner.x + inner.width.saturating_sub(2);
+        if cell.editing && !cell.glyph_fallback {
+            let cursor_x = inner.x + inner.width.saturating_sub(1);
             frame.set_cursor_position(Position::new(cursor_x, inner.y));
         }
     }

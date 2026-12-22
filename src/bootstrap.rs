@@ -11,7 +11,7 @@ pub const MARKER_FILE: &str = ".initialized";
 const CONFIG_TEMPLATE: &str = "# vpn-cc 本地配置（环境变量）\n\
 # 可选：mihomo 核心可执行文件路径（对 mihomo 生效）\n\
 MIHOMO_PATH=\n\
-# 可选：核心存放目录（相对 exe 目录或绝对路径，默认 exe 同级 core/）\n\
+# 可选：核心目录（相对 exe 目录或绝对路径，默认 exe 同级 core/）\n\
 CORE_DIR=\n\
 # 可选：覆盖数据目录（默认为 exe 同级 data/）\n\
 RELAYSCOPE_DATA_DIR=\n";

@@ -112,7 +112,7 @@ pub fn install_hint(runtime_dir: &Path) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Geo 数据未就绪（缺 {}），规则代理已降级：对应的 GEOSITE / GEOIP 规则被忽略；运行 vpn-cc geo install 安装后重启核心即可恢复",
+        "Geo 数据未就绪（缺 {}）；GEOSITE / GEOIP 规则将被忽略，执行 vpn-cc geo install 后重启核心可恢复",
         missing.join(" 与 ")
     ))
 }
@@ -120,7 +120,7 @@ pub fn install_hint(runtime_dir: &Path) -> Option<String> {
 fn candidates(file: &str) -> Vec<(String, String)> {
     let remote = file.to_ascii_lowercase();
     let direct = (
-        "github 直连".to_string(),
+        "GitHub 直连".to_string(),
         format!("{GEO_RELEASE_BASE}/{remote}"),
     );
     let mirrors: Vec<(String, String)> = mirror_prefixes()
@@ -406,17 +406,17 @@ pub fn spawn_prepare(runtime_dir: &Path, core: Arc<MihomoCore>) {
                 if rule && core.status().state == CoreState::Running {
                     match core.restart().await {
                         Ok(()) => core.add_log(
-                            "Geo 数据已就绪（GeoSite.dat / Country.mmdb），已重启核心使 GEOSITE / GEOIP 规则生效",
+                            "Geo 数据已就绪（GeoSite.dat / Country.mmdb），核心已重启，GEOSITE / GEOIP 规则生效",
                             "info",
                         ),
                         Err(error) => core.add_log(
-                            &format!("Geo 数据已就绪，但重启核心失败：{}", error.message),
+                            &format!("Geo 数据已就绪，重启核心失败：{}", error.message),
                             "warn",
                         ),
                     }
                 } else {
                     core.add_log(
-                        "Geo 数据已就绪（GeoSite.dat / Country.mmdb），规则代理下 GEOSITE / GEOIP 规则生效",
+                        "Geo 数据已就绪（GeoSite.dat / Country.mmdb），规则代理下 GEOSITE / GEOIP 规则已生效",
                         "info",
                     );
                 }
@@ -448,7 +448,7 @@ pub async fn install(
     for file in files {
         if file_ready(runtime_dir, file) && !force {
             println!(
-                "[geo] 已就绪：{}（跳过，--force 可重装）",
+                "[geo] Geo 数据已就绪：{}；如需重装请使用 --force",
                 file_path(runtime_dir, file).display()
             );
             continue;
@@ -471,7 +471,7 @@ pub async fn install(
         progress.finish(bytes);
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         println!(
-            "[geo] 下载完成：{file}，{:.2} MB，用时 {elapsed:.1}s，平均 {:.0} KB/s，校验通过",
+            "[geo] 下载完成：{file}，{:.2} MB，用时 {elapsed:.1}s，平均速率 {:.0} KB/s，校验通过",
             bytes as f64 / 1048576.0,
             bytes as f64 / elapsed / 1024.0
         );

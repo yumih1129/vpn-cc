@@ -10,6 +10,7 @@ use vpn_cc::app::{
 };
 use vpn_cc::config::{ProxyMode, PublicNode};
 use vpn_cc::core::{ConnectionRow, Connections, CoreOptions, LogEntry, MihomoCore};
+use vpn_cc::editor;
 use vpn_cc::paths;
 use vpn_cc::store::Store;
 use vpn_cc::subscription::parse_subscription;
@@ -189,8 +190,8 @@ fn renders_two_column_layout_with_all_panels() {
         }
         let left_compact = compact(&left_text);
         assert!(
-            left_compact.contains("本机代理："),
-            "状态面板应显示本机代理\n{left_text}"
+            left_compact.contains("本地代理："),
+            "状态面板应显示本地代理\n{left_text}"
         );
         assert!(
             !left_compact.contains("系统代理"),
@@ -259,7 +260,7 @@ fn renders_two_column_layout_with_all_panels() {
             View::Overview => "启动/停止核心",
             View::Nodes => "全部测速",
             View::Connections => "刷新",
-            View::Subscription => "恢复默认规则",
+            View::Subscription => "重置默认规则",
             View::Core => "编辑目录/端口",
         };
         assert!(
@@ -289,9 +290,9 @@ fn renders_two_column_layout_with_all_panels() {
                 "核心信息",
                 "核心类型：",
                 "核心版本：",
-                "存放目录：",
-                "识别文件：",
-                "核心状态",
+                "核心目录：",
+                "核心文件：",
+                "文件状态",
                 "监听端口",
                 "进程号",
                 "mihomo",
@@ -344,7 +345,7 @@ fn renders_formal_confirm_dialog() {
     for expected in [
         "停止核心",
         "确认停止本地代理服务？",
-        "系统代理将恢复为接管前的设置，正在进行的连接会中断。",
+        "系统代理将还原为接管前的设置，正在进行的连接会中断。",
         "确认停止[Y/Enter]",
         "取消[N/Esc]",
     ] {
@@ -359,10 +360,10 @@ fn renders_formal_confirm_dialog() {
     let text = buffer_text(&terminal);
     let compact_text = compact(&text);
     for expected in [
-        "恢复默认规则",
-        "确认恢复内置默认规则？",
-        "当前自定义的分流规则将被丢弃，且无法自动恢复。",
-        "确认恢复[Y/Enter]",
+        "重置默认规则",
+        "确认重置为内置默认规则？",
+        "当前自定义的分流规则将被丢弃，且无法还原。",
+        "确认重置[Y/Enter]",
     ] {
         assert!(
             compact_text.contains(expected),
@@ -397,7 +398,7 @@ fn stop_dialog_mentions_daemon_host() {
     for expected in [
         "停止后台服务",
         "确认停止后台托管的代理服务？",
-        "可用vpn-ccstart--daemon重启",
+        "vpn-ccstart--daemon重启",
         "确认停止[Y/Enter]",
         "取消[N/Esc]",
     ] {
@@ -595,7 +596,7 @@ fn renders_normalized_action_hints() {
         (View::Connections, "r 刷新 s 启动/停止核心"),
         (
             View::Subscription,
-            "↑↓ 选择设置项 Enter 确认/编辑 ←→ 切换选项 x 恢复默认规则",
+            "↑↓ 选择设置项 Enter 确认/编辑 ←→ 切换选项 r 刷新订阅 x 重置默认规则",
         ),
         (
             View::Core,
@@ -743,7 +744,7 @@ fn renders_connections_columns_and_process_width() {
             );
         }
     }
-    let (_, info_y) = locate(&terminal, "活动会话").expect("未找到活动会话信息格");
+    let (_, info_y) = locate(&terminal, "活动连接").expect("未找到活动连接信息格");
     let buffer = terminal.backend().buffer();
     let top = (0..buffer.area.width)
         .filter(|x| buffer[(*x, info_y - 1)].symbol() == "┌")
@@ -757,8 +758,8 @@ fn renders_connections_columns_and_process_width() {
         "统计行应为一颗三列信息格（与运行总览核心信息格同款）\n{text}"
     );
     assert!(
-        compact_text.contains("活动会话1"),
-        "统计格应显示活动会话数\n{text}"
+        compact_text.contains("活动连接1"),
+        "统计格应显示活动连接数\n{text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -858,7 +859,7 @@ fn toast_shows_full_wide_message() {
     );
     let mut app = App::new(core, store);
 
-    let message = "核心已停止，系统代理已恢复原设置";
+    let message = "核心已停止，系统代理已还原为原设置";
     app.push_toast(ToastLevel::Success, message.to_string());
     let terminal = render_sized(&mut app, 100, 32);
     let text = buffer_text(&terminal);
@@ -961,8 +962,12 @@ fn subscription_address_row_matches_nodes_search_style() {
     let terminal = render_sized(&mut app, 100, 32);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
-        compact_text.contains("token=secret▏"),
-        "编辑态应在地址行内联显示输入与光标"
+        compact_text.contains("token=secret"),
+        "编辑态应在地址行内联显示输入内容"
+    );
+    assert!(
+        !compact_text.contains('▏'),
+        "原生光标模式下不应再绘制字符光标"
     );
     assert!(
         compact_text.contains("地址："),
@@ -1039,6 +1044,455 @@ fn subscription_rules_block_pads_both_sides() {
         buffer[(left + 2, hint_y)].symbol(),
         "分",
         "分流规则提示行从左侧 1 个空格之后开始"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn rules_editor_app(dir: &std::path::Path) -> App {
+    let store = Arc::new(Mutex::new(Store::load(None, Some(dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    App::new(core, store)
+}
+
+#[test]
+fn rules_editor_moves_cursor_with_arrow_keys() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-cursor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Rules;
+    app.sync_texts();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.rules_editing, "在规则区域按 Enter 应进入编辑");
+    assert_eq!(
+        app.rules_cursor,
+        editor::char_len(&app.rules_text),
+        "进入编辑时光标应停在文末"
+    );
+
+    let before = app.rules_cursor;
+    app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    let (line, _col) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
+    assert!(app.rules_cursor < before, "上方向键应把光标移到上一行");
+    assert_eq!(line, editor::split_lines(&app.rules_text).len() - 2);
+
+    app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    let (_, col) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
+    assert_eq!(col, 0, "Home 应把光标移到行首");
+
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    let (_, end_col) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
+    assert!(end_col > 0, "End 应把光标移到行尾");
+
+    app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    let (_, left_col) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
+    assert_eq!(left_col, end_col - 1, "左方向键应把光标左移一个字符");
+
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    let (_, right_col) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
+    assert_eq!(right_col, end_col, "右方向键应把光标右移一个字符");
+
+    for _ in 0..40 {
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    }
+    let (line, _) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
+    assert_eq!(line, 0, "连续上移应停在第一行");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rules_editor_deletes_default_rule_line() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-delete-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Rules;
+    app.sync_texts();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let before = editor::split_lines(&app.rules_text)
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<String>>();
+    let first = before.first().cloned().unwrap_or_default();
+    assert!(!first.is_empty(), "默认规则应非空");
+
+    app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    for _ in 0..40 {
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    let after = editor::split_lines(&app.rules_text)
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<String>>();
+    assert_eq!(after.len(), before.len() - 1, "Ctrl+D 应删除光标所在整行");
+    assert!(!after.contains(&first), "默认维护的规则行应可被删除");
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    match commands.as_slice() {
+        [AppCommand::SaveRules(rules)] => {
+            assert_eq!(rules.len(), before.len() - 1, "保存时应提交删减后的规则");
+            let mut store = vpn_cc::store::lock_store(&app.store);
+            let saved = store.set_rules(rules).expect("保存规则到存储");
+            assert_eq!(saved.len(), before.len() - 1);
+            assert!(!saved.contains(&first), "删除后的默认规则不应再被持久化");
+        }
+        other => panic!("保存应返回 SaveRules 命令：{other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rules_editor_cancel_restores_saved_rules() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Rules;
+    app.sync_texts();
+    let saved = app.rules_text.clone();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    for _ in 0..40 {
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    }
+    assert_eq!(app.rules_text, "", "连续 Ctrl+D 应清空全部规则行");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.rules_editing, "Esc 应退出编辑");
+    assert_eq!(app.rules_text, saved, "Esc 应还原为已保存规则");
+    assert_eq!(
+        app.rules_cursor,
+        editor::char_len(&saved),
+        "取消后光标应回到文末"
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.rules_text, saved, "重新进入编辑应加载已保存规则");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rules_editor_scrolls_to_keep_cursor_visible() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-scroll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Rules;
+    let rules: Vec<String> = (0..30)
+        .map(|index| format!("DOMAIN,rule{index}.example.com,DIRECT"))
+        .collect();
+    app.rules_text = rules.join("\n");
+    app.rules_editing = true;
+    app.rules_cursor = editor::char_len(&app.rules_text);
+
+    let terminal = render_sized(&mut app, 100, 24);
+    let bottom = compact(&buffer_text(&terminal));
+    assert!(
+        bottom.contains("rule29.example.com"),
+        "光标所在末行应位于视口内：{bottom}"
+    );
+    assert!(
+        !bottom.contains("rule0.example.com"),
+        "超出视口的首行不应显示"
+    );
+
+    for _ in 0..40 {
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    }
+    let terminal = render_sized(&mut app, 100, 24);
+    let top = compact(&buffer_text(&terminal));
+    assert!(
+        top.contains("rule0.example.com"),
+        "光标回到首行后视口应跟随到顶部：{top}"
+    );
+    assert!(
+        !top.contains("rule29.example.com"),
+        "视口应随光标上移收起末行"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rules_editor_edits_at_cursor_and_merges_lines() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-merge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.rules_editing = true;
+    app.rules_text = "AAA\nBBB".to_string();
+    app.rules_cursor = 0;
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE));
+    assert_eq!(app.rules_text, "XAAA\nBBB", "字符应插入到光标处而不是文末");
+
+    app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.rules_text, "XAA\nBBB", "Delete 应删除光标处字符");
+
+    app.rules_cursor = 1;
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.rules_text, "AA\nBBB", "Backspace 应删除光标前字符");
+
+    app.rules_cursor = 3;
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.rules_text, "AABBB", "Backspace 跨行应合并两行");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rules_editor_renders_cursor_at_cursor_position() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-render-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Rules;
+    app.rules_editing = true;
+    app.rules_text = "GEOSITE,cn,DIRECT\nMATCH,PROXY".to_string();
+    app.rules_cursor = 7;
+
+    let terminal = render_sized(&mut app, 120, 32);
+    let y = (0..32u16)
+        .find(|y| compact(&row_text(&terminal, *y)).contains("GEOSITE"))
+        .expect("未找到分流规则首行");
+    assert!(
+        !row_text(&terminal, y).contains('▏'),
+        "原生光标模式不应绘制字符光标"
+    );
+    let (line_x, line_y) = locate(&terminal, "GEOSITE").expect("未找到规则行起点");
+    assert_eq!(line_y, y);
+    let mut terminal = terminal;
+    let cursor = terminal
+        .backend_mut()
+        .get_cursor_position()
+        .expect("读取光标位置");
+    assert_eq!(
+        (cursor.x, cursor.y),
+        (line_x + 7, line_y),
+        "原生光标应停在光标索引对应的列上"
+    );
+
+    app.cursor_glyph_fallback = true;
+    let terminal = render_sized(&mut app, 120, 32);
+    let y = (0..32u16)
+        .find(|y| compact(&row_text(&terminal, *y)).contains("GEOSITE"))
+        .expect("未找到分流规则首行");
+    assert!(
+        compact(&row_text(&terminal, y)).contains("GEOSITE▏"),
+        "回退模式字符光标应渲染在光标所在位置：{}",
+        row_text(&terminal, y)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rules_editor_keeps_editing_when_rules_invalid() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-invalid-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Rules;
+    app.sync_texts();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    // 删空全部规则后保存：应留在编辑态并提示原因
+    for _ in 0..40 {
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    }
+    assert_eq!(app.rules_text, "");
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(commands.is_empty(), "非法规则不应提交保存命令");
+    assert!(app.rules_editing, "保存校验失败应保持在编辑态");
+    assert_eq!(app.rules_text, "", "校验失败不应改写编辑内容");
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|toast| toast.level == ToastLevel::Error),
+        "应弹出错误提示"
+    );
+
+    // MATCH 不在末尾：同样留在编辑态并提示
+    app.toast = None;
+    app.rules_text = "MATCH,PROXY\nDOMAIN-SUFFIX,example.com,DIRECT".to_string();
+    app.rules_cursor = editor::char_len(&app.rules_text);
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(commands.is_empty(), "MATCH 不在末尾不应提交保存");
+    assert!(app.rules_editing, "校验失败应保持在编辑态");
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|toast| toast.message.contains("MATCH")),
+        "应提示 MATCH 位置错误：{:?}",
+        app.toast.as_ref().map(|toast| toast.message.clone())
+    );
+
+    // 修正后再保存：应提交并退出编辑
+    app.toast = None;
+    app.rules_text = "DOMAIN-SUFFIX,example.com,DIRECT\nMATCH,PROXY".to_string();
+    app.rules_cursor = editor::char_len(&app.rules_text);
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(
+        matches!(commands.as_slice(), [AppCommand::SaveRules(rules)] if rules.len() == 2),
+        "修正后应提交保存命令：{commands:?}"
+    );
+    assert!(!app.rules_editing, "保存提交后应退出编辑态");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rules_editor_ctrl_home_end_jump_to_text_bounds() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rules-jump-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Rules;
+    app.sync_texts();
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let total = editor::char_len(&app.rules_text);
+    assert_eq!(app.rules_cursor, total);
+
+    app.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
+    assert_eq!(app.rules_cursor, 0, "Ctrl+Home 应跳到文本开头");
+    let (line, col) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
+    assert_eq!((line, col), (0, 0));
+
+    app.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+    assert_eq!(app.rules_cursor, total, "Ctrl+End 应跳到文本末尾");
+    let lines = editor::split_lines(&app.rules_text);
+    let (line, col) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
+    assert_eq!(line, lines.len() - 1);
+    assert_eq!(col, lines[line].chars().count());
+
+    // 提示行应包含首末行键位；窄终端应回退到紧凑提示且不被截断
+    let terminal = render_sized(&mut app, 120, 32);
+    assert!(
+        compact(&buffer_text(&terminal)).contains("Ctrl+Home/End首末行"),
+        "编辑提示应包含 Ctrl+Home/End 首末行"
+    );
+    let terminal = render_sized(&mut app, 100, 32);
+    let hint = compact(&buffer_text(&terminal));
+    assert!(
+        hint.contains("Ctrl+Home/End首末行") && hint.contains("Esc退出"),
+        "100 列下紧凑提示应完整显示：{hint}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cursor_fallback_mode_draws_line_glyph() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-cursor-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.cursor_glyph_fallback = true;
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::Subscription;
+    app.subscription_editing = true;
+    app.subscription_input = "https://b.bbydy.org/sub?token=secret".to_string();
+    let terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("token=secret▏"),
+        "回退模式地址输入应绘制字符光标：{compact_text}"
+    );
+
+    app.subscription_editing = false;
+    app.subscription_focus = SubscriptionField::Rules;
+    app.rules_editing = true;
+    app.rules_text = "GEOSITE,cn,DIRECT\nMATCH,PROXY".to_string();
+    app.rules_cursor = 7;
+    let terminal = render_sized(&mut app, 120, 32);
+    let y = (0..32u16)
+        .find(|y| compact(&row_text(&terminal, *y)).contains("GEOSITE"))
+        .expect("未找到分流规则首行");
+    assert!(
+        compact(&row_text(&terminal, y)).contains("GEOSITE▏"),
+        "回退模式规则编辑器应绘制字符光标：{}",
+        row_text(&terminal, y)
+    );
+
+    app.rules_editing = false;
+    app.view = View::Core;
+    app.core_focus = vpn_cc::app::CoreField::Port;
+    app.port_editing = true;
+    app.port_input = "8080".to_string();
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("8080▏"),
+        "回退模式端口编辑应绘制字符光标：{compact_text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn app_reloads_settings_changed_by_other_process() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+    app.sync_texts();
+    let initial = app.rules_text.clone();
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    {
+        let mut external = Store::load(None, Some(&dir)).expect("外部进程加载设置");
+        external
+            .set_rules(&["DOMAIN,external.example,DIRECT".to_string()])
+            .expect("外部进程保存规则");
+    }
+    assert_eq!(app.rules_text, initial, "轮询前不应直接变化");
+    assert!(app.poll_store_changes(), "检测到设置文件变化应重载");
+    assert_eq!(
+        app.rules_text,
+        "DOMAIN,external.example,DIRECT\nMATCH,PROXY",
+        "重载后应同步新的规则文本"
+    );
+    assert!(!app.poll_store_changes(), "没有新变化时不应重复重载");
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    app.rules_editing = true;
+    app.rules_text = "DOMAIN,editing.local,DIRECT".to_string();
+    {
+        let mut external = Store::load(None, Some(&dir)).expect("外部进程加载设置");
+        external
+            .set_rules(&["DOMAIN,external2.example,DIRECT".to_string()])
+            .expect("外部进程再次保存规则");
+    }
+    assert!(app.poll_store_changes(), "编辑中仍应载入外部设置");
+    assert_eq!(
+        app.rules_text, "DOMAIN,editing.local,DIRECT",
+        "编辑中的规则文本不应被外部修改覆盖"
+    );
+    let stored = {
+        let store = vpn_cc::store::lock_store(&app.store);
+        store.settings().rules.clone()
+    };
+    assert_eq!(
+        stored,
+        vec![
+            "DOMAIN,external2.example,DIRECT".to_string(),
+            "MATCH,PROXY".to_string()
+        ],
+        "取消编辑应还原到最新的外部规则"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1155,18 +1609,20 @@ fn subscription_address_edit_scrolls_to_tail_with_cursor() {
         "超宽地址应裁掉头部，只显示尾部：{compact_text}"
     );
     assert!(
-        compact_text.contains("efghijklmnopqrstuvwxyz0123456789▏"),
-        "超宽地址应保留尾部与光标：{compact_text}"
+        compact_text.contains("efghijklmnopqrstuvwxyz0123456789"),
+        "超宽地址应保留尾部：{compact_text}"
     );
+    assert!(!compact_text.contains('▏'), "原生光标模式不应绘制字符光标");
     let cursor = terminal
         .backend_mut()
         .get_cursor_position()
         .expect("读取光标位置");
-    let (caret_x, caret_y) = locate(&terminal, "▏").expect("未找到光标符");
+    let needle = "efghijklmnopqrstuvwxyz0123456789";
+    let (caret_x, caret_y) = locate(&terminal, needle).expect("未找到地址尾部");
     assert_eq!(
         (cursor.x, cursor.y),
-        (caret_x, caret_y),
-        "终端光标应停在地址行末尾的 ▏ 上"
+        (caret_x + needle.chars().count() as u16, caret_y),
+        "终端光标应停在地址行末尾（尾部文本之后一格）"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1266,6 +1722,114 @@ fn subscription_refresh_block_lists_three_options_without_description() {
 }
 
 #[test]
+fn subscription_view_r_refreshes_saved_subscription_or_prompts_when_missing() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-refresh-key-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(
+        commands.is_empty(),
+        "未配置订阅时不应提交刷新命令：{commands:?}"
+    );
+    let message = app
+        .toast
+        .as_ref()
+        .map(|toast| toast.message.clone())
+        .unwrap_or_default();
+    assert!(
+        message.contains("尚未配置订阅地址"),
+        "未配置订阅时应给出提示词：{message}"
+    );
+    assert!(
+        message.contains("导入订阅"),
+        "提示词应说明后续操作：{message}"
+    );
+    assert!(
+        app.toast
+            .as_ref()
+            .is_some_and(|toast| toast.level == ToastLevel::Error),
+        "未配置订阅时应以错误提示告知无法刷新"
+    );
+
+    let parsed = parse_subscription("trojan://pass@tr.example.com:443#NodeA").expect("解析订阅");
+    {
+        let mut guard = app.store.lock().expect("锁定设置");
+        guard
+            .set_subscription("https://b.bbydy.org/sub?token=secret", &parsed)
+            .expect("保存订阅");
+    }
+    app.toast = None;
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![AppCommand::RefreshSubscription(
+            "https://b.bbydy.org/sub?token=secret".to_string()
+        )],
+        "已配置订阅时应按保存的地址提交刷新命令：{commands:?}"
+    );
+    assert!(app.toast.is_none(), "已配置订阅时不应再弹出未配置提示");
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::SHIFT));
+    assert_eq!(
+        commands,
+        vec![AppCommand::RefreshSubscription(
+            "https://b.bbydy.org/sub?token=secret".to_string()
+        )],
+        "SHIFT 不改变订阅管理 r 语义：{commands:?}"
+    );
+
+    app.view = View::Overview;
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![AppCommand::RefreshAll],
+        "其他视图的 r 仍为全局刷新：{commands:?}"
+    );
+
+    app.view = View::Subscription;
+    for modifiers in [
+        KeyModifiers::CONTROL,
+        KeyModifiers::ALT,
+        KeyModifiers::SUPER,
+    ] {
+        let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), modifiers));
+        assert_eq!(
+            commands,
+            vec![AppCommand::RefreshAll],
+            "带修饰键的 r 在订阅管理视图仍应为全局刷新（{modifiers:?}）：{commands:?}"
+        );
+    }
+
+    app.subscription_editing = true;
+    app.subscription_input = "https://example.com/".to_string();
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert!(
+        commands.is_empty(),
+        "编辑订阅地址时 r 不应触发刷新：{commands:?}"
+    );
+    assert!(
+        app.subscription_input.ends_with('r'),
+        "编辑订阅地址时 r 应作为字符输入：{}",
+        app.subscription_input
+    );
+    app.subscription_editing = false;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn core_info_block_layout_and_inline_dir_edit() {
     let dir = std::env::temp_dir().join(format!("vpn-cc-coreinfo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1293,13 +1857,13 @@ fn core_info_block_layout_and_inline_dir_edit() {
         "核心信息",
         "核心类型：●mihomo○xray○sing-box",
         "核心版本：—",
-        "存放目录：core",
-        "识别文件：--",
-        "核心状态",
+        "核心目录：core",
+        "核心文件：—",
+        "文件状态",
         "监听端口",
         "7890",
         "进程号",
-        "未就绪",
+        "未找到",
     ] {
         assert!(
             compact_text.contains(expected),
@@ -1310,11 +1874,11 @@ fn core_info_block_layout_and_inline_dir_edit() {
         !compact_text.contains("核心选择"),
         "标题应改为「核心信息」"
     );
-    let (missing_x, missing_y) = locate(&terminal, "--").expect("未找到 --");
+    let (missing_x, missing_y) = locate(&terminal, "核心文件：—").expect("未找到核心文件占位");
     assert_eq!(
-        terminal.backend().buffer()[(missing_x, missing_y)].fg,
+        terminal.backend().buffer()[(missing_x + 10, missing_y)].fg,
         app.theme.danger,
-        "未识别到文件时「--」应为红色"
+        "未识别到文件时「—」应为红色"
     );
     let (kind_x, kind_y) = locate(&terminal, "核心类型：").expect("未找到核心类型标签");
     assert_eq!(
@@ -1346,30 +1910,30 @@ fn core_info_block_layout_and_inline_dir_edit() {
     );
 
     std::fs::create_dir_all(&core_dir).expect("创建核心目录");
-    std::fs::write(&core_file, b"stub").expect("写入识别文件");
+    std::fs::write(&core_file, b"stub").expect("写入核心文件");
     let terminal = render_sized(&mut app, 120, 32);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
-        compact_text.contains("核心状态") && compact_text.contains("已就绪"),
-        "找到识别文件后运行状态网格应显示已就绪：{compact_text}"
+        compact_text.contains("文件状态") && compact_text.contains("已找到"),
+        "找到核心文件后运行状态网格应显示已找到：{compact_text}"
     );
     assert!(
-        !compact_text.contains("未就绪"),
-        "找到识别文件后不应再出现未就绪：{compact_text}"
+        !compact_text.contains("未找到"),
+        "找到核心文件后不应再出现未找到：{compact_text}"
     );
     let relative = core_file
         .strip_prefix(paths::layout_root())
         .map(|value| value.display().to_string())
         .unwrap_or_else(|_| core_file.display().to_string());
     assert!(
-        compact_text.contains(&format!("识别文件：{}", compact(&relative))),
-        "识别文件应展示相对运行文件的路径（存放目录 + 带后缀文件名）：{compact_text}"
+        compact_text.contains(&format!("核心文件：{}", compact(&relative))),
+        "核心文件应展示相对运行文件的路径（核心目录 + 带后缀文件名）：{compact_text}"
     );
-    let (label_x, label_y) = locate(&terminal, "识别文件：").expect("未找到识别文件标签");
+    let (label_x, label_y) = locate(&terminal, "核心文件：").expect("未找到核心文件标签");
     assert_eq!(
         terminal.backend().buffer()[(label_x + 10, label_y)].fg,
         app.theme.success,
-        "识别到文件时文件名应为绿色"
+        "找到核心文件时文件名应为绿色"
     );
     let _ = std::fs::remove_file(&core_file);
 
@@ -1383,7 +1947,7 @@ fn core_info_block_layout_and_inline_dir_edit() {
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
         compact_text.contains("核心类型：")
-            && compact_text.contains("状态未就绪")
+            && compact_text.contains("状态未找到")
             && compact_text.contains("端口7890"),
         "72x22 下核心信息与运行状态网格仍应可读（窄屏网格用短标签）：{compact_text}"
     );
@@ -1393,29 +1957,30 @@ fn core_info_block_layout_and_inline_dir_edit() {
     let terminal = render_sized(&mut app, 120, 32);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
-        compact_text.contains("存放目录：") && compact_text.contains('▏'),
-        "存放目录编辑态应就地显示输入与光标：{compact_text}"
+        compact_text.contains("核心目录：") && compact_text.contains("0123456789"),
+        "核心目录编辑态应就地显示输入内容：{compact_text}"
     );
-    let (caret_x, caret_y) = locate(&terminal, "▏").expect("未找到光标符");
+    assert!(!compact_text.contains('▏'), "原生光标模式不应绘制字符光标");
     let mut terminal = render_sized(&mut app, 120, 32);
     let cursor = terminal
         .backend_mut()
         .get_cursor_position()
         .expect("读取光标位置");
+    let buffer = terminal.backend().buffer();
     assert_eq!(
-        (cursor.x, cursor.y),
-        (caret_x, caret_y),
-        "终端光标应停在存放目录末尾的 ▏ 上"
+        buffer[(cursor.x - 1, cursor.y)].symbol(),
+        "9",
+        "终端光标应紧跟在核心目录输入末尾之后"
     );
     app.core_dir_editing = false;
 
     app.core_focus = vpn_cc::app::CoreField::Dir;
     let terminal = render_sized(&mut app, 120, 32);
-    let (dir_x, dir_y) = locate(&terminal, "存放目录：").expect("未找到存放目录标签");
+    let (dir_x, dir_y) = locate(&terminal, "核心目录：").expect("未找到核心目录标签");
     assert_eq!(
         terminal.backend().buffer()[(dir_x - 1, dir_y)].symbol(),
         "›",
-        "存放目录聚焦时左侧应显示选中指示符 ›"
+        "核心目录聚焦时左侧应显示选中指示符 ›"
     );
     assert_eq!(
         terminal.backend().buffer()[(dir_x - 1, dir_y)].fg,
@@ -1567,7 +2132,7 @@ fn platform_block_shows_detected_info_and_cycles_two_fields() {
     assert_eq!(
         app.core_focus,
         vpn_cc::app::CoreField::Cdn,
-        "三次下移（存放目录 → 代理端口 → CDN 加速）应聚焦到 CDN 加速面板"
+        "三次下移（核心目录 → 监听端口 → CDN 加速）应聚焦到 CDN 加速面板"
     );
     for _ in 0..app.cdn_row_count() {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -1625,7 +2190,7 @@ fn cdn_and_core_list_panels_and_keys() {
         "hub.gitmirror.com",
         "gh-proxy.net",
         "ghfile.geekertao.top",
-        "github直连",
+        "GitHub直连",
         "核心列表",
         "软件",
         "状态",
@@ -1641,10 +2206,6 @@ fn cdn_and_core_list_panels_and_keys() {
             "两个面板缺少：{expected}\n{compact_text}"
         );
     }
-    assert!(
-        !compact_text.contains("已找到"),
-        "旧「拓展核心」的已找到/未找到列表应移除\n{compact_text}"
-    );
     assert!(
         !compact_text.contains("拓展核心")
             && !compact_text.contains("核心下载")
@@ -1722,6 +2283,15 @@ fn cdn_and_core_list_panels_and_keys() {
     );
 
     let cdn_header_y = row_of("下载线路");
+    let core_list_y = row_of("核心列表");
+    let cdn_panel_text = (cdn_header_y..core_list_y)
+        .map(|y| compact(&row_text(&terminal, y)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !cdn_panel_text.contains("已找到") && !cdn_panel_text.contains("未找到"),
+        "旧「拓展核心」的已找到/未找到列表应移除\n{cdn_panel_text}"
+    );
     let cdn_kind_x = x_of(cdn_header_y, "类型");
     let cdn_delay_x = x_of(cdn_header_y, "延迟");
     for label in [
@@ -1730,11 +2300,11 @@ fn cdn_and_core_list_panels_and_keys() {
         "hub.gitmirror.com",
         "gh-proxy.net",
         "ghfile.geekertao.top",
-        "github直连",
+        "GitHub直连",
     ] {
         let y = row_after(cdn_header_y + 1, label);
         assert_eq!(x_of(y, "—"), cdn_delay_x, "{label} 的延迟列应与表头对齐");
-        if label != "github直连" {
+        if label != "GitHub直连" {
             assert_eq!(x_of(y, "镜像"), cdn_kind_x, "{label} 的类型列应与表头对齐");
         }
     }
@@ -1828,7 +2398,7 @@ fn cdn_and_core_list_panels_and_keys() {
         "下载中进度列应显示 10 格进度条、百分比，并在百分比之后显示速度：{compact_text}"
     );
     assert!(
-        !compact_text.contains("线路探测") && !compact_text.contains("[mihomo]"),
+        !compact_text.contains("线路不可用") && !compact_text.contains("[mihomo]"),
         "状态列只保留已安装/未安装，不显示下载子命令输出：{compact_text}"
     );
     assert!(
@@ -1982,8 +2552,8 @@ fn cdn_and_core_list_panels_and_keys() {
         );
         let terminal = render_sized(&mut app, 120, 40);
         assert!(
-            compact(&buffer_text(&terminal)).contains("按u更新（无版本号）"),
-            "已安装 Geo 选中行应提示按 u 更新（无版本号）"
+            compact(&buffer_text(&terminal)).contains("按u重新下载（无版本号）"),
+            "已安装 Geo 选中行应提示按 u 重新下载（无版本号）"
         );
     } else {
         assert!(commands.is_empty(), "未安装 Geo 时按 u 不应下载");
@@ -2221,7 +2791,7 @@ fn proxy_port_cell_edits_right_aligned_and_saves() {
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
         compact_text.contains("监听端口7890"),
-        "运行状态网格应显示代理端口且只显示端口号：{compact_text}"
+        "运行状态网格应显示监听端口且只显示端口号：{compact_text}"
     );
 
     let (port_label_x, port_label_y) = locate(&terminal, "监听端口").expect("未找到监听端口标签");
@@ -2245,12 +2815,12 @@ fn proxy_port_cell_edits_right_aligned_and_saves() {
     assert_eq!(
         terminal.backend().buffer()[(port_x - 2, port_y)].fg,
         app.theme.accent,
-        "聚焦代理端口时该信息格边框应为强调色"
+        "聚焦监听端口时该信息格边框应为强调色"
     );
 
     let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(commands.is_empty(), "Enter 只进入编辑态");
-    assert!(app.port_editing, "Enter 应进入代理端口编辑态");
+    assert!(app.port_editing, "Enter 应进入监听端口编辑态");
     assert_eq!(app.port_input, "7890");
 
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -2258,34 +2828,44 @@ fn proxy_port_cell_edits_right_aligned_and_saves() {
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-    assert_eq!(app.port_input, "8080", "代理端口只接受数字");
+    assert_eq!(app.port_input, "8080", "监听端口只接受数字");
 
     let mut terminal = render_sized(&mut app, 120, 32);
-    let (caret_x, caret_y) = locate(&terminal, "▏").expect("未找到编辑光标符");
-    let buffer = terminal.backend().buffer();
-    assert_eq!(buffer[(caret_x, caret_y)].symbol(), "▏");
-    assert_eq!(buffer[(caret_x + 1, caret_y)].symbol(), " ", "光标后应留 1 列空白");
-    let right_border = ((caret_x + 2)..(caret_x + 8))
-        .find(|x| buffer[(*x, caret_y)].symbol() == "│")
-        .expect("未找到信息格右边框");
+    let (value_x, value_y, border_x) = {
+        let buffer = terminal.backend().buffer();
+        let (value_x, value_y) = locate(&terminal, "8080").expect("未找到端口输入值");
+        let border_x = ((value_x + 1)..(value_x + 8))
+            .find(|x| buffer[(*x, value_y)].symbol() == "│")
+            .expect("未找到信息格右边框");
+        assert_eq!(
+            buffer[(value_x + 4, value_y)].symbol(),
+            " ",
+            "光标应停在端口号后 1 列空白"
+        );
+        let (label_x, _) = locate(&terminal, "监听端口").expect("未找到监听端口标签");
+        let between: String = ((label_x + 8)..value_x)
+            .map(|x| buffer[(x, value_y)].symbol().to_string())
+            .collect();
+        assert!(
+            between.trim().is_empty(),
+            "端口号前方应为填充空白（右对齐）：[{between}]"
+        );
+        (value_x, value_y, border_x)
+    };
     assert_eq!(
-        right_border,
-        caret_x + 2,
-        "值与右侧边框之间只留 1 个空格（边框距光标 {right_border} 列）"
-    );
-    let (label_x, _) = locate(&terminal, "监听端口").expect("未找到监听端口标签");
-    let between: String = ((label_x + 8)..(caret_x - 4))
-        .map(|x| buffer[(x, caret_y)].symbol().to_string())
-        .collect();
-    assert!(
-        between.trim().is_empty(),
-        "端口号前方应为填充空白（右对齐）：[{between}]"
+        border_x,
+        value_x + 5,
+        "值与右侧边框之间只留 1 个空格（边框距端口号 {border_x} 列）"
     );
     let cursor = terminal
         .backend_mut()
         .get_cursor_position()
         .expect("读取光标位置");
-    assert_eq!((cursor.x, cursor.y), (caret_x, caret_y), "终端光标应停在 ▏ 上");
+    assert_eq!(
+        (cursor.x, cursor.y),
+        (value_x + 4, value_y),
+        "终端光标应停在端口号之后的空白格上"
+    );
 
     let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
@@ -2323,7 +2903,7 @@ fn proxy_port_cell_edits_right_aligned_and_saves() {
 
     app.core_focus = vpn_cc::app::CoreField::Dir;
     let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(commands.is_empty() && app.core_dir_editing, "Enter 进入存放目录编辑");
+    assert!(commands.is_empty() && app.core_dir_editing, "Enter 进入核心目录编辑");
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     for ch in "/data/vpn-cores".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));

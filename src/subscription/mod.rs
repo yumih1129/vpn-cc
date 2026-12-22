@@ -7,6 +7,7 @@ use base64::Engine;
 
 use crate::config::{Proxy, SkippedNode};
 use crate::error::{AppError, AppResult};
+use crate::redact::redact;
 
 pub const MAX_SUBSCRIPTION_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_NODES: usize = 2000;
@@ -166,12 +167,17 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
 pub async fn fetch_subscription(url: &str) -> AppResult<SubResult> {
     let parsed = url::Url::parse(url.trim()).map_err(|_| AppError::bad_request("订阅地址无效"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AppError::bad_request("订阅地址仅支持 HTTP 或 HTTPS"));
+        return Err(AppError::bad_request("订阅地址仅支持：HTTP / HTTPS"));
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECONDS))
         .build()
-        .map_err(|error| AppError::internal(format!("无法创建订阅请求：{error}")))?;
+        .map_err(|error| {
+            AppError::internal(redact(&format!(
+                "无法创建订阅请求：{}",
+                error.without_url()
+            )))
+        })?;
     let response = client
         .get(parsed)
         .header("Accept", "text/yaml, application/yaml, text/plain, application/octet-stream")
@@ -182,7 +188,7 @@ pub async fn fetch_subscription(url: &str) -> AppResult<SubResult> {
             if error.is_timeout() {
                 AppError::gateway_timeout("请求超时，请检查网络或订阅地址")
             } else {
-                AppError::bad_gateway(format!("订阅请求失败：{error}"))
+                AppError::bad_gateway(redact(&format!("订阅请求失败：{}", error.without_url())))
             }
         })?;
     if !response.status().is_success() {
@@ -199,10 +205,12 @@ pub async fn fetch_subscription(url: &str) -> AppResult<SubResult> {
     let mut response = response;
     let mut bytes: Vec<u8> = Vec::new();
     loop {
-        let chunk = response
-            .chunk()
-            .await
-            .map_err(|error| AppError::bad_gateway(format!("读取订阅内容失败：{error}")))?;
+        let chunk = response.chunk().await.map_err(|error| {
+            AppError::bad_gateway(redact(&format!(
+                "读取订阅内容失败：{}",
+                error.without_url()
+            )))
+        })?;
         let Some(chunk) = chunk else {
             break;
         };

@@ -243,7 +243,7 @@ impl MihomoCore {
 
     pub async fn initialize(self: &Arc<Self>) {
         if let Err(error) = self.system_proxy.recover().await {
-            self.add_log(&format!("系统代理恢复失败：{}", error.message), "error");
+            self.add_log(&format!("系统代理还原失败：{}", error.message), "error");
         }
     }
 
@@ -627,7 +627,7 @@ impl MihomoCore {
         {
             let mut inner = self.lock();
             if inner.busy {
-                return Err(AppError::conflict("核心正在执行其他操作，请稍后重试"));
+                return Err(AppError::conflict("核心正忙，请稍后重试"));
             }
             if inner.state == CoreState::Running {
                 return Ok(());
@@ -669,7 +669,7 @@ impl MihomoCore {
         if let Some(session) = self.live_session() {
             if Self::owner_alive(&session) {
                 return Err(AppError::conflict(format!(
-                    "另一个 vpn-cc 进程（PID {}）正在运行核心，请先停止它或执行 vpn-cc stop",
+                    "另一个 vpn-cc 进程（PID {}）正在运行核心；请先停止该进程或执行 vpn-cc stop",
                     session.owner_pid
                 )));
             }
@@ -678,7 +678,7 @@ impl MihomoCore {
             self.add_log(&format!("检测到历史启动的核心（PID {pid}），先停止后重启"), "info");
             self.stop_child().await;
             if let Err(error) = self.system_proxy.disable().await {
-                self.add_log(&format!("系统代理恢复失败：{}", error.message), "error");
+                self.add_log(&format!("系统代理还原失败：{}", error.message), "error");
             }
         }
         let (proxies, selected, mode, rules, mixed_port) = {
@@ -718,7 +718,7 @@ impl MihomoCore {
         };
         if kind == CoreKind::Xray && xray_socks_port.is_none() {
             self.add_log(
-                "未找到可用的 SOCKS 端口（mixed_port+1…+5 均被占用），本次仅提供 HTTP 代理",
+                "未找到可用的 SOCKS 端口（监听端口 +1…+5 均被占用），本次仅提供 HTTP 代理",
                 "warn",
             );
         }
@@ -731,7 +731,7 @@ impl MihomoCore {
                 if skipped > 0 {
                     self.add_log(
                         &format!(
-                            "GeoSite.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOSITE 规则（运行 vpn-cc geo install 安装）"
+                            "GeoSite.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOSITE 规则（执行 vpn-cc geo install 安装）"
                         ),
                         "warn",
                     );
@@ -742,7 +742,7 @@ impl MihomoCore {
                 if skipped > 0 {
                     self.add_log(
                         &format!(
-                            "Country.mmdb 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（运行 vpn-cc geo install 安装）"
+                            "Country.mmdb 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（执行 vpn-cc geo install 安装）"
                         ),
                         "warn",
                     );
@@ -1036,9 +1036,9 @@ impl MihomoCore {
         self.remove_session_if_pid(exited_pid);
         if was_running {
             match self.system_proxy.disable().await {
-                Ok(()) => self.add_log("核心退出，系统代理已恢复原设置", "info"),
+                Ok(()) => self.add_log("核心退出，系统代理已还原为原设置", "info"),
                 Err(error) => {
-                    let message = format!("系统代理恢复失败：{}", error.message);
+                    let message = format!("系统代理还原失败：{}", error.message);
                     self.lock().last_error = message.clone();
                     self.add_log(&message, "error");
                 }
@@ -1148,7 +1148,7 @@ impl MihomoCore {
                     .collect::<Vec<_>>()
                     .join("、");
                 return Err(AppError::internal(format!(
-                    "代理端口 {port} 仍被核心进程占用（PID {list}）"
+                    "监听端口 {port} 仍被核心进程占用（PID {list}）"
                 )));
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1169,7 +1169,7 @@ impl MihomoCore {
         {
             let mut inner = self.lock();
             if inner.busy {
-                return Err(AppError::conflict("核心正在执行其他操作，请稍后重试"));
+                return Err(AppError::conflict("核心正忙，请稍后重试"));
             }
             inner.busy = true;
             if inner.pid.is_some() {
@@ -1182,7 +1182,7 @@ impl MihomoCore {
         let release = self.release_proxy_port(&tracked).await;
         self.lock().last_error.clear();
         if let Err(error) = self.system_proxy.disable().await {
-            let message = format!("系统代理恢复失败：{}", error.message);
+            let message = format!("系统代理还原失败：{}", error.message);
             self.lock().last_error = message.clone();
             self.add_log(&message, "error");
         }
@@ -1199,7 +1199,7 @@ impl MihomoCore {
             self.emit_status();
             return Err(error);
         }
-        self.add_log("本地代理已停止，系统代理已恢复原设置", "info");
+        self.add_log("本地代理已停止，系统代理已还原为原设置", "info");
         self.emit_status();
         Ok(())
     }
@@ -1221,7 +1221,7 @@ impl MihomoCore {
         crate::daemon::clear_request(&request);
         let release = self.release_proxy_port(&tracked).await;
         if let Err(error) = self.system_proxy.recover().await {
-            let message = format!("系统代理恢复失败：{}", error.message);
+            let message = format!("系统代理还原失败：{}", error.message);
             self.lock().last_error = message.clone();
             self.add_log(&message, "error");
         }
@@ -1243,9 +1243,9 @@ impl MihomoCore {
             return Err(error);
         }
         let message = if graceful {
-            "本地代理已停止，系统代理已恢复原设置"
+            "本地代理已停止，系统代理已还原为原设置"
         } else {
-            "托管进程未响应，已强制停止并恢复系统代理"
+            "托管进程未响应，已强制停止并还原系统代理"
         };
         self.add_log(message, "info");
         self.emit_status();
@@ -1325,7 +1325,7 @@ impl MihomoCore {
         }
         crate::daemon::clear_request(&request);
         Err(AppError::conflict(format!(
-            "后台托管进程未在 {} 秒内完成重载，可执行 vpn-cc stop 后重新启动",
+            "后台托管进程在 {} 秒内未完成重载；可执行 vpn-cc stop 后重新启动",
             crate::daemon::RELOAD_TIMEOUT.as_secs()
         )))
     }
@@ -1343,7 +1343,7 @@ impl MihomoCore {
             let mut store = lock_store(&self.store);
             store.set_proxy_mode(mode)?;
         }
-        self.add_log(&format!("代理模式已切换为{}", mode.label()), "info");
+        self.add_log(&format!("代理模式已切换为 {}", mode.label()), "info");
         let _ = self.restart().await;
         Ok(mode)
     }
@@ -1363,7 +1363,7 @@ impl MihomoCore {
             let mut store = lock_store(&self.store);
             store.reset_rules()?
         };
-        self.add_log(&format!("分流规则已恢复默认，共 {} 条", rules.len()), "info");
+        self.add_log(&format!("分流规则已重置为默认，共 {} 条", rules.len()), "info");
         let _ = self.restart().await;
         Ok(rules)
     }
@@ -1469,7 +1469,7 @@ impl MihomoCore {
             let results = self.probe_xray_nodes(&[name.to_string()]).await?;
             return match results.into_iter().next() {
                 Some(result) if result.alive => Ok(result),
-                _ => Err(AppError::bad_gateway("节点连接超时或不可用")),
+                _ => Err(AppError::bad_gateway("节点连接超时")),
             };
         }
         let controller = self.controller()?;
@@ -1489,7 +1489,7 @@ impl MihomoCore {
             }
             Err(_) => {
                 self.lock().delays.insert(name.to_string(), (None, false));
-                Err(AppError::bad_gateway("节点连接超时或不可用"))
+                Err(AppError::bad_gateway("节点连接超时"))
             }
         }
     }
@@ -1965,7 +1965,7 @@ fn assert_port_free(port: u16) -> AppResult<()> {
             Ok(())
         }
         Err(_) => Err(AppError::conflict(format!(
-            "本机端口 {port} 已被占用，请关闭占用程序后重试"
+            "本机端口 {port} 已被占用；请关闭占用程序后重试"
         ))),
     }
 }

@@ -126,7 +126,7 @@ impl Store {
         };
         let parsed: Settings = serde_json::from_str(&content).map_err(|_| {
             AppError::internal(
-                "本地设置文件损坏，请备份用户数据目录中的 settings.json 后重试",
+                "本地设置文件已损坏；请备份数据目录中的 settings.json 后重试",
             )
         })?;
         let mut settings = parsed;
@@ -228,7 +228,7 @@ impl Store {
     }
 
     pub fn set_mixed_port(&mut self, port: u16) -> AppResult<()> {
-        validate_port(port as u32, "本地代理端口")?;
+        validate_port(port as u32, "监听端口")?;
         self.settings.mixed_port = port;
         self.save()
     }
@@ -279,9 +279,9 @@ impl Store {
 
     pub fn set_refresh_minutes(&mut self, minutes: u32) -> AppResult<()> {
         if !REFRESH_MINUTE_OPTIONS.contains(&minutes) {
-            return Err(AppError::conflict(format!(
-                "不支持的刷新周期：{minutes} 分钟"
-            )));
+            return Err(AppError::conflict(
+                "刷新周期仅支持 15 / 30 / 60 分钟".to_string(),
+            ));
         }
         self.settings.refresh_minutes = minutes;
         self.save()
@@ -298,7 +298,7 @@ impl Store {
         }
         if normalized.len() > crate::install::MAX_MIRRORS {
             return Err(AppError::conflict(format!(
-                "自定义镜像最多 {} 条",
+                "自定义 CDN 镜像最多 {} 条",
                 crate::install::MAX_MIRRORS
             )));
         }

@@ -454,7 +454,7 @@ pub fn create_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayO
     if proxies.is_empty() {
         return Err(AppError::conflict("请先导入至少一个可用节点"));
     }
-    let mixed_port = validate_port(options.mixed_port as u32, "本地代理端口")?;
+    let mixed_port = validate_port(options.mixed_port as u32, "监听端口")?;
     let mut outbounds: Vec<Value> = Vec::new();
     let mut node_tags: Vec<String> = Vec::new();
     for proxy in proxies {
