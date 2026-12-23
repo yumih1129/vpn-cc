@@ -5,14 +5,145 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
-Set-Location $root
+
+function Resolve-RealPath {
+    param([string]$Path, [int]$Depth = 0)
+
+    if ($Depth -gt 128) {
+        throw "too many symbolic links while resolving: $Path"
+    }
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($full.StartsWith('\\?\UNC\', [System.StringComparison]::Ordinal)) {
+        $full = '\\' + $full.Substring(8)
+    } elseif ($full.StartsWith('\\?\', [System.StringComparison]::Ordinal)) {
+        $full = $full.Substring(4)
+    }
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    if ($item.LinkType -and $item.Target) {
+        $target = @($item.Target)[0]
+        if (-not [string]::IsNullOrWhiteSpace($target)) {
+            if (-not [System.IO.Path]::IsPathRooted($target)) {
+                $target = Join-Path (Split-Path -Parent $item.FullName) $target
+            }
+            return Resolve-RealPath $target ($Depth + 1)
+        }
+    }
+    $parent = Split-Path -Parent $item.FullName
+    if (-not [string]::IsNullOrEmpty($parent) -and $parent -ne $item.FullName) {
+        $resolvedParent = Resolve-RealPath $parent ($Depth + 1)
+        return Join-Path $resolvedParent $item.Name
+    }
+    return $item.FullName
+}
+
+$root = Resolve-RealPath (Split-Path -Parent $PSScriptRoot)
+Set-Location -LiteralPath $root
+
+if ($env:OS -ne 'Windows_NT') {
+    throw 'package.ps1 runs on Windows only.'
+}
+
+if ([string]::IsNullOrWhiteSpace($Name) -or $Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*\z') {
+    throw "invalid output name: '$Name'; usage: .\scripts\package.ps1 [-Name <name>] [-SkipBuild]"
+}
+$outName = if ($Name.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $Name
+} else {
+    "$Name.exe"
+}
+if ($outName -match '^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)') {
+    throw "invalid output name: '$Name' (reserved Windows device name)"
+}
+
+function Get-ProcessPath {
+    param($Process)
+    try {
+        if ($null -eq $Process) { return $null }
+        $path = $Process.Path
+        if ([string]::IsNullOrWhiteSpace($path)) { return $null }
+        return $path
+    } catch {
+        return $null
+    }
+}
 
 function Get-RunningVpnCc {
+    $distPath = Join-Path $root 'dist'
+    $distDir = if (Test-Path -LiteralPath $distPath) {
+        Resolve-RealPath $distPath
+    } else {
+        [System.IO.Path]::GetFullPath($distPath)
+    }
+    $buildTargets = @(
+        (Join-Path $root 'build\debug\vpn-cc.exe'),
+        (Join-Path $root 'build\release\vpn-cc.exe')
+    ) | ForEach-Object {
+        if (Test-Path -LiteralPath $_) { Resolve-RealPath $_ } else { [System.IO.Path]::GetFullPath($_) }
+    }
     Get-Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.Path -and
-        $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) -and
-        ($_.ProcessName -like 'vpn-cc*' -or $_.ProcessName -ieq 'vpn')
+        try {
+            if ([string]::IsNullOrWhiteSpace($_.Path)) { return $false }
+            $path = Resolve-RealPath $_.Path
+            $parent = [System.IO.Path]::GetDirectoryName($path)
+            if ($parent.Equals($distDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+            foreach ($target in $buildTargets) {
+                if ($path.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    return $true
+                }
+            }
+            return $false
+        } catch {
+            return $false
+        }
+    }
+}
+
+function Test-ProcessIdentity {
+    param([System.Diagnostics.Process]$Process)
+
+    try {
+        $current = Get-Process -Id $Process.Id -ErrorAction Stop
+        if ($current.StartTime.ToUniversalTime().Ticks -ne $Process.StartTime.ToUniversalTime().Ticks) {
+            return $false
+        }
+        $currentPath = Resolve-RealPath $current.Path
+        $expectedPath = Resolve-RealPath $Process.Path
+        return $currentPath.Equals($expectedPath, [System.StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Stop-VerifiedProcessTree {
+    param([System.Diagnostics.Process]$Process)
+
+    if (-not (Test-ProcessIdentity $Process)) {
+        return $false
+    }
+    $guard = $null
+    try {
+        $guard = Get-Process -Id $Process.Id -ErrorAction Stop
+        $guardStart = $guard.StartTime.ToUniversalTime().Ticks
+        $expectedStart = $Process.StartTime.ToUniversalTime().Ticks
+        if ($guardStart -ne $expectedStart) {
+            return $false
+        }
+        $null = $guard.Handle
+        $currentPath = Resolve-RealPath $guard.Path
+        $expectedPath = Resolve-RealPath $Process.Path
+        if (-not $currentPath.Equals($expectedPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+        & taskkill.exe /PID $guard.Id /T /F *> $null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    } finally {
+        if ($null -ne $guard) {
+            $guard.Dispose()
+        }
     }
 }
 
@@ -24,9 +155,9 @@ function Stop-RunningVpnCc {
     }
     $pids = ($running | ForEach-Object { $_.Id }) -join ', '
     Write-Host "vpn-cc is running (PID $pids); stopping..."
-    $paths = @($running | ForEach-Object { $_.Path } | Sort-Object -Unique)
+    $paths = @($running | ForEach-Object { Get-ProcessPath $_ } | Where-Object { $_ } | Sort-Object -Unique)
     foreach ($exe in $paths) {
-        if (Test-Path -LiteralPath $exe) {
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
             try {
                 & $exe web stop *> $null
             } catch {
@@ -36,9 +167,9 @@ function Stop-RunningVpnCc {
     Start-Sleep -Milliseconds 500
     $remaining = @(Get-RunningVpnCc)
     if ($remaining.Count -gt 0) {
-        $paths = @($remaining | ForEach-Object { $_.Path } | Sort-Object -Unique)
+        $paths = @($remaining | ForEach-Object { Get-ProcessPath $_ } | Where-Object { $_ } | Sort-Object -Unique)
         foreach ($exe in $paths) {
-            if (Test-Path -LiteralPath $exe) {
+            if (Test-Path -LiteralPath $exe -PathType Leaf) {
                 try {
                     & $exe stop *> $null
                 } catch {
@@ -51,13 +182,15 @@ function Stop-RunningVpnCc {
     if ($remaining.Count -gt 0) {
         foreach ($proc in $remaining) {
             Write-Host "force stopping vpn-cc PID $($proc.Id)"
-            try {
-                & taskkill.exe /PID $proc.Id /T /F *> $null
-            } catch {
+            if (-not (Stop-VerifiedProcessTree $proc)) {
+                Write-Verbose "skipping PID $($proc.Id): process identity changed or taskkill failed"
             }
         }
-        Start-Sleep -Milliseconds 800
-        $remaining = @(Get-RunningVpnCc)
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            Start-Sleep -Milliseconds 200
+            $remaining = @(Get-RunningVpnCc)
+        } while ($remaining.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline)
     }
     if ($remaining.Count -gt 0) {
         $pids = ($remaining | ForEach-Object { $_.Id }) -join ', '
@@ -71,30 +204,67 @@ if ($StopOnly) {
     exit 0
 }
 
-if ([string]::IsNullOrWhiteSpace($Name) -or $Name -match '[\\/]' -or $Name -in @('.', '..')) {
-    throw "invalid output name: '$Name'; usage: .\scripts\package.ps1 [-Name <name>] [-SkipBuild]"
-}
-
-$outName = if ($Name.ToLowerInvariant().EndsWith('.exe')) { $Name } else { "$Name.exe" }
-
 if (-not $SkipBuild) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -or
+        -not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+        throw 'cargo/rustc not found; install the Rust toolchain first (see README: 安装)'
+    }
     & (Join-Path $PSScriptRoot 'build-web.ps1')
+    if ($LASTEXITCODE -ne 0) { throw 'Web UI build failed' }
     & cargo build --release --message-format short
     if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed' }
 }
 
 $dist = Join-Path $root 'dist'
-New-Item -ItemType Directory -Force -Path $dist | Out-Null
+try {
+    New-Item -ItemType Directory -Force -Path $dist -ErrorAction Stop | Out-Null
+} catch {
+    throw "cannot create output directory '$dist': $_"
+}
 
 $exe = Join-Path $root 'build\release\vpn-cc.exe'
-if (-not (Test-Path $exe)) { throw "build artifact not found: $exe" }
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    throw "build artifact not found: $exe"
+}
 $target = Join-Path $dist $outName
-Copy-Item -Force $exe $target
+if (Test-Path -LiteralPath $target -PathType Container) {
+    throw "output target is not a regular file: $target"
+}
+
+$temporary = Join-Path $dist ('.{0}.{1}.tmp' -f $outName, [guid]::NewGuid().ToString('N'))
+try {
+    Copy-Item -LiteralPath $exe -Destination $temporary -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $target) {
+        [System.IO.File]::Replace($temporary, $target, $null)
+    } else {
+        [System.IO.File]::Move($temporary, $target)
+    }
+} catch {
+    throw "cannot replace packaged artifact '$target': $_"
+} finally {
+    if (Test-Path -LiteralPath $temporary) {
+        Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+    }
+}
 
 $old = Join-Path $dist 'vpn.exe'
-if ($outName -ne 'vpn.exe' -and (Test-Path $old)) { Remove-Item -Force $old }
+if ($outName -ine 'vpn.exe' -and (Test-Path -LiteralPath $old)) {
+    if (-not (Test-Path -LiteralPath $old -PathType Leaf)) {
+        throw "stale alias is not a regular file: $old"
+    }
+    try {
+        Remove-Item -LiteralPath $old -Force -ErrorAction Stop
+    } catch {
+        throw "cannot remove stale alias '$old': $_"
+    }
+}
 
-$version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+$versionMatch = Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' |
+    Select-Object -First 1
+if (-not $versionMatch) {
+    throw 'cannot read version from Cargo.toml'
+}
+$version = $versionMatch.Matches[0].Groups[1].Value
 Write-Host "packaged single executable: $target"
 Write-Host "version: $version, author: Yumih"
 Write-Host 'first run initializes empty bin/, config/ and data/ next to the exe'

@@ -1,7 +1,7 @@
 use std::fs;
 
 use vpn_cc::config::ProxyMode;
-use vpn_cc::store::Store;
+use vpn_cc::store::{Store, SETTINGS_VERSION};
 use vpn_cc::subscription::parse_subscription;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -53,6 +53,44 @@ fn defaults_and_persistence_round_trip() {
     );
     assert_eq!(reloaded.settings().proxies.len(), 2);
     assert!(dir.join("settings.json").is_file());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn future_version_normalizes_in_memory_without_persisting_migrations() {
+    let dir = temp_dir("future-version");
+    let original = serde_json::json!({
+        "version": SETTINGS_VERSION + 1,
+        "mirrors": vpn_cc::install::legacy_mirrors(),
+        "mixedPort": 12345,
+    });
+    let body = serde_json::to_vec_pretty(&original).unwrap();
+    fs::write(dir.join("settings.json"), &body).unwrap();
+    let mut store = Store::load(None, Some(&dir)).expect("读取高版本设置");
+    assert_eq!(store.settings().version, SETTINGS_VERSION + 1);
+    assert_eq!(store.settings().mixed_port, 12345);
+    assert_eq!(store.settings().mirrors, vpn_cc::install::default_mirrors());
+    assert!(store
+        .take_warning()
+        .is_some_and(|warning| warning.contains("高于")));
+    assert_eq!(fs::read(dir.join("settings.json")).unwrap(), body);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn core_kind_change_rejects_unsupported_rule_types_without_dropping_them() {
+    let dir = temp_dir("store-core-rule-type");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    store
+        .set_rules(&["DOMAIN-WILDCARD,*.example.com,PROXY".to_string()])
+        .expect("Mihomo 支持通配域名规则");
+    let before = store.settings().rules.clone();
+    let error = store
+        .set_core_kind(vpn_cc::core::CoreKind::Xray)
+        .expect_err("Xray 不支持 DOMAIN-WILDCARD");
+    assert!(error.message.contains("DOMAIN-WILDCARD"));
+    assert_eq!(store.settings().rules, before);
+    assert_eq!(store.settings().core_type, vpn_cc::core::CoreKind::Mihomo);
     let _ = fs::remove_dir_all(&dir);
 }
 

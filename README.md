@@ -15,7 +15,7 @@
 - **多核心可选** —— mihomo（默认）/ xray / sing-box，界面内下载、校验、切换。
 - **全局 / 规则两种模式** —— 内置 20 条分流规则（含私网 / 保留网段、`GEOIP,CN` 直连与兜底代理），界面内直接编辑，一键重置为默认。
 - **实时看流量** —— 上下行速率、累计总量、活动连接与进程，只统计经过代理节点的流量。
-- **系统代理自动接管** —— 启动时写入，停止或退出时还原；不支持的环境自动降级。
+- **系统代理自动接管** —— 启动时写入，停止或退出时还原；不支持的环境自动降级。损坏备份会持久化隔离，重启后也不会把错误状态捕获为新基线。
 - **界面与命令行同一份设置** —— 一处修改，另一处立即可见。
 - **Web 控制台** —— 默认运行 `vpn-cc` 启动后台 Web 服务并打开系统浏览器；前端资源编译期嵌入单一可执行文件，无需额外部署静态目录。
 
@@ -54,8 +54,8 @@ bin/   core/   config/.env   data/runtime/
 
 - **数据面**：应用 → 本地入口 `127.0.0.1:7890` → 代理核心 → 出口节点。
 - **控制面**：界面与命令行读写 `data/settings.json`，为核心生成运行配置到 `data/runtime/`；mihomo、sing-box 通过控制 API 热切换，xray 重启核心生效。
-- **系统代理**：macOS 用 `networksetup`，Linux 用 `gsettings`，Windows 写注册表；接管失败只记日志，不阻断核心运行。
-- **多实例保护**：核心会话与系统代理备份都带属主 PID，同一份数据目录只允许一个核心实例，不会互相抢占或误杀。
+- **系统代理**：macOS 用 `networksetup`，Linux 用 `gsettings`，Windows 写注册表；接管失败只记日志，不阻断核心运行。备份损坏后会保留隔离副本并拒绝自动接管/还原，需手动检查系统代理设置。
+- **多实例保护**：核心会话与系统代理备份都带属主 PID 与进程启动标识（旧备份缺少启动标识时仍可读取并恢复，但不视为活跃属主），同一份数据目录只允许一个核心实例；系统代理操作跨进程串行化，并按 PID、启动标识与 vpn-cc 进程身份校验属主，PID 被复用后不会阻止还原或误判为活跃属主，同时兼容同应用不同文件名/路径副本。
 
 ## 多核心
 
@@ -114,7 +114,7 @@ vpn-cc tui                # 仍可打开终端 TUI
 | 代理节点 | `/` 搜索、`Enter` 切换出口、`t` 测速、`a` 全部测速、`p` 协议、`o` 排序、`f` 状态、`c` 清除筛选 |
 | 连接监控 | `r` 刷新、`s` 启停核心 |
 | 订阅管理 | `←→` / `Enter` 切换代理模式与测速刷新周期（15 / 30 / 60 分钟）、`Enter` 编辑订阅地址或分流规则、`Ctrl+S` 保存规则、`r` 重新拉取订阅（未配置订阅时提示先导入）、`x` 重置默认规则 |
-| 核心管理 | `←→` 切换核心类型、`Enter` 编辑目录 / 端口、`s` 启停核心；「CDN 加速」中 `a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」中 `Enter` 下载未安装项（已安装时提示按 `u` 更新）、`u` 检查更新并按提示更新、`Esc` 取消下载 |
+| 核心管理 | `←→` 切换核心类型、`Enter` 编辑目录 / 端口、`s` 启停核心；「CDN 加速」中 `a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」中 `Enter` 下载未安装项（已安装时提示按 `u` 更新）、`u` 检查本地核心版本并按提示更新、`Esc` 取消下载 |
 
 窗口最小 72×22，过小时会提示放大；每个视图底部都有当前可用按键提示。
 
@@ -192,7 +192,7 @@ bin/                 预留目录
 | `CORE_MIRROR` | 自定义 CDN 镜像前缀（`,` 分隔），`direct` 仅直连 |
 | `CORE_MIRROR_MODE` | CDN 模式：`mixed` / `direct` / `mirror` |
 
-读取优先级：进程环境变量 > `config/.env` > 程序目录 `.env`（开发构建额外读取项目根 `.env`）；界面会热加载 `CORE_DIR` 与 `MIHOMO_PATH` 的 `.env` 变更。
+读取优先级：进程环境变量 > `config/.env` > 程序目录 `.env`（开发构建额外读取项目根 `.env`）；核心停止且非启动/停止过渡态时，界面会热加载 `CORE_DIR` 与 `MIHOMO_PATH` 的 `.env` 变更。
 
 默认值：监听端口 `7890`、代理模式 `全局`、测速刷新周期 `30 分钟`、CDN 模式 `混合探索`、内置 5 条镜像线路。
 
@@ -222,7 +222,7 @@ mv vpn-cc-0.2.2-macos-arm64 vpn-cc
 - 直接用带后缀的名字：功能相同（`--version` 仍显示 `vpn-cc 0.2.2`，界面与数据目录不变），差异有三：
   - `--help` 的 `Usage:` 行显示实际文件名，而非 `vpn-cc`；
   - Windows 的 `cli install` 按 exe 文件名注册命令，之后需输入完整文件名；
-  - Unix 的 `cli install` 仍生成 `vpn-cc` 命令，但 `cli remove` 暂不会移除该链接，需手动删除（如 `rm ~/.local/bin/vpn-cc`）。
+  - Unix 的 `cli install` 仍生成 `vpn-cc` 命令；`cli remove` 会撤销指向当前可执行文件的链接，不会删除其他文件。
 
 ### 从源码构建
 
@@ -233,17 +233,17 @@ bash scripts/build-web.sh        # 构建 Web UI → web/dist（PowerShell: .\sc
 cargo build --release
 bash scripts/package-mac.sh      # macOS  → dist/vpn-cc
 bash scripts/package-linux.sh    # Linux  → dist/vpn-cc
-scripts\package.ps1              # Windows → dist\vpn-cc.exe（scripts\package.cmd 等价）
+.\scripts\package.ps1            # Windows → dist\vpn-cc.exe
 ```
 
-打包脚本会先检测本项目正在运行的 vpn-cc / Web 后台服务并自动停止：Windows 优先调用 `web stop` / `stop`，Unix 发送 SIGTERM 并等待退出，超时后强制终止；若仍无法停止则中止打包。随后脚本自动执行 Web UI 构建（`web/dist`），再执行 `cargo build --release` 将前端资源嵌入可执行文件；最终发布物仍是单一文件，无需随包携带前端静态目录。开发 Web 界面时可分别运行：
+打包脚本会按真实可执行路径检测本项目正在运行的实例，包括 `dist/` 下使用自定义输出名的产物；仅停止仓库目录内的进程，通过符号链接或含空格的仓库路径也能识别。Unix 会在发送信号前记录目标 vpn-cc 进程及后代的身份（Linux 使用可执行路径与 `/proc/<pid>/stat` 启动时间，macOS 使用可执行路径与 `ps lstart` 启动时间），发送 SIGTERM 后及发送 SIGKILL 前重新收集后代并核对身份，只终止仍匹配同一实例的进程，不按进程组强杀，避免误伤共享进程组的管道进程；随后等待所有已跟踪进程退出并再次确认，无法确认退出时中止打包。Windows 优先调用 `web stop` / `stop`，超时后复核 `Get-Process` 的 `StartTime` 与 `Path` 并持有进程句柄，再执行 `taskkill /T /F`，缩小 PID 复用窗口。随后脚本自动执行 Web UI 构建（`web/dist`），再执行 `cargo build --release` 将前端资源嵌入可执行文件；最终发布物仍是单一文件，无需随包携带前端静态目录。产物先写入 `dist/` 临时文件，完成权限/签名处理后原子替换目标文件。`scripts\package.cmd` 是 `package.ps1` 的转发入口，具有相同行为。开发 Web 界面时可分别运行：
 
 ```bash
 cargo run -- __web-serve --web-port 7891   # 仅启动后端 API/SSE
 cd web && pnpm dev                          # Vite 开发服务器，代理 /api 到 7891
 ```
 
-打包脚本默认输出 `vpn-cc`（Windows 为 `vpn-cc.exe`）；也可传入输出名直接得到 Release 附件名（Windows 自动补 `.exe`）：
+打包脚本默认输出 `vpn-cc`（Windows 为 `vpn-cc.exe`）；也可传入输出名直接得到 Release 附件名（Windows 自动补 `.exe`）。输出名仅允许字母、数字、`.`、`_`、`+`、`-`，且首字符必须是字母或数字：
 
 ```bash
 bash scripts/package-mac.sh vpn-cc-0.2.2-macos-arm64
@@ -273,11 +273,21 @@ scripts\package.cmd vpn-cc-0.2.2-windows-x64
 - 退出即停：`q` 或 `Ctrl+C` 会停止核心并还原系统代理；核心由后台守护托管时退出界面不会停止核心，需 `vpn-cc stop`。
 - 后台守护运行期间修改模式 / 规则 / 订阅由守护进程自动重载核心，无需手动重启。
 - 切换核心类型、修改核心目录、修改监听端口前先停止核心；新端口在下次启动生效。
-- 规则代理依赖 Geo 数据，首次在后台自动下载；缺失时对应的 `GEOSITE` / `GEOIP` 规则临时不生效。
-- xray 无连接控制接口：切换节点与修改规则会重启核心；连接列表来自访问日志，默认保留最近 5 分钟（`vpn-cc config xray-conn-minutes` 可调 1–60 分钟），单连接流量未知显示为 —，累计流量与速率通过 Xray Stats API 统计。
+- Geo 数据位于 `data/runtime/`：mihomo 使用 `GeoSite.dat` 与 `Country.mmdb`，xray 使用 `geosite.dat` 与 `geoip.dat`（就绪项复制到 `data/runtime/xray-assets/`，单文件就绪时先启用对应规则再后台补齐缺失项）；sing-box 从已通过 `.ready` 校验的 `GeoSite.dat` 与 `geoip.dat` 解析生成 `data/runtime/singbox-rulesets/*.json` 本地 source 规则集，配置引用本地文件，不依赖远程 `.srs` / CDN。缺失或损坏时对应的 `GEOSITE` / `GEOIP` 规则临时不生效，仍可离线启动；自动准备会按当前核心类型补齐所需文件（mihomo 为 GeoSite + MMDB，xray/sing-box 为 GeoSite + GeoIP），后台准备不会直接重启核心，重启由持有动作锁的控制路径决定。
+- `vpn-cc geo install` 默认安装 `GeoSite.dat`、`Country.mmdb` 与 xray 所需的 `geoip.dat`，也可按 `geosite` / `mmdb` / `geoip` 分别安装。自动下载支持环境代理；摘要只取自官方 `api.github.com` 或用户显式设置的 `VPN_CC_GEO_SHA256_<FILE>` 固定可信摘要（如 `VPN_CC_GEO_SHA256_GEOIP_DAT`）。镜像仅用于下载数据，不作为摘要来源；所有线路仍必须通过 SHA-256 校验。
+- 手动放置 Geo 文件时，需同时创建同名 `.ready` 标记，内容为 `bytes=<文件字节数>` 与 `sha256=<官方摘要>` 两行；仅放置数据文件或只写 `bytes` 不会被视作就绪。
+- 订阅导入会校验协议必需字段、VMess / VLESS UUID 格式、YAML `network` 白名单与 WireGuard 密钥/地址字段；不合法节点记入 `skipped` 并跳过。存量保留名节点在生成配置时分配不与任何原始名称冲突的运行时 tag，规则可按该 tag 无歧义引用。
+- 订阅直连会固定已校验的 DNS 地址；域名订阅直连失败时不会自动走本地代理回退，以避免代理侧 DNS 重绑定绕过 SSRF 防护。公网 IP 字面量订阅仍可在直连失败后使用本地代理回退。
+- xray 无连接控制接口：切换节点与修改规则会重启核心；连接列表来自访问日志，默认保留最近 5 分钟（`vpn-cc config xray-conn-minutes` 可调 1–60 分钟），单连接流量未知显示为 —，累计流量与速率通过 Xray Stats API 统计。规则依赖的 Geo 数据缺失时会临时忽略对应规则并在后台准备，单项就绪时先启用该项，补齐后需重启核心。
+- sing-box 1.14 及以上会通过 `evaluate` / `respond` 串联同一分组内的全部国内或国外 DNS 上游，首个有效响应生效；1.12/1.13 受上游配置能力限制，仅使用每组首个上游。
 - 同一数据目录同时只允许一个核心实例运行。
 - 界面与命令行共用 `data/settings.json`，另一进程修改后界面会自动重载设置。
 - 系统代理接管失败（如 Linux 非 GNOME 桌面、macOS 无修改网络服务权限）只记录日志，不阻断代理运行；可手动把系统代理指向本地监听端口。
+- 系统代理备份损坏时，程序会保留 `data/system-proxy-backup.json.corrupt-*` 隔离副本，并在 `data/system-proxy-backup.json` 写入持久化隔离状态；重启后仍拒绝捕获新基线。确认系统代理已手动恢复后，删除该隔离状态文件再重新启用。Windows 注册表删除遇到访问拒绝或锁定会返回错误并保留备份，需解决权限问题后重试还原。
+- 系统代理备份会记录属主进程启动标识，PID 被其他 vpn-cc 实例复用后旧备份不会被误判为活跃属主，也不会阻止还原；早期不含启动标识的旧备份仅在属主已退出或无法识别为受管进程时按非活跃处理，若仍为活跃受管进程则拒绝抢占。
+- `no-resolve` 在 Mihomo 中按规则生效；sing-box 通过顺序 `resolve` 动作兼容；Xray 不支持逐规则表达，启动时会明确告警并按 `IPIfNonMatch` 的全局解析语义运行。
+- `vpn-cc geo install` 会校验现有文件是否属于本次官方发布；缺失或摘要不一致的文件会重新下载，避免混用不同 release。后台自动准备在已有文件全部就绪时仍保持离线可用。
+- 系统代理备份会校验版本与平台快照结构；Windows 早期缺少可选注册表值键的备份按缺失值兼容还原，其他残缺或畸形备份可能被隔离为 `.corrupt-*`，需手动确认系统代理状态后再清理隔离记录。
 - Windows 执行 `cli install` 后需重开终端；移动或删除可执行文件后要重新注册。
 - macOS 提示文件已损坏或被隔离：`xattr -d com.apple.quarantine dist/vpn-cc`。
 

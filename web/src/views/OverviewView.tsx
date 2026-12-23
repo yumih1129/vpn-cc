@@ -310,6 +310,11 @@ export function OverviewView({
                 {status.geo.ready ? '已就绪' : '缺失'}
               </Badge>
             </div>
+            <div className="flex flex-wrap gap-1.5">
+              <Badge variant={status.geo.geosite ? 'success' : 'warning'}>GeoSite</Badge>
+              <Badge variant={status.geo.mmdb ? 'success' : 'warning'}>MMDB</Badge>
+              <Badge variant={(status.geo.geoip ?? false) ? 'success' : 'warning'}>geoip.dat</Badge>
+            </div>
             <Separator />
             <div className="space-y-1.5">
               <div className="flex items-center gap-1.5 text-muted-foreground">
@@ -330,7 +335,7 @@ export function OverviewView({
             <div className="space-y-1.5">
               <div className="text-muted-foreground">日志文件</div>
               <div className="break-all font-mono text-foreground">
-                {status.daemon?.logPath ?? 'data/logs/web.log'}
+                {status.web?.logPath ?? status.daemon?.logPath ?? 'data/logs/web.log'}
               </div>
             </div>
             {status.core.systemProxy.stale && (

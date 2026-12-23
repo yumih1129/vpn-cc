@@ -1,11 +1,13 @@
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::config::ProxyMode;
-use crate::core::{geo, CoreKind, CoreOptions, CoreState, MihomoCore};
+use crate::core::{geo, CoreEvent, CoreKind, CoreOptions, CoreState, MihomoCore};
 use crate::daemon;
 use crate::error::{AppError, AppResult};
 use crate::install::MirrorMode;
@@ -112,7 +114,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: CliCommand,
     },
-    /// Geo 数据（GeoSite.dat / Country.mmdb）管理
+    /// Geo 数据（GeoSite.dat / Country.mmdb / geoip.dat）管理
     Geo {
         #[command(subcommand)]
         cmd: GeoCommand,
@@ -306,21 +308,20 @@ fn geo_files(values: &[String]) -> AppResult<Vec<&'static str>> {
     Ok(files)
 }
 
-fn local_proxy_port(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> Option<u16> {
-    core.is_running()
-        .then(|| lock_store(store).settings().mixed_port)
+fn local_proxy_port(core: &Arc<MihomoCore>, _store: &Arc<Mutex<Store>>) -> Option<u16> {
+    core.is_running().then(|| core.status().mixed_port)
 }
 
 async fn ensure_geo_after_start(
     core: &Arc<MihomoCore>,
-    store: &Arc<Mutex<Store>>,
+    _store: &Arc<Mutex<Store>>,
 ) -> AppResult<()> {
     let runtime_dir = paths::runtime_dir();
-    if geo::is_ready(&runtime_dir) {
+    if geo::is_ready_for(&runtime_dir, core.core_kind()) {
         return Ok(());
     }
     println!("[geo] Geo 数据缺失，开始下载…");
-    let downloaded = geo::ensure_downloaded(&runtime_dir, core.clone())
+    geo::ensure_downloaded(&runtime_dir, core.clone())
         .await
         .map_err(|error| {
             AppError::bad_gateway(format!(
@@ -328,22 +329,126 @@ async fn ensure_geo_after_start(
                 error.message
             ))
         })?;
-    if !downloaded {
-        return Ok(());
-    }
-    let rule = {
-        let guard = lock_store(store);
-        guard.settings().proxy_mode == ProxyMode::Rule
-    };
+    let rule = core.status().proxy_mode == ProxyMode::Rule;
     if rule && core.status().state == CoreState::Running {
-        match core.restart().await {
-            Ok(()) => println!("[geo] Geo 数据已就绪，核心已重启，GEOSITE / GEOIP 规则生效"),
-            Err(error) => eprintln!("[geo] Geo 数据已就绪，重启核心失败：{}", error.message),
-        }
+        core.restart().await.map_err(|error| {
+            AppError::bad_gateway(format!(
+                "Geo 数据已就绪，但重启核心失败：{}；请重启核心使 GEOSITE / GEOIP 规则生效",
+                error.message
+            ))
+        })?;
+        println!("[geo] Geo 数据已就绪，核心已重启，GEOSITE / GEOIP 规则生效");
     } else {
         println!("[geo] Geo 数据已就绪");
     }
     Ok(())
+}
+
+async fn save_cli_subscription(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+    url: &str,
+    json: bool,
+    refresh: bool,
+) -> AppResult<()> {
+    let result = fetch_subscription(url, local_proxy_port(core, store)).await?;
+    {
+        let mut store = lock_store(store);
+        store.set_subscription(url, &result)?;
+    }
+    let restart_error = core.restart().await.err();
+    let geo_error = match ensure_geo_after_start(core, store).await {
+        Ok(()) => None,
+        Err(error) => {
+            let warning = error.message;
+            eprintln!("[geo] {warning}");
+            Some(warning)
+        }
+    };
+    let restart_warning =
+        restart_error.map(|error| format!("订阅已保存，但重启核心失败：{}", error.message));
+    let mut warnings: Vec<String> = restart_warning.iter().cloned().collect();
+    warnings.extend(geo_error.iter().cloned());
+    let failed = !warnings.is_empty();
+    if json {
+        print_json(&json!({
+            "ok": !failed,
+            "saved": true,
+            "refreshed": refresh,
+            "imported": result.proxies.len(),
+            "skipped": result.skipped.len(),
+            "sourceType": result.source_type,
+            "restartFailed": restart_warning.is_some(),
+            "warning": warnings.first(),
+            "warnings": warnings,
+        }));
+    } else {
+        if refresh {
+            println!(
+                "订阅刷新完成：{} 个节点，跳过 {} 个",
+                result.proxies.len(),
+                result.skipped.len()
+            );
+        } else {
+            println!(
+                "订阅已导入：新增 {} 个节点，跳过 {} 个（来源：{}）",
+                result.proxies.len(),
+                result.skipped.len(),
+                result.source_type
+            );
+        }
+        for warning in &warnings {
+            println!("警告：{warning}");
+        }
+    }
+    if let Some(error) = subscription_failure(&warnings) {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn subscription_failure(warnings: &[String]) -> Option<AppError> {
+    warnings
+        .first()
+        .map(|warning| AppError::internal(warning.clone()))
+}
+
+fn stop_report(core: &MihomoCore, daemon_hosted: bool) -> (String, bool, Option<String>) {
+    let status = core.status();
+    stopped_report(
+        &status.last_error,
+        status.system_proxy.enabled,
+        daemon_hosted,
+    )
+}
+
+fn stopped_report(
+    last_error: &str,
+    proxy_enabled: bool,
+    daemon_hosted: bool,
+) -> (String, bool, Option<String>) {
+    let proxy_failed = proxy_enabled
+        || last_error.contains("系统代理还原失败")
+        || last_error.contains("系统代理未能确认已还原");
+    let warning = proxy_failed.then(|| {
+        if last_error.is_empty() {
+            "系统代理未能确认已还原，请手动检查系统代理设置".to_string()
+        } else {
+            last_error.to_string()
+        }
+    });
+    let message = if let Some(warning) = &warning {
+        format!("核心已停止，但系统代理还原失败：{warning}")
+    } else if daemon_hosted {
+        "后台服务已停止，系统代理已还原为原设置".to_string()
+    } else {
+        "核心已停止，系统代理已还原为原设置".to_string()
+    };
+    (message, !proxy_failed, warning)
+}
+
+pub(crate) fn requeue_control_request_if_empty(path: &std::path::Path, owner: u32) {
+    let _ = daemon::write_request_if_absent(path, owner);
 }
 
 pub(crate) async fn shutdown_signal() {
@@ -374,31 +479,47 @@ async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> A
     let geo = ensure_geo_after_start(core, store);
     tokio::pin!(geo);
     let mut geo_pending = true;
+    let mut reload: Pin<Box<dyn Future<Output = AppResult<()>>>> = Box::pin(async { Ok(()) });
+    let mut reload_pending = false;
     loop {
         tokio::select! {
-            _ = &mut stop => return Ok(()),
+            _ = &mut stop => {
+                if reload_pending {
+                    let _ = reload.as_mut().await;
+                }
+                return Ok(());
+            }
             result = &mut geo, if geo_pending => {
                 geo_pending = false;
                 if let Err(error) = result {
                     eprintln!("[geo] {}", error.message);
-                    let _ = core.stop().await;
-                    return Err(error);
+                }
+            }
+            result = &mut reload, if reload_pending => {
+                reload_pending = false;
+                if let Err(error) = result {
+                    eprintln!("[core] 重载失败：{}", error.message);
+                    if error.code == 409 {
+                        requeue_control_request_if_empty(&paths::reload_request_path(), owner);
+                    }
                 }
             }
             _ = tokio::time::sleep(daemon::CONTROL_POLL) => {
-                if daemon::take_request(&paths::stop_request_path(), owner) {
+                if daemon::take_request(&paths::stop_request_path(), owner).is_some() {
+                    if reload_pending {
+                        let _ = reload.as_mut().await;
+                    }
                     return Ok(());
                 }
-                if daemon::take_request(&paths::reload_request_path(), owner) {
-                    let reload = lock_store(store).reload().map_err(|error| error.message);
-                    match reload {
-                        Ok(()) => {
-                            if let Err(error) = core.restart().await {
-                                eprintln!("[core] 重载失败：{}", error.message);
-                            }
-                        }
-                        Err(message) => eprintln!("[core] 重新读取设置失败：{message}"),
-                    }
+                if !reload_pending
+                    && daemon::take_request(&paths::reload_request_path(), owner).is_some()
+                {
+                    let reload_core = core.clone();
+                    let reload_store = store.clone();
+                    reload = Box::pin(async move {
+                        crate::service::reload_and_restart(&reload_core, &reload_store).await
+                    });
+                    reload_pending = true;
                 }
             }
         }
@@ -414,23 +535,39 @@ async fn serve_daemon(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppRes
         started_at: crate::store::now_iso(),
         core_pid: None,
         log_path: paths::daemon_log_path().display().to_string(),
+        process_start: crate::daemon::process_start_key(owner),
     };
     daemon::write_info(&info_path, &base)?;
     let outcome = async {
         core.set_host_mode(crate::core::HOST_MODE_DAEMON);
+        let install_guard = acquire_core_install_guard("启动核心")?;
         core.start().await?;
+        drop(install_guard);
         let started = daemon::DaemonInfo {
             core_pid: core.status().pid,
             ..base.clone()
         };
-        daemon::write_info(&info_path, &started)?;
+        if let Err(error) = daemon::write_info(&info_path, &started) {
+            if let Err(stop_error) = core.stop().await {
+                let cleanup = match core.shutdown().await {
+                    Ok(()) => "已重试清理".to_string(),
+                    Err(shutdown_error) => format!("重试清理失败：{}", shutdown_error.message),
+                };
+                return Err(AppError::internal(format!(
+                    "写入守护进程信息失败：{}；核心停止失败：{}；{}",
+                    error.message, stop_error.message, cleanup
+                )));
+            }
+            return Err(AppError::internal(format!(
+                "写入守护进程信息失败：{}；核心已停止并还原系统代理",
+                error.message
+            )));
+        }
         serve_control(core.clone(), store, owner).await;
         core.stop().await
     }
     .await;
     daemon::clear_info(&info_path, owner);
-    daemon::clear_request(&paths::stop_request_path());
-    daemon::clear_request(&paths::reload_request_path());
     drop(lock);
     outcome
 }
@@ -441,45 +578,80 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
     let geo = ensure_geo_after_start(&core, &store);
     tokio::pin!(geo);
     let mut geo_pending = true;
+    let mut core_events = core.subscribe();
+    let mut last_core_pid = core.status().pid;
+    let mut reload: Pin<Box<dyn Future<Output = AppResult<()>>>> = Box::pin(async { Ok(()) });
+    let mut reload_pending = false;
+    daemon::sync_core_pid(&paths::daemon_path(), core.status().pid);
     loop {
         tokio::select! {
-            _ = &mut shutdown => return,
+            _ = &mut shutdown => {
+                if reload_pending {
+                    let _ = reload.as_mut().await;
+                }
+                return;
+            }
+            event = core_events.recv() => {
+                match event {
+                    Ok(CoreEvent::Status(status)) => {
+                        if status.pid != last_core_pid {
+                            last_core_pid = status.pid;
+                            daemon::sync_core_pid(&paths::daemon_path(), core.status().pid);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if core.status().pid != last_core_pid {
+                            last_core_pid = core.status().pid;
+                            daemon::sync_core_pid(&paths::daemon_path(), core.status().pid);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                    Ok(_) => {}
+                }
+            }
             result = &mut geo, if geo_pending => {
                 geo_pending = false;
                 match result {
-                    Ok(()) => sync_daemon_core_pid(&core),
+                    Ok(()) => {
+                        let _ = daemon::sync_core_pid(&paths::daemon_path(), core.status().pid);
+                    }
                     Err(error) => eprintln!("[daemon] Geo 数据准备失败：{}", error.message),
                 }
             }
+            result = &mut reload, if reload_pending => {
+                reload_pending = false;
+                match result {
+                    Ok(()) => {
+                        let _ = daemon::sync_core_pid(&paths::daemon_path(), core.status().pid);
+                    }
+                    Err(error) => {
+                        eprintln!("[daemon] 重载失败：{}", error.message);
+                        if error.code == 409 {
+                            requeue_control_request_if_empty(&paths::reload_request_path(), owner);
+                        }
+                    }
+                }
+            }
             _ = tokio::time::sleep(daemon::CONTROL_POLL) => {
-                if daemon::take_request(&paths::stop_request_path(), owner) {
+                if daemon::take_request(&paths::stop_request_path(), owner).is_some() {
+                    if reload_pending {
+                        let _ = reload.as_mut().await;
+                    }
                     return;
                 }
-                if daemon::take_request(&paths::reload_request_path(), owner) {
-                    let reload = lock_store(&store).reload().map_err(|error| error.message);
-                    match reload {
-                        Ok(()) => match core.restart().await {
-                            Ok(()) => sync_daemon_core_pid(&core),
-                            Err(error) => eprintln!("[daemon] 重载失败：{}", error.message),
-                        },
-                        Err(message) => eprintln!("[daemon] 重新读取设置失败：{message}"),
-                    }
+                if !reload_pending
+                    && daemon::take_request(&paths::reload_request_path(), owner).is_some()
+                {
+                    let reload_core = core.clone();
+                    let reload_store = store.clone();
+                    reload = Box::pin(async move {
+                        crate::service::reload_and_restart(&reload_core, &reload_store).await
+                    });
+                    reload_pending = true;
                 }
             }
         }
     }
-}
-
-fn sync_daemon_core_pid(core: &MihomoCore) {
-    let path = paths::daemon_path();
-    let Some(mut info) = daemon::read_info(&path) else {
-        return;
-    };
-    if info.pid != std::process::id() {
-        return;
-    }
-    info.core_pid = core.status().pid;
-    let _ = daemon::write_info(&path, &info);
 }
 
 fn report_web_start(
@@ -520,24 +692,26 @@ fn report_web_start(
     Ok(())
 }
 
-async fn start_web_command(
-    store: &Arc<Mutex<Store>>,
-    web_port: Option<u16>,
-    no_open: bool,
-    core_path: &Option<PathBuf>,
-    data_dir: &Option<PathBuf>,
-    json: bool,
-) -> AppResult<()> {
-    if let Some(info) = crate::web::launch::live_info() {
-        let open_url = info.open_url();
-        let opened = if no_open {
-            false
-        } else {
-            crate::web::launch::open_browser(&open_url).await
-        };
-        return report_web_start(info, true, no_open, opened, json);
+fn command_web_port(command: &Option<Command>) -> Option<u16> {
+    match command {
+        Some(Command::Web {
+            cmd: None,
+            web_port,
+            ..
+        })
+        | Some(Command::ServeWeb { web_port }) => {
+            Some(web_port.unwrap_or_else(paths::default_web_port))
+        }
+        None => Some(paths::default_web_port()),
+        _ => Some(
+            crate::web::launch::live_info()
+                .map(|info| info.port)
+                .unwrap_or_else(paths::default_web_port),
+        ),
     }
-    let port = web_port.unwrap_or_else(paths::default_web_port);
+}
+
+fn validate_web_port(store: &Arc<Mutex<Store>>, port: u16) -> AppResult<()> {
     crate::config::validate_port(port as u32, "Web 端口")?;
     let mixed_port = {
         let guard = lock_store(store);
@@ -553,23 +727,43 @@ async fn start_web_command(
             "Web 端口 {port} 与核心控制端口相同，请使用 --web-port 指定其他端口"
         )));
     }
-    let absolute_path = |path: &std::path::Path| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
+    Ok(())
+}
+
+async fn start_web_command(
+    store: &Arc<Mutex<Store>>,
+    web_port: Option<u16>,
+    no_open: bool,
+    core_path: &Option<PathBuf>,
+    data_dir: &Option<PathBuf>,
+    json: bool,
+) -> AppResult<()> {
+    if let Some(info) = crate::web::launch::live_info() {
+        if web_port.is_some_and(|requested| requested != info.port) {
+            return Err(AppError::conflict(format!(
+                "已有 Web 服务运行在端口 {}（请求端口 {}）；继续使用现有端口，或先执行 vpn-cc web stop",
+                info.port,
+                web_port.unwrap_or(info.port)
+            )));
         }
-    };
+        let open_url = info.open_url();
+        let opened = if no_open {
+            false
+        } else {
+            crate::web::launch::open_browser(&open_url).await
+        };
+        return report_web_start(info, true, no_open, opened, json);
+    }
+    let port = web_port.unwrap_or_else(paths::default_web_port);
+    validate_web_port(store, port)?;
     let mut base_args: Vec<String> = Vec::new();
     if let Some(path) = core_path {
         base_args.push("--core-path".to_string());
-        base_args.push(absolute_path(path).display().to_string());
+        base_args.push(absolute_child_path(path).display().to_string());
     }
     if let Some(dir) = data_dir {
         base_args.push("--data-dir".to_string());
-        base_args.push(absolute_path(dir).display().to_string());
+        base_args.push(absolute_child_path(dir).display().to_string());
     }
     let log_path = paths::web_log_path();
     let outcome = crate::web::launch::launch(port, &base_args, &log_path).await?;
@@ -635,7 +829,7 @@ async fn web_stop(json: bool) -> AppResult<()> {
 
 async fn start_background(
     core: &Arc<MihomoCore>,
-    store: &Arc<Mutex<Store>>,
+    _store: &Arc<Mutex<Store>>,
     core_path: &Option<PathBuf>,
     json: bool,
 ) -> AppResult<()> {
@@ -681,15 +875,12 @@ async fn start_background(
         }
         return Ok(());
     }
-    let mut extra_args: Vec<String> = Vec::new();
-    if let Some(path) = core_path {
-        extra_args.push("--core-path".to_string());
-        extra_args.push(path.display().to_string());
-    }
+    let extra_args = daemon_extra_args(core_path);
     let log_path = paths::daemon_log_path();
     let child = daemon::spawn_detached(&extra_args, &log_path)?;
+    let child_identity = daemon::process_start_key(child);
     let ready = daemon::wait_ready(&paths::daemon_path(), child, daemon::START_TIMEOUT).await;
-    let port = { lock_store(store).settings().mixed_port };
+    let port = core.status().mixed_port;
     let address = format!("127.0.0.1:{port}");
     match ready {
         Some(info) => {
@@ -716,12 +907,91 @@ async fn start_background(
             }
             Ok(())
         }
-        None => Err(AppError::internal(format!(
-            "后台守护进程在 {} 秒内未就绪，请查看日志：{}",
-            daemon::START_TIMEOUT.as_secs(),
-            log_path.display()
-        ))),
+        None => {
+            let mut stopped = !crate::system_proxy::process_is_running(child);
+            if !stopped {
+                if let Some(expected) = child_identity.as_deref() {
+                    if daemon::process_start_key(child).as_deref() == Some(expected) {
+                        crate::system_proxy::terminate_process_tree_if_matches(
+                            child,
+                            Some(expected),
+                        );
+                        stopped = daemon::wait_exit(child, std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
+            if stopped {
+                if let Some(info) = daemon::read_info(&paths::daemon_path()) {
+                    let identity_ok = child_identity.as_deref().is_none_or(|expected| {
+                        info.process_start.as_deref().is_none_or(str::is_empty)
+                            || info.process_start.as_deref() == Some(expected)
+                    });
+                    if info.pid == child && identity_ok {
+                        daemon::clear_info(&paths::daemon_path(), child);
+                    }
+                }
+            }
+            if !stopped {
+                return Err(AppError::internal(format!(
+                    "后台守护进程在 {} 秒内未就绪且未能确认停止（PID {child}），请查看日志：{}",
+                    daemon::START_TIMEOUT.as_secs(),
+                    log_path.display()
+                )));
+            }
+            Err(AppError::internal(format!(
+                "后台守护进程在 {} 秒内未就绪，请查看日志：{}",
+                daemon::START_TIMEOUT.as_secs(),
+                log_path.display()
+            )))
+        }
     }
+}
+
+fn absolute_child_path(path: &std::path::Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    })
+}
+
+fn daemon_extra_args(core_path: &Option<PathBuf>) -> Vec<String> {
+    let mut extra_args: Vec<String> = Vec::new();
+    if let Some(path) = core_path {
+        extra_args.push("--core-path".to_string());
+        extra_args.push(absolute_child_path(path).display().to_string());
+    }
+    extra_args
+}
+
+fn command_install_lock(parent_held: bool) -> AppResult<crate::install::InstallLock> {
+    if parent_held {
+        crate::install::adopt_core_install_lock_from_parent()
+    } else {
+        crate::install::acquire_core_install_lock()
+    }
+}
+
+fn acquire_core_install_guard(action: &str) -> AppResult<crate::install::InstallLock> {
+    crate::install::acquire_core_install_lock()
+        .map_err(|error| core_install_lock_error(action, error))
+}
+
+fn core_install_lock_error(action: &str, error: AppError) -> AppError {
+    if error.code == 409 {
+        core_install_busy_error(action)
+    } else {
+        error
+    }
+}
+
+fn core_install_busy_error(action: &str) -> AppError {
+    AppError::conflict(format!(
+        "核心正在安装或更新，请等待下载任务完成后再{action}"
+    ))
 }
 
 fn install_kinds(values: &[String]) -> AppResult<Vec<CoreKind>> {
@@ -749,14 +1019,15 @@ fn install_kinds(values: &[String]) -> AppResult<Vec<CoreKind>> {
 }
 
 fn rule_mode_hint(store: &Arc<Mutex<Store>>) -> Option<String> {
-    let is_rule = {
+    let kind = {
         let guard = lock_store(store);
-        guard.settings().proxy_mode == ProxyMode::Rule
+        let settings = guard.settings();
+        if settings.proxy_mode != ProxyMode::Rule {
+            return None;
+        }
+        settings.core_type
     };
-    if !is_rule {
-        return None;
-    }
-    geo::install_hint(&paths::runtime_dir())
+    geo::install_hint_for(&paths::runtime_dir(), kind)
 }
 
 fn config_summary(store: &Arc<Mutex<Store>>) -> Value {
@@ -814,10 +1085,12 @@ fn core_target(core: &MihomoCore, override_path: Option<&PathBuf>) -> (PathBuf, 
     if let Ok(path) = core.resolve_core_path() {
         return (path, true);
     }
-    if let Some(path) = override_path {
-        return (path.clone(), false);
-    }
     let kind = core.core_kind();
+    if kind == CoreKind::Mihomo {
+        if let Some(path) = override_path {
+            return (path.clone(), false);
+        }
+    }
     let fallback = paths::core_candidates(kind)
         .into_iter()
         .next()
@@ -841,9 +1114,6 @@ pub async fn run(cli: Cli) -> AppResult<()> {
     if let Some(warning) = lock_store(&store).take_warning() {
         eprintln!("[vpn-cc] {warning}");
     }
-    if let Some(port) = cli.port {
-        lock_store(&store).set_mixed_port(port)?;
-    }
     let core = MihomoCore::new(
         store.clone(),
         CoreOptions {
@@ -851,6 +1121,14 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             controller_port: paths::default_controller_port(),
         },
     );
+    if let Some(port) = cli.port {
+        crate::service::ControlService::validate_proxy_port(
+            port,
+            command_web_port(&cli.command),
+            core.status().state,
+        )?;
+        lock_store(&store).set_mixed_port(port)?;
+    }
     core.initialize().await;
     if report.initialized {
         core.add_log(
@@ -859,6 +1137,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
         );
     }
     let json = cli.json;
+    let command_web_port = command_web_port(&cli.command);
 
     let default_command = Command::Web {
         cmd: None,
@@ -887,7 +1166,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
         },
         Command::ServeWeb { web_port } => {
             let port = web_port.unwrap_or_else(paths::default_web_port);
-            crate::config::validate_port(port as u32, "Web 端口")?;
+            validate_web_port(&store, port)?;
             core.set_host_mode(crate::core::HOST_MODE_WEB);
             crate::web::run_web_server(core, store, port).await
         }
@@ -897,7 +1176,9 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 return start_background(&core, &store, &cli.core_path, json).await;
             }
             core.set_host_mode(crate::core::HOST_MODE_START);
+            let install_guard = acquire_core_install_guard("启动核心")?;
             core.start().await?;
+            drop(install_guard);
             let status = core.status();
             let pid = status.pid;
             println!(
@@ -911,32 +1192,96 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 println!("提示：{hint}");
             }
             wait_foreground(&core, &store).await?;
-            core.stop().await?;
+            if let Err(error) = core.stop().await {
+                if core.status().state == CoreState::Stopped {
+                    let (message, proxy_restored, _) = stop_report(&core, false);
+                    let message = if proxy_restored {
+                        format!("核心已停止，但停止过程失败：{}", error.message)
+                    } else {
+                        message
+                    };
+                    if json {
+                        print_json(&json!({
+                            "ok": false,
+                            "state": "stopped",
+                            "proxyAddress": status.proxy_address,
+                            "pid": pid,
+                            "proxyRestored": proxy_restored,
+                            "warning": error.message,
+                            "message": message,
+                        }));
+                    } else {
+                        println!("{message}");
+                    }
+                }
+                return Err(error);
+            }
+            let (message, proxy_restored, warning) = stop_report(&core, false);
             if json {
                 print_json(&json!({
-                    "ok": true,
+                    "ok": proxy_restored,
                     "state": "stopped",
                     "proxyAddress": status.proxy_address,
                     "pid": pid,
+                    "proxyRestored": proxy_restored,
+                    "warning": warning,
+                    "message": message,
                 }));
             } else {
-                println!("已停止核心，系统代理已还原");
+                println!("{message}");
+            }
+            if !proxy_restored {
+                return Err(AppError::internal(warning.unwrap_or(message)));
             }
             Ok(())
         }
         Command::Serve => serve_daemon(core, store).await,
         Command::Stop => {
-            core.stop().await?;
+            let daemon_hosted = core.hosted_by_daemon();
+            if let Err(error) = core.stop().await {
+                let status = core.status();
+                if status.state == CoreState::Stopped {
+                    let (message, proxy_restored, _) = stop_report(&core, daemon_hosted);
+                    let message = if proxy_restored {
+                        format!("核心已停止，但停止过程失败：{}", error.message)
+                    } else {
+                        message
+                    };
+                    if json {
+                        print_json(&json!({
+                            "ok": false,
+                            "state": "stopped",
+                            "proxyRestored": proxy_restored,
+                            "warning": error.message,
+                            "message": message,
+                        }));
+                    } else {
+                        println!("{message}");
+                    }
+                }
+                return Err(error);
+            }
+            let (message, proxy_restored, warning) = stop_report(&core, daemon_hosted);
             if json {
-                print_json(&json!({"ok": true, "state": "stopped"}));
+                print_json(&json!({
+                    "ok": proxy_restored,
+                    "state": "stopped",
+                    "proxyRestored": proxy_restored,
+                    "warning": warning,
+                    "message": message,
+                }));
             } else {
-                println!("本地代理已停止，系统代理已还原为原设置");
+                println!("{message}");
+            }
+            if !proxy_restored {
+                return Err(AppError::internal(warning.unwrap_or(message)));
             }
             Ok(())
         }
         Command::Status => {
             let status = core.status();
-            let daemon = daemon::live_info(&paths::daemon_path());
+            let daemon =
+                daemon::live_info(&paths::daemon_path()).filter(|_| core.hosted_by_daemon());
             let run_mode = if daemon.is_some() {
                 "daemon"
             } else if status.running {
@@ -950,9 +1295,18 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 store.summary()
             };
             let kind = core.core_kind();
-            let expected = paths::core_dir().join(kind.file_name());
+            let (expected, found) = core_target(&core, cli.core_path.as_ref());
+            let version = if status.running && !status.version.is_empty() {
+                status.version.clone()
+            } else if found {
+                crate::core::probe_version(kind, &expected)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let geo_status = geo::status(&paths::runtime_dir());
-            let hint = geo::install_hint(&paths::runtime_dir());
+            let hint = geo::install_hint_for(&paths::runtime_dir(), kind);
             if json {
                 print_json(&json!({
                     "core": {
@@ -963,7 +1317,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "dir": paths::core_dir().display().to_string(),
                         "path": expected.display().to_string(),
                         "fileFound": expected.is_file(),
-                        "version": status.version,
+                        "version": version,
                         "lastError": status.last_error,
                     },
                     "proxy": {
@@ -975,6 +1329,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "dir": paths::runtime_dir().display().to_string(),
                         "geosite": geo_status.geosite,
                         "mmdb": geo_status.mmdb,
+                        "geoip": geo_status.geoip,
                         "hint": hint,
                     },
                     "systemProxy": { "enabled": status.system_proxy.enabled },
@@ -1001,10 +1356,13 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     .map(|pid| pid.to_string())
                     .unwrap_or_else(|| "—".to_string())
             );
-            let run_mode_text = match &daemon {
-                Some(info) => format!("后台守护（PID {}，日志文件 {}）", info.pid, info.log_path),
-                None if status.running => "前台运行".to_string(),
-                None => "未运行".to_string(),
+            let run_mode_text = match run_mode {
+                "daemon" => daemon.as_ref().map_or_else(
+                    || "后台守护".to_string(),
+                    |info| format!("后台守护（PID {}，日志文件 {}）", info.pid, info.log_path),
+                ),
+                "foreground" => "前台运行".to_string(),
+                _ => "未运行".to_string(),
             };
             println!("运行方式：{run_mode_text}");
             println!("本地代理地址：{}", status.proxy_address);
@@ -1022,13 +1380,14 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             );
             println!("代理模式：{}", status.proxy_mode.label());
             println!(
-                "Geo 数据：GeoSite.dat {}，Country.mmdb {}（{}）",
+                "Geo 数据：GeoSite.dat {}，Country.mmdb {}，geoip.dat {}（{}）",
                 if geo_status.geosite {
                     "就绪"
                 } else {
                     "缺失"
                 },
                 if geo_status.mmdb { "就绪" } else { "缺失" },
+                if geo_status.geoip { "就绪" } else { "缺失" },
                 paths::runtime_dir().display()
             );
             if let Some(hint) = hint {
@@ -1036,10 +1395,10 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             }
             println!(
                 "核心版本：{}",
-                if status.version.is_empty() {
+                if version.is_empty() {
                     "未知"
                 } else {
-                    status.version.as_str()
+                    version.as_str()
                 }
             );
             println!(
@@ -1212,7 +1571,9 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     let parsed = ProxyMode::parse(&mode)?;
                     core.set_mode(parsed).await?;
                     if parsed == ProxyMode::Rule {
-                        if let Some(hint) = geo::install_hint(&paths::runtime_dir()) {
+                        if let Some(hint) =
+                            geo::install_hint_for(&paths::runtime_dir(), core.core_kind())
+                        {
                             println!("提示：{hint}");
                         }
                     }
@@ -1245,6 +1606,11 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     Ok(())
                 }
                 Some(port) => {
+                    crate::service::ControlService::validate_proxy_port(
+                        port,
+                        command_web_port,
+                        core.status().state,
+                    )?;
                     lock_store(&store).set_mixed_port(port)?;
                     if json {
                         print_json(&json!({
@@ -1408,29 +1774,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
         },
         Command::Subscription { cmd } => match cmd {
             SubscriptionCommand::Import { url } => {
-                let result = fetch_subscription(&url, local_proxy_port(&core, &store)).await?;
-                {
-                    let mut store = lock_store(&store);
-                    store.set_subscription(&url, &result)?;
-                }
-                core.restart().await?;
-                ensure_geo_after_start(&core, &store).await?;
-                if json {
-                    print_json(&json!({
-                        "ok": true,
-                        "imported": result.proxies.len(),
-                        "skipped": result.skipped.len(),
-                        "sourceType": result.source_type,
-                    }));
-                } else {
-                    println!(
-                        "订阅已导入：新增 {} 个节点，跳过 {} 个（来源：{}）",
-                        result.proxies.len(),
-                        result.skipped.len(),
-                        result.source_type
-                    );
-                }
-                Ok(())
+                save_cli_subscription(&core, &store, &url, json, false).await
             }
             SubscriptionCommand::Refresh => {
                 let saved = {
@@ -1442,27 +1786,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "尚未保存订阅地址；请先执行 vpn-cc subscription import <url>",
                     ));
                 }
-                let result = fetch_subscription(&saved, local_proxy_port(&core, &store)).await?;
-                {
-                    let mut store = lock_store(&store);
-                    store.set_subscription(&saved, &result)?;
-                }
-                core.restart().await?;
-                ensure_geo_after_start(&core, &store).await?;
-                if json {
-                    print_json(&json!({
-                        "ok": true,
-                        "imported": result.proxies.len(),
-                        "skipped": result.skipped.len(),
-                    }));
-                } else {
-                    println!(
-                        "订阅刷新完成：{} 个节点，跳过 {} 个",
-                        result.proxies.len(),
-                        result.skipped.len()
-                    );
-                }
-                Ok(())
+                save_cli_subscription(&core, &store, &saved, json, true).await
             }
             SubscriptionCommand::Show => {
                 let (summary, nodes) = {
@@ -1650,10 +1974,22 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             CoreCommand::Install { kinds, force } => {
                 let selected = install_kinds(&kinds)?;
                 let total = selected.len();
+                let status = core.status();
+                for kind in &selected {
+                    if core.core_kind() == *kind
+                        && (status.busy || status.state != CoreState::Stopped)
+                    {
+                        return Err(AppError::conflict(
+                            "请先停止当前核心，再安装、更新或重装该核心",
+                        ));
+                    }
+                }
+                let _install_lock =
+                    command_install_lock(crate::install::install_lock_held_by_parent())?;
                 let mut failures = Vec::new();
                 let mut installed: Vec<Value> = Vec::new();
                 for kind in selected {
-                    match crate::install::install_core(kind, force).await {
+                    match crate::install::install_core_locked(kind, force).await {
                         Ok(path) => installed.push(json!({
                             "kind": kind.label(),
                             "path": path.display().to_string(),
@@ -1737,13 +2073,14 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 if core.status().state != CoreState::Stopped {
                     return Err(AppError::conflict("请先停止核心，再切换核心类型"));
                 }
+                let _install_lock = acquire_core_install_guard("切换核心类型")?;
                 {
                     let mut store = lock_store(&store);
                     store.set_core_kind(parsed)?;
                 }
+                drop(_install_lock);
                 core.clear_delays();
-                let expected = paths::core_dir().join(parsed.file_name());
-                let found = expected.is_file();
+                let (expected, found) = core_target(&core, cli.core_path.as_ref());
                 if json {
                     print_json(&json!({
                         "ok": true,
@@ -1783,11 +2120,12 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     if core.status().state != CoreState::Stopped {
                         return Err(AppError::conflict("请先停止核心，再修改核心目录"));
                     }
+                    let _install_lock = acquire_core_install_guard("修改核心目录")?;
                     paths::save_core_dir(&raw)?;
+                    drop(_install_lock);
                     let dir = paths::core_dir();
                     let kind = core.core_kind();
-                    let expected = dir.join(kind.file_name());
-                    let found = expected.is_file();
+                    let (expected, found) = core_target(&core, cli.core_path.as_ref());
                     if json {
                         print_json(&json!({
                             "ok": true,
@@ -1835,6 +2173,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             }
             GeoCommand::Status => {
                 let runtime = paths::runtime_dir();
+                let core_kind = core.core_kind();
                 let geo_status = geo::status(&runtime);
                 let size_of = |file: &str| {
                     std::fs::metadata(runtime.join(file))
@@ -1853,8 +2192,12 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                                 "ready": geo_status.mmdb,
                                 "bytes": size_of(geo::MMDB_FILE),
                             },
+                            geo::GEOIP_FILE: {
+                                "ready": geo_status.geoip,
+                                "bytes": size_of(geo::GEOIP_FILE),
+                            },
                         },
-                        "hint": geo::install_hint(&runtime),
+                        "hint": geo::install_hint_for(&runtime, core_kind),
                     }));
                     return Ok(());
                 }
@@ -1862,6 +2205,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 for (file, ready) in [
                     (geo::GEOSITE_FILE, geo_status.geosite),
                     (geo::MMDB_FILE, geo_status.mmdb),
+                    (geo::GEOIP_FILE, geo_status.geoip),
                 ] {
                     let path = runtime.join(file);
                     let size = std::fs::metadata(&path)
@@ -1873,7 +2217,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         size
                     );
                 }
-                if let Some(hint) = geo::install_hint(&runtime) {
+                if let Some(hint) = geo::install_hint_for(&runtime, core_kind) {
                     println!("提示：{hint}");
                 }
                 Ok(())
@@ -2013,10 +2357,87 @@ fn pad_display(text: &str, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn formats_refresh_period_like_the_tui() {
         assert_eq!(crate::store::refresh_period_label(15), "15 分钟");
         assert_eq!(crate::store::refresh_period_label(30), "30 分钟");
         assert_eq!(crate::store::refresh_period_label(60), "1 小时");
+    }
+
+    #[test]
+    fn core_install_child_requires_parent_lock_owner_context() {
+        match command_install_lock(true) {
+            Err(error) => assert_eq!(error.code, 409),
+            Ok(_) => panic!("缺少父锁信息时不应跳过锁校验"),
+        }
+    }
+
+    #[test]
+    fn start_daemon_absolutizes_relative_core_path() {
+        let relative = PathBuf::from("__vpn_cc_missing_core_dir__").join("mihomo");
+        let args = daemon_extra_args(&Some(relative.clone()));
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "--core-path");
+        let resolved = PathBuf::from(&args[1]);
+        assert!(resolved.is_absolute());
+        if let Ok(cwd) = std::env::current_dir() {
+            assert_eq!(resolved, cwd.join(&relative));
+        }
+
+        if std::path::Path::new("Cargo.toml").is_file() {
+            let resolved = absolute_child_path(std::path::Path::new("Cargo.toml"));
+            assert_eq!(resolved, std::fs::canonicalize("Cargo.toml").unwrap());
+        }
+
+        let absolute = std::env::temp_dir().join("vpn-cc-core-path");
+        assert_eq!(absolute_child_path(&absolute), absolute);
+    }
+
+    #[test]
+    fn core_install_lock_conflicts_use_actionable_message() {
+        let error =
+            core_install_lock_error("修改核心目录", AppError::conflict("已有后台守护进程运行"));
+        assert_eq!(error.code, 409);
+        assert!(error.message.contains("正在安装或更新"));
+        assert!(error.message.contains("修改核心目录"));
+
+        let error = core_install_lock_error("修改核心目录", AppError::internal("锁文件写入失败"));
+        assert_eq!(error.code, 500);
+        assert_eq!(error.message, "锁文件写入失败");
+    }
+
+    #[test]
+    fn core_install_busy_error_is_actionable() {
+        let error = core_install_busy_error("修改核心目录");
+        assert_eq!(error.code, 409);
+        assert!(error.message.contains("正在安装或更新"));
+        assert!(error.message.contains("修改核心目录"));
+    }
+
+    #[test]
+    fn subscription_warnings_become_command_failures() {
+        assert!(subscription_failure(&[]).is_none());
+        let error = subscription_failure(&["订阅已保存，但重启核心失败：冲突".to_string()])
+            .expect("部分失败应返回错误");
+        assert_eq!(error.code, 500);
+        assert!(error.message.contains("订阅已保存"));
+    }
+
+    #[test]
+    fn stop_report_does_not_claim_proxy_restore_on_failure() {
+        let (message, restored, warning) =
+            stopped_report("系统代理还原失败：拒绝访问", false, false);
+        assert!(!restored);
+        assert_eq!(warning.as_deref(), Some("系统代理还原失败：拒绝访问"));
+        assert!(message.contains("核心已停止"));
+        assert!(message.contains("还原失败"));
+        assert!(!message.contains("已还原为原设置"));
+
+        let (message, restored, warning) = stopped_report("", false, false);
+        assert!(restored);
+        assert!(warning.is_none());
+        assert!(message.contains("已还原"));
     }
 }

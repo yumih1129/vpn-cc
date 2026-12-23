@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { toast } from 'sonner'
 import {
   CheckCircle2,
   CircleAlert,
@@ -40,6 +41,9 @@ import { api } from '@/lib/api'
 import { formatBytes, formatTime } from '@/lib/format'
 import type { Job, MirrorProbe } from '@/lib/types'
 import type { ViewProps } from './types'
+type CoreViewProps = ViewProps & {
+  onDirtyChange?: (dirty: boolean) => void
+}
 
 const MIRROR_MODES = [
   { value: 'mixed', label: '混合探索', desc: '自动选择最快可用线路' },
@@ -60,41 +64,89 @@ function jobBadge(status: Job['status']) {
   }
 }
 
-export function CoreView({ data, connected }: ViewProps) {
+export function CoreView({ data, connected, refresh, onDirtyChange }: CoreViewProps) {
   const { status, config } = data
-  const { busy, run } = useAction(connected)
+  const { busy, run } = useAction(connected, refresh)
   const [coreDir, setCoreDir] = useState(config.coreDirRaw)
   const [port, setPort] = useState(String(config.mixedPort))
   const [mirrorInput, setMirrorInput] = useState('')
   const [probes, setProbes] = useState<MirrorProbe[] | null>(null)
+  const editing = useRef({ coreDir: false, port: false })
 
-  useEffect(() => setCoreDir(config.coreDirRaw), [config.coreDirRaw])
-  useEffect(() => setPort(String(config.mixedPort)), [config.mixedPort])
+  useEffect(() => {
+    if (!editing.current.coreDir) setCoreDir(config.coreDirRaw)
+  }, [config.coreDirRaw])
+  useEffect(() => {
+    if (!editing.current.port) setPort(String(config.mixedPort))
+  }, [config.mixedPort])
 
   const coreRunning = status.core.running
   const coreLocked = status.core.state !== 'stopped' || status.core.busy
   const runningJob = data.jobs.find((job) => job.status === 'running')
   const latestJobs = [...data.jobs].reverse().slice(0, 6)
+  const dirty =
+    coreDir.trim() !== config.coreDirRaw.trim() ||
+    port !== String(config.mixedPort) ||
+    mirrorInput.length > 0
+
+  useEffect(() => {
+    if (coreDir.trim() === config.coreDirRaw.trim()) editing.current.coreDir = false
+  }, [coreDir, config.coreDirRaw])
+  useEffect(() => {
+    if (port === String(config.mixedPort)) editing.current.port = false
+  }, [port, config.mixedPort])
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   const startCoreInstall = (kind: string, force: boolean) =>
     void run(`install-${kind}`, () => api.installCore(kind, force))
   const startGeoInstall = (force: boolean) =>
     void run('install-geo', () => api.installGeo(force))
 
-  const saveCoreDir = () => {
-    void run('core-dir', () => api.patchConfig({ coreDir: coreDir.trim() }))
+  const saveCoreDir = async () => {
+    const result = await run('core-dir', () => api.patchConfig({ coreDir: coreDir.trim() }))
+    if (result) {
+      if (result.config?.coreDirRaw !== undefined) setCoreDir(result.config.coreDirRaw)
+      editing.current.coreDir = false
+    }
   }
-  const savePort = () => {
+  const savePort = async () => {
     const value = Number(port)
     if (!Number.isInteger(value) || value < 1 || value > 65535) {
       void run('port', () => Promise.reject(new Error('监听端口必须是 1–65535 之间的整数')))
       return
     }
-    void run('port', () => api.patchConfig({ mixedPort: value }))
+    if (value === 9090) {
+      void run('port', () => Promise.reject(new Error('监听端口不能与核心控制端口 9090 相同')))
+      return
+    }
+    if (status.web && value === status.web.port) {
+      void run('port', () =>
+        Promise.reject(new Error(`监听端口不能与 Web 端口 ${status.web?.port} 相同`)),
+      )
+      return
+    }
+    const result = await run('port', () => api.patchConfig({ mixedPort: value }))
+    if (result) {
+      if (result.config?.mixedPort !== undefined) setPort(String(result.config.mixedPort))
+      editing.current.port = false
+    }
   }
   const probeMirrors = async () => {
     const result = await run('probe', () => api.probeMirrors())
     if (result?.probes) setProbes(result.probes)
+  }
+  const checkUpdates = async () => {
+    const result = await run('check-updates', () => api.checkUpdates(), { silentSuccess: true })
+    if (!result || connected) return
+    if (result.ok) {
+      toast.success(result.message ?? '本地核心版本检查完成')
+    } else {
+      toast.warning(result.message ?? result.errors?.join('；') ?? '本地核心版本检查部分失败')
+    }
   }
 
   return (
@@ -111,10 +163,10 @@ export function CoreView({ data, connected }: ViewProps) {
             variant="outline"
             size="sm"
             disabled={busy !== null}
-            onClick={() => void run('check-updates', () => api.checkUpdates())}
+            onClick={() => void checkUpdates()}
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            {busy === 'check-updates' ? '检查中…' : '检查更新'}
+            {busy === 'check-updates' ? '检查中…' : '检查核心版本'}
           </Button>
         </div>
       </div>
@@ -233,7 +285,7 @@ export function CoreView({ data, connected }: ViewProps) {
             <CardTitle className="flex items-center gap-2 text-base">
               <FolderCog className="h-4 w-4 text-primary" /> 核心与端口配置
             </CardTitle>
-            <CardDescription>修改核心目录或监听端口前需先停止核心</CardDescription>
+            <CardDescription>修改核心目录与监听端口前需先停止核心</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-1.5">
@@ -241,14 +293,18 @@ export function CoreView({ data, connected }: ViewProps) {
               <div className="flex gap-2">
                 <Input
                   value={coreDir}
-                  onChange={(event) => setCoreDir(event.target.value)}
+                  onChange={(event) => {
+                    setCoreDir(event.target.value)
+                    editing.current.coreDir = true
+                  }}
                   placeholder="core"
                   className="font-mono text-xs"
+                  disabled={busy === 'core-dir'}
                 />
                 <Button
                   size="sm"
                   disabled={busy !== null || coreLocked}
-                  onClick={saveCoreDir}
+                  onClick={() => void saveCoreDir()}
                 >
                   {busy === 'core-dir' ? '保存中…' : '保存'}
                 </Button>
@@ -265,14 +321,18 @@ export function CoreView({ data, connected }: ViewProps) {
                   min={1}
                   max={65535}
                   value={port}
-                  onChange={(event) => setPort(event.target.value)}
+                  onChange={(event) => {
+                    setPort(event.target.value)
+                    editing.current.port = true
+                  }}
                   className="font-mono text-xs"
+                  disabled={coreLocked || busy === 'port'}
                 />
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={busy !== null}
-                  onClick={savePort}
+                  disabled={busy !== null || coreLocked}
+                  onClick={() => void savePort()}
                 >
                   {busy === 'port' ? '保存中…' : '保存'}
                 </Button>
@@ -308,7 +368,7 @@ export function CoreView({ data, connected }: ViewProps) {
                 <CardTitle className="flex items-center gap-2 text-base">
                   <Gauge className="h-4 w-4 text-primary" /> Geo 数据
                 </CardTitle>
-                <CardDescription>规则代理依赖 GeoSite.dat 与 Country.mmdb</CardDescription>
+                <CardDescription>规则代理依赖 GeoSite.dat、Country.mmdb 与 geoip.dat</CardDescription>
               </div>
               <Badge variant={status.geo.ready ? 'success' : 'warning'}>
                 {status.geo.ready ? '已就绪' : '未就绪'}
@@ -316,6 +376,17 @@ export function CoreView({ data, connected }: ViewProps) {
             </div>
           </CardHeader>
           <CardContent className="space-y-3">
+            <div className="flex flex-wrap gap-1.5">
+              <Badge variant={status.geo.geosite ? 'success' : 'warning'}>
+                GeoSite.dat {status.geo.geosite ? '就绪' : '缺失'}
+              </Badge>
+              <Badge variant={status.geo.mmdb ? 'success' : 'warning'}>
+                Country.mmdb {status.geo.mmdb ? '就绪' : '缺失'}
+              </Badge>
+              <Badge variant={(status.geo.geoip ?? false) ? 'success' : 'warning'}>
+                geoip.dat {status.geo.geoip ? '就绪' : '缺失'}
+              </Badge>
+            </div>
             <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
               <Table>
                 <TableHeader>
@@ -476,10 +547,10 @@ export function CoreView({ data, connected }: ViewProps) {
                         disabled={busy !== null}
                         title="删除镜像"
                         onClick={async () => {
-                          await run(`mirror-remove-${index}`, () =>
-                            api.removeMirror(String(index + 1)),
+                          const result = await run(`mirror-remove-${index}`, () =>
+                            api.removeMirror(mirror),
                           )
-                          setProbes(null)
+                          if (result) setProbes(null)
                         }}
                       >
                         <X className="h-3.5 w-3.5" />
@@ -539,7 +610,7 @@ export function CoreView({ data, connected }: ViewProps) {
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busy === `cancel-${job.id}`}
+                        disabled={busy !== null}
                         onClick={() =>
                           void run(`cancel-${job.id}`, () => api.cancelJob(job.id))
                         }

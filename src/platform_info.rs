@@ -44,6 +44,7 @@ pub async fn detect() -> PlatformInfo {
 async fn run(program: &str, args: &[&str]) -> Option<String> {
     let mut command = tokio::process::Command::new(program);
     command.args(args);
+    command.kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -125,7 +126,9 @@ pub(crate) fn format_memory(bytes: u64) -> String {
 }
 
 fn format_cpu(brand: Option<String>, cores: Option<String>) -> Option<String> {
-    let brand = brand.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    let brand = brand
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     let cores = cores
         .map(|value| value.trim().to_string())
         .filter(|value| value.chars().all(|ch| ch.is_ascii_digit()) && !value.is_empty());
@@ -139,7 +142,9 @@ fn format_cpu(brand: Option<String>, cores: Option<String>) -> Option<String> {
 
 fn format_linux_platform(os_release: Option<&str>, kernel: Option<&str>) -> Option<String> {
     let name = os_release.and_then(os_pretty_name);
-    let kernel = kernel.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    let kernel = kernel
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     match (name, kernel) {
         (Some(name), Some(kernel)) => Some(format!("{name}（{kernel}）")),
         (Some(name), None) => Some(name),
@@ -206,7 +211,11 @@ fn reg_value(text: &str, key: &str) -> Option<String> {
         let rest = trimmed.strip_prefix(key)?;
         let rest = rest.trim_start();
         let type_at = rest.find("REG_")?;
-        let value = rest[type_at..].split_whitespace().skip(1).collect::<Vec<_>>().join(" ");
+        let value = rest[type_at..]
+            .split_whitespace()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ");
         (!value.is_empty()).then_some(value)
     })
 }
@@ -289,7 +298,8 @@ mod tests {
 
     #[test]
     fn parses_linux_platform_and_cpu() {
-        let os_release = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nVERSION_ID=\"24.04\"\n";
+        let os_release =
+            "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nVERSION_ID=\"24.04\"\n";
         assert_eq!(
             format_linux_platform(Some(os_release), Some("6.8.0-45-generic\n")).as_deref(),
             Some("Ubuntu 24.04.1 LTS（6.8.0-45-generic）")
@@ -301,7 +311,10 @@ mod tests {
         );
         let arm = "processor\t: 0\nHardware\t: BCM2835\n";
         assert_eq!(format_linux_cpu(arm).as_deref(), Some("BCM2835（1 核）"));
-        assert_eq!(parse_meminfo_total("MemTotal:       16302064 kB\n"), Some(16_693_313_536));
+        assert_eq!(
+            parse_meminfo_total("MemTotal:       16302064 kB\n"),
+            Some(16_693_313_536)
+        );
     }
 
     #[test]
@@ -322,9 +335,22 @@ mod tests {
     #[tokio::test]
     async fn detects_current_macos() {
         let info = detect().await;
-        assert!(info.platform.starts_with("macOS "), "platform={}", info.platform);
-        assert!(info.cpu.contains('核') || !info.cpu.is_empty(), "cpu={}", info.cpu);
+        assert!(
+            info.platform.starts_with("macOS "),
+            "platform={}",
+            info.platform
+        );
+        assert!(
+            info.cpu.contains('核') || !info.cpu.is_empty(),
+            "cpu={}",
+            info.cpu
+        );
         assert!(info.memory.ends_with(" GB"), "memory={}", info.memory);
-        assert_eq!(info.detected_at.len(), 16, "detected_at={}", info.detected_at);
+        assert_eq!(
+            info.detected_at.len(),
+            16,
+            "detected_at={}",
+            info.detected_at
+        );
     }
 }

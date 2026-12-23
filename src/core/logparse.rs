@@ -35,13 +35,13 @@ fn parse_json_log(line: &str, stream_level: &str) -> Option<ParsedLog> {
         return None;
     }
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    let message = value
+    let raw_message = value
         .get("msg")
         .or_else(|| value.get("message"))
         .or_else(|| value.get("log"))
-        .and_then(|item| item.as_str())?
-        .to_string();
-    if message.trim().is_empty() {
+        .and_then(|item| item.as_str())?;
+    let message = sanitize(raw_message);
+    if message.is_empty() {
         return None;
     }
     let level = value
@@ -55,38 +55,43 @@ fn parse_json_log(line: &str, stream_level: &str) -> Option<ParsedLog> {
         .or_else(|| value.get("timestamp"))
         .or_else(|| value.get("ts"))
         .and_then(|item| item.as_str())
-        .map(|raw| match chrono::DateTime::parse_from_rfc3339(raw.trim()) {
-            Ok(parsed) => parsed.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
-            Err(_) => raw.trim().to_string(),
-        })
+        .map(
+            |raw| match chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+                Ok(parsed) => parsed.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
+                Err(_) => raw.trim().to_string(),
+            },
+        )
         .filter(|text| !text.is_empty())
         .unwrap_or_else(now_iso);
+    let chain = detect_chain(&message)
+        .or_else(|| detect_xray_chain(&message))
+        .or_else(|| detect_singbox_chain(&message));
     Some(ParsedLog {
         timestamp,
         level,
-        message: message.clone(),
-        chain: detect_chain(&message),
+        message,
+        chain,
     })
 }
 
 fn local_offset_for(date: &str, time: &str) -> String {
     use chrono::{Local, NaiveDateTime, TimeZone};
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<Option<(String, String, String)>>> = OnceLock::new();
     if let Ok(guard) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        if let Some((cached_date, offset)) = guard.as_ref() {
-            if cached_date == date {
+        if let Some((cached_date, cached_time, offset)) = guard.as_ref() {
+            if cached_date == date && cached_time == time {
                 return offset.clone();
             }
         }
     }
     let offset = NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
         .ok()
-        .and_then(|naive| Local.from_local_datetime(&naive).single())
+        .and_then(|naive| Local.from_local_datetime(&naive).earliest())
         .map(|datetime| datetime.format("%:z").to_string())
         .unwrap_or_else(|| Local::now().format("%:z").to_string());
     if let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *guard = Some((date.to_string(), offset.clone()));
+        *guard = Some((date.to_string(), time.to_string(), offset.clone()));
     }
     offset
 }
@@ -114,9 +119,7 @@ fn strip_ansi(text: &str) -> String {
                         index += 1;
                         break;
                     }
-                    if bytes[index] == 0x1b
-                        && index + 1 < bytes.len()
-                        && bytes[index + 1] == b'\\'
+                    if bytes[index] == 0x1b && index + 1 < bytes.len() && bytes[index + 1] == b'\\'
                     {
                         index += 2;
                         break;
@@ -154,7 +157,7 @@ pub(crate) fn classify_outbound(raw: &str) -> Option<&'static str> {
     if token.is_empty() {
         return None;
     }
-    if token == "direct" || token == "freedom" || token.starts_with("direct") {
+    if token == "direct" || token == "freedom" {
         return Some("DIRECT");
     }
     match token.as_str() {
@@ -207,7 +210,8 @@ fn parse_access_target(target: &str) -> Option<(String, String, String)> {
         return split_host_port(after.split('/').next().unwrap_or(after), "443", "tcp");
     }
     if let Some(after) = target.strip_prefix("//") {
-        return split_host_port(after, "443", "tcp");
+        let host_port = after.split('/').next().unwrap_or(after);
+        return split_host_port(host_port, "443", "tcp");
     }
     if let Some(after) = target.strip_prefix("tcp:") {
         return split_host_port(after, "0", "tcp");
@@ -237,11 +241,17 @@ fn split_host_port(
     }
     match raw.rsplit_once(':') {
         Some((host, port))
-            if !host.is_empty() && !port.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()) =>
+            if !host.is_empty()
+                && !port.is_empty()
+                && port.chars().all(|ch| ch.is_ascii_digit()) =>
         {
             Some((network.to_string(), host.to_string(), port.to_string()))
         }
-        _ => Some((network.to_string(), raw.to_string(), default_port.to_string())),
+        _ => Some((
+            network.to_string(),
+            raw.to_string(),
+            default_port.to_string(),
+        )),
     }
 }
 
@@ -280,7 +290,10 @@ fn normalize_time(raw: &str) -> Option<String> {
         if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, pattern) {
             let date = naive.format("%Y-%m-%d").to_string();
             let time = naive.format("%H:%M:%S").to_string();
-            return Some(format!("{date}T{time}.000{}", local_offset_for(&date, &time)));
+            return Some(format!(
+                "{date}T{time}.000{}",
+                local_offset_for(&date, &time)
+            ));
         }
     }
     None
@@ -513,10 +526,7 @@ fn parse_singbox(line: &str, stream_level: &str) -> Option<ParsedLog> {
     }
     let timestamp = match timezone {
         Some(offset) => format!("{date}T{time}.{millis:03}{offset}"),
-        None => format!(
-            "{date}T{time}.{millis:03}{}",
-            local_offset_for(date, time)
-        ),
+        None => format!("{date}T{time}.{millis:03}{}", local_offset_for(date, time)),
     };
     Some(ParsedLog {
         timestamp,
@@ -561,7 +571,10 @@ mod tests {
         let parsed = parse_line(access, "info");
         assert_eq!(
             parsed.timestamp,
-            format!("2026-12-18T17:58:29.000{}", local_offset_for("2026-12-18", "17:58:29"))
+            format!(
+                "2026-12-18T17:58:29.000{}",
+                local_offset_for("2026-12-18", "17:58:29")
+            )
         );
         assert_eq!(parsed.level, "info");
         assert_eq!(
@@ -580,7 +593,10 @@ mod tests {
         let parsed = parse_line(line, "info");
         assert_eq!(
             parsed.timestamp,
-            format!("2026-12-18T17:58:29.000{}", local_offset_for("2026-12-18", "17:58:29"))
+            format!(
+                "2026-12-18T17:58:29.000{}",
+                local_offset_for("2026-12-18", "17:58:29")
+            )
         );
         assert_eq!(parsed.level, "info");
         assert_eq!(parsed.message, "router: updated default interface eth0");
@@ -618,7 +634,8 @@ mod tests {
         assert_eq!(parsed.message, "router: updated rule-set geosite-cn");
         assert_eq!(parsed.chain, None);
 
-        let warning = "-0500 2026-12-21 10:21:55.5 \u{1b}[33mWARN\u{1b}[0m [123 1.10s] dns: lookup failed";
+        let warning =
+            "-0500 2026-12-21 10:21:55.5 \u{1b}[33mWARN\u{1b}[0m [123 1.10s] dns: lookup failed";
         let parsed = parse_line(warning, "info");
         assert_eq!(parsed.timestamp, "2026-12-21T10:21:55.500-05:00");
         assert_eq!(parsed.level, "warn");
@@ -647,7 +664,8 @@ mod tests {
         assert_eq!(parse_line(proxy, "info").chain, Some("PROXY"));
         let block = "2026/12/18 18:25:47.123456 from 127.0.0.1:1234 accepted //ads.example.com:443 [http -> block]";
         assert_eq!(parse_line(block, "info").chain, None);
-        let api = "2026/12/18 18:25:47.123456 from 127.0.0.1:1234 accepted //127.0.0.1:9090 [api -> api]";
+        let api =
+            "2026/12/18 18:25:47.123456 from 127.0.0.1:1234 accepted //127.0.0.1:9090 [api -> api]";
         assert_eq!(parse_line(api, "info").chain, None);
         let error = "2026/12/18 18:25:47 [Warning] failed to dial outbound";
         assert_eq!(parse_line(error, "info").chain, None);
@@ -711,10 +729,9 @@ mod tests {
         assert_eq!(ip.host, "114.114.114.114");
         assert_eq!(ip.port, "80");
 
-        let socks = parse_xray_access(
-            "from 127.0.0.1:63940 accepted udp:8.8.8.8:53 [socks-in >> DIRECT]",
-        )
-        .expect("UDP 访问日志");
+        let socks =
+            parse_xray_access("from 127.0.0.1:63940 accepted udp:8.8.8.8:53 [socks-in >> DIRECT]")
+                .expect("UDP 访问日志");
         assert_eq!(socks.network, "udp");
         assert_eq!(socks.host, "8.8.8.8");
         assert_eq!(socks.port, "53");

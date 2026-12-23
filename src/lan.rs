@@ -1,7 +1,16 @@
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const DETECT_TIMEOUT: Duration = Duration::from_secs(8);
+const COMMAND_POLL: Duration = Duration::from_millis(10);
+static OUTPUT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FirewallState {
@@ -36,9 +45,10 @@ impl Default for LanSnapshot {
 }
 
 pub fn detect(port: u16, program: Option<&Path>) -> LanSnapshot {
+    let deadline = Instant::now() + DETECT_TIMEOUT;
     LanSnapshot {
-        addresses: local_ipv4_addresses(),
-        firewall: detect_firewall(port, program),
+        addresses: local_ipv4_addresses(deadline),
+        firewall: detect_firewall(port, program, deadline),
     }
 }
 
@@ -98,17 +108,27 @@ const SOCKETFILTERFW: [&str; 1] = ["/usr/libexec/ApplicationFirewall/socketfilte
 #[cfg(target_os = "macos")]
 const PFCTL: [&str; 1] = ["/sbin/pfctl"];
 
-fn local_ipv4_addresses() -> Vec<String> {
+fn local_ipv4_addresses(deadline: Instant) -> Vec<String> {
     let mut found: Vec<Ipv4Addr> = Vec::new();
     #[cfg(windows)]
-    if let Some(text) = command_output(&["ipconfig"], &[]) {
+    if let Some(text) = command_output_until(&["ipconfig"], &[], deadline) {
         collect_windows_addresses(&text, &mut found);
     }
     #[cfg(unix)]
     {
-        let text = command_output(&["ip", "/sbin/ip", "/usr/sbin/ip"], &["-4", "addr", "show"])
-            .or_else(|| command_output(&["ifconfig", "/sbin/ifconfig", "/usr/sbin/ifconfig"], &[]))
-            .unwrap_or_default();
+        let text = command_output_until(
+            &["ip", "/sbin/ip", "/usr/sbin/ip"],
+            &["-4", "addr", "show"],
+            deadline,
+        )
+        .or_else(|| {
+            command_output_until(
+                &["ifconfig", "/sbin/ifconfig", "/usr/sbin/ifconfig"],
+                &[],
+                deadline,
+            )
+        })
+        .unwrap_or_default();
         collect_unix_addresses(&text, &mut found);
     }
     if found.is_empty() {
@@ -153,10 +173,39 @@ fn collect_unix_addresses(text: &str, found: &mut Vec<Ipv4Addr>) {
 #[cfg(any(unix, test))]
 fn interface_excluded(name: &str) -> bool {
     const EXCLUDED: [&str; 33] = [
-        "lo", "docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "utun", "tun", "tap",
-        "bridge", "podman", "cni", "flannel", "tailscale", "zerotier", "zt", "wg", "wireguard",
-        "nordlynx", "mullvad", "proton", "warp", "cloudflarewarp", "cilium", "calico", "vxlan",
-        "ipsec", "gif", "stf", "awdl", "llw", "anpi",
+        "lo",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "vmnet",
+        "vboxnet",
+        "utun",
+        "tun",
+        "tap",
+        "bridge",
+        "podman",
+        "cni",
+        "flannel",
+        "tailscale",
+        "zerotier",
+        "zt",
+        "wg",
+        "wireguard",
+        "nordlynx",
+        "mullvad",
+        "proton",
+        "warp",
+        "cloudflarewarp",
+        "cilium",
+        "calico",
+        "vxlan",
+        "ipsec",
+        "gif",
+        "stf",
+        "awdl",
+        "llw",
+        "anpi",
     ];
     let lower = name.trim().to_ascii_lowercase();
     !lower.is_empty() && EXCLUDED.iter().any(|prefix| lower.starts_with(prefix))
@@ -182,19 +231,103 @@ fn collect_windows_addresses(text: &str, found: &mut Vec<Ipv4Addr>) {
 #[cfg(any(windows, test))]
 fn adapter_excluded(header: &str) -> bool {
     const EXCLUDED: [&str; 29] = [
-        "vethernet", "hyper-v", "wsl", "loopback", "回环", "环回", "teredo", "isatap",
-        "bluetooth", "蓝牙", "vmware", "virtualbox", "virtual", "虚拟", "docker", "tailscale",
-        "zerotier", "tap-windows", "6to4", "pseudo-interface", "nordlynx", "mullvad", "proton",
-        "warp", "cilium", "calico", "wi-fi direct", "local area connection*", "本地连接*",
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "loopback",
+        "回环",
+        "环回",
+        "teredo",
+        "isatap",
+        "bluetooth",
+        "蓝牙",
+        "vmware",
+        "virtualbox",
+        "virtual",
+        "虚拟",
+        "docker",
+        "tailscale",
+        "zerotier",
+        "tap-windows",
+        "6to4",
+        "pseudo-interface",
+        "nordlynx",
+        "mullvad",
+        "proton",
+        "warp",
+        "cilium",
+        "calico",
+        "wi-fi direct",
+        "local area connection*",
+        "本地连接*",
     ];
     let lower = header.to_ascii_lowercase();
     EXCLUDED.iter().any(|keyword| lower.contains(keyword))
 }
 
-fn command_output(programs: &[&str], args: &[&str]) -> Option<String> {
-    programs.iter().find_map(|program| {
+struct CommandOutput {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl CommandOutput {
+    fn new() -> Option<Self> {
+        let sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("vpn-cc-lan-{}-{sequence}.out", std::process::id()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        Some(Self { path, file })
+    }
+
+    fn read(mut self) -> Option<String> {
+        self.file.seek(SeekFrom::Start(0)).ok()?;
+        let mut bytes = Vec::new();
+        self.file.read_to_end(&mut bytes).ok()?;
+        Some(crate::console::decode_output(&bytes))
+    }
+}
+
+impl Drop for CommandOutput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn command_output_until(programs: &[&str], args: &[&str], deadline: Instant) -> Option<String> {
+    command_output_until_impl(programs, args, deadline, true)
+}
+
+#[cfg(target_os = "linux")]
+fn command_stdout_until(programs: &[&str], args: &[&str], deadline: Instant) -> Option<String> {
+    command_output_until_impl(programs, args, deadline, false)
+}
+
+fn command_output_until_impl(
+    programs: &[&str],
+    args: &[&str],
+    deadline: Instant,
+    require_success: bool,
+) -> Option<String> {
+    for program in programs {
+        let timeout = COMMAND_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        if timeout.is_zero() {
+            return None;
+        }
+        let Some(capture) = CommandOutput::new() else {
+            continue;
+        };
         let mut command = Command::new(program);
         command.args(args);
+        let Ok(stdout) = capture.file.try_clone() else {
+            continue;
+        };
+        command.stdout(Stdio::from(stdout));
+        command.stderr(Stdio::null());
         #[cfg(unix)]
         command.env("LC_ALL", "C");
         #[cfg(windows)]
@@ -203,47 +336,75 @@ fn command_output(programs: &[&str], args: &[&str]) -> Option<String> {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let output = command.output().ok()?;
-        output
-            .status
-            .success()
-            .then(|| crate::console::decode_output(&output.stdout))
-    })
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => continue,
+        };
+        let command_deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if Instant::now() >= command_deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(COMMAND_POLL);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let Some(status) = status else {
+            continue;
+        };
+        if !require_success || status.success() {
+            return capture.read();
+        }
+    }
+    None
 }
 
-fn detect_firewall(port: u16, program: Option<&Path>) -> FirewallState {
+fn detect_firewall(port: u16, program: Option<&Path>, deadline: Instant) -> FirewallState {
     #[cfg(windows)]
     {
-        windows_firewall(port, program)
+        windows_firewall(port, program, deadline)
     }
     #[cfg(target_os = "macos")]
     {
         let _ = program;
-        macos_firewall(port)
+        macos_firewall(port, deadline)
     }
     #[cfg(target_os = "linux")]
     {
         let _ = program;
-        linux_firewall(port)
+        linux_firewall(port, deadline)
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        let _ = (port, program);
+        let _ = (port, program, deadline);
         FirewallState::Unknown
     }
 }
 
 #[cfg(windows)]
-fn windows_firewall(port: u16, program: Option<&Path>) -> FirewallState {
-    let Some(state) = command_output(&NETSH, &["advfirewall", "show", "allprofiles", "state"])
-    else {
+fn windows_firewall(port: u16, program: Option<&Path>, deadline: Instant) -> FirewallState {
+    let Some(state) = command_output_until(
+        &NETSH,
+        &["advfirewall", "show", "allprofiles", "state"],
+        deadline,
+    ) else {
         return FirewallState::Unknown;
     };
     let active = netsh_active_profiles(&state).unwrap_or([true, true, true]);
     if active == [false, false, false] {
         return FirewallState::Allowed;
     }
-    match command_output(
+    match command_output_until(
         &NETSH,
         &[
             "advfirewall",
@@ -254,6 +415,7 @@ fn windows_firewall(port: u16, program: Option<&Path>) -> FirewallState {
             "dir=in",
             "verbose",
         ],
+        deadline,
     ) {
         Some(rules) => {
             let program = program.map(|path| path.to_string_lossy().to_string());
@@ -527,9 +689,8 @@ fn netsh_rules_firewall(
                 true
             }
             "action" | "操作" | "動作" => {
-                current.allow = value.eq_ignore_ascii_case("allow")
-                    || value == "允许"
-                    || value == "允許";
+                current.allow =
+                    value.eq_ignore_ascii_case("allow") || value == "允许" || value == "允許";
                 current.block = value.eq_ignore_ascii_case("block")
                     || value == "阻止"
                     || value == "封锁"
@@ -547,9 +708,8 @@ fn netsh_rules_firewall(
                 true
             }
             "program" | "程序" | "程式" => {
-                let program_any = value.is_empty()
-                    || value.eq_ignore_ascii_case("any")
-                    || value == "任何";
+                let program_any =
+                    value.is_empty() || value.eq_ignore_ascii_case("any") || value == "任何";
                 current.program_any = program_any;
                 current.program = if program_any {
                     None
@@ -617,7 +777,8 @@ fn macos_block_all_enabled(text: &str) -> Option<bool> {
     if lower.contains("not block") || lower.contains("disabled") || lower.contains("state = 0") {
         return Some(false);
     }
-    if lower.contains("block all") || lower.contains("blocking all") || lower.contains("state = 2") {
+    if lower.contains("block all") || lower.contains("blocking all") || lower.contains("state = 2")
+    {
         return Some(true);
     }
     None
@@ -670,19 +831,20 @@ fn pf_rules_firewall(rules: &str, port: u16) -> Option<FirewallState> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_firewall(port: u16) -> FirewallState {
-    let Some(global) = command_output(&SOCKETFILTERFW, &["--getglobalstate"]) else {
+fn macos_firewall(port: u16, deadline: Instant) -> FirewallState {
+    let Some(global) = command_output_until(&SOCKETFILTERFW, &["--getglobalstate"], deadline)
+    else {
         return FirewallState::Unknown;
     };
     if let Some(state) = macos_global_state(&global) {
         return state;
     }
-    if let Some(block_all) = command_output(&SOCKETFILTERFW, &["--getblockall"]) {
+    if let Some(block_all) = command_output_until(&SOCKETFILTERFW, &["--getblockall"], deadline) {
         if macos_block_all_enabled(&block_all) == Some(true) {
             return FirewallState::Blocked;
         }
     }
-    if let Some(rules) = command_output(&PFCTL, &["-s", "rules"]) {
+    if let Some(rules) = command_output_until(&PFCTL, &["-s", "rules"], deadline) {
         if let Some(state) = pf_rules_firewall(&rules, port) {
             return state;
         }
@@ -792,20 +954,13 @@ fn firewalld_ports_allow(ports: &str, port: u16) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn command_any_stdout(programs: &[&str], args: &[&str]) -> Option<String> {
-    programs.iter().find_map(|program| {
-        Command::new(program)
-            .args(args)
-            .env("LC_ALL", "C")
-            .output()
-            .ok()
-            .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
-    })
+fn command_any_stdout(programs: &[&str], args: &[&str], deadline: Instant) -> Option<String> {
+    command_stdout_until(programs, args, deadline)
 }
 
 #[cfg(target_os = "linux")]
-fn linux_firewall(port: u16) -> FirewallState {
-    if let Some(status) = command_output(&UFW, &["status"]) {
+fn linux_firewall(port: u16, deadline: Instant) -> FirewallState {
+    if let Some(status) = command_output_until(&UFW, &["status"], deadline) {
         return ufw_status_firewall(&status, port);
     }
     if let Ok(conf) = std::fs::read_to_string("/etc/ufw/ufw.conf") {
@@ -813,18 +968,20 @@ fn linux_firewall(port: u16) -> FirewallState {
             return FirewallState::Allowed;
         }
     }
-    if let Some(state) = command_any_stdout(&SYSTEMCTL, &["is-active", "ufw"]) {
+    if let Some(state) = command_any_stdout(&SYSTEMCTL, &["is-active", "ufw"], deadline) {
         match state.trim() {
             "inactive" | "failed" => return FirewallState::Allowed,
             "active" | "activating" => return FirewallState::Unknown,
             _ => {}
         }
     }
-    if let Some(state) = command_output(&FIREWALL_CMD, &["--state"]) {
+    if let Some(state) = command_output_until(&FIREWALL_CMD, &["--state"], deadline) {
         match state.trim() {
             "not running" => return FirewallState::Allowed,
             "running" => {
-                if let Some(ports) = command_output(&FIREWALL_CMD, &["--list-ports"]) {
+                if let Some(ports) =
+                    command_output_until(&FIREWALL_CMD, &["--list-ports"], deadline)
+                {
                     return if firewalld_ports_allow(&ports, port) {
                         FirewallState::Allowed
                     } else {
@@ -836,7 +993,7 @@ fn linux_firewall(port: u16) -> FirewallState {
             _ => {}
         }
     }
-    if let Some(state) = command_any_stdout(&SYSTEMCTL, &["is-active", "firewalld"]) {
+    if let Some(state) = command_any_stdout(&SYSTEMCTL, &["is-active", "firewalld"], deadline) {
         match state.trim() {
             "inactive" | "failed" => return FirewallState::Allowed,
             "active" | "activating" => return FirewallState::Unknown,
@@ -887,7 +1044,9 @@ mod tests {
         assert!(adapter_excluded("Proton VPN Tunneling Adapter"));
         assert!(adapter_excluded("Microsoft Wi-Fi Direct Virtual Adapter"));
         assert!(adapter_excluded("无线局域网适配器 本地连接* 10:"));
-        assert!(adapter_excluded("Wireless LAN adapter Local Area Connection* 10:"));
+        assert!(adapter_excluded(
+            "Wireless LAN adapter Local Area Connection* 10:"
+        ));
         assert!(!adapter_excluded("以太网适配器 以太网:"));
         assert!(!adapter_excluded("Wireless LAN adapter Wi-Fi:"));
     }
@@ -902,10 +1061,7 @@ mod tests {
             Some(Ipv4Addr::new(10, 0, 0, 5))
         );
         assert_eq!(extract_ipv4("        inet 127.0.0.1/8 scope host lo"), None);
-        assert_eq!(
-            extract_ipv4("        inet 169.254.1.2/16 scope link"),
-            None
-        );
+        assert_eq!(extract_ipv4("        inet 169.254.1.2/16 scope link"), None);
     }
 
     #[test]
@@ -1165,10 +1321,7 @@ Action:                               Block
             macos_global_state("Firewall is disabled. (State = 0)"),
             Some(FirewallState::Allowed)
         );
-        assert_eq!(
-            macos_global_state("Firewall is enabled. (State = 1)"),
-            None
-        );
+        assert_eq!(macos_global_state("Firewall is enabled. (State = 1)"), None);
         assert_eq!(
             macos_global_state("Firewall is enabled. (State = 2)"),
             Some(FirewallState::Blocked)
@@ -1189,14 +1342,8 @@ Action:                               Block
 pass in proto tcp from any to any port = 7890
 block in proto tcp from any to any port = 7891
 ";
-        assert_eq!(
-            pf_rules_firewall(rules, 7890),
-            Some(FirewallState::Allowed)
-        );
-        assert_eq!(
-            pf_rules_firewall(rules, 7891),
-            Some(FirewallState::Blocked)
-        );
+        assert_eq!(pf_rules_firewall(rules, 7890), Some(FirewallState::Allowed));
+        assert_eq!(pf_rules_firewall(rules, 7891), Some(FirewallState::Blocked));
         assert_eq!(pf_rules_firewall(rules, 7892), None);
         let prefix_rules = "pass in proto tcp from any to any port = 78900\n";
         assert_eq!(
@@ -1216,14 +1363,8 @@ To                         Action      From
 22/tcp                     ALLOW       Anywhere
 7890/tcp                   ALLOW       Anywhere
 ";
-        assert_eq!(
-            ufw_status_firewall(active, 7890),
-            FirewallState::Allowed
-        );
-        assert_eq!(
-            ufw_status_firewall(active, 7891),
-            FirewallState::Blocked
-        );
+        assert_eq!(ufw_status_firewall(active, 7890), FirewallState::Allowed);
+        assert_eq!(ufw_status_firewall(active, 7891), FirewallState::Blocked);
         assert_eq!(
             ufw_status_firewall("Status: inactive\n", 7890),
             FirewallState::Allowed

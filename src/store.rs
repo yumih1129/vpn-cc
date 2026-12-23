@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::mihomo::{restrict_dir, restrict_file};
 use crate::config::{
-    default_rules, normalize_dns_servers, normalize_rules, public_proxy, validate_port, DnsOptions,
-    Proxy, ProxyMode, PublicNode, SkippedNode,
+    default_rules, normalize_dns_servers, normalize_rules_for_nodes, public_proxy, validate_port,
+    DnsOptions, NodeTags, Proxy, ProxyMode, PublicNode, SkippedNode,
 };
 use crate::core::CoreKind;
 use crate::error::{AppError, AppResult};
@@ -96,6 +96,9 @@ pub struct Store {
     warning: Option<String>,
     saved_digest: std::sync::Mutex<Option<[u8; 32]>>,
     existed_on_disk: std::sync::atomic::AtomicBool,
+    backup_protected: std::sync::atomic::AtomicBool,
+    future_version: std::sync::atomic::AtomicBool,
+    missing_reads: std::sync::atomic::AtomicU32,
 }
 
 fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -126,6 +129,9 @@ impl Store {
             warning: None,
             saved_digest: std::sync::Mutex::new(None),
             existed_on_disk: std::sync::atomic::AtomicBool::new(false),
+            backup_protected: std::sync::atomic::AtomicBool::new(false),
+            future_version: std::sync::atomic::AtomicBool::new(false),
+            missing_reads: std::sync::atomic::AtomicU32::new(0),
         };
         if file_path != legacy_path
             && !legacy_path.as_os_str().is_empty()
@@ -140,8 +146,9 @@ impl Store {
             }
             let content = fs::read_to_string(&legacy_path)
                 .map_err(|error| AppError::internal(format!("迁移旧设置文件失败：{error}")))?;
-            atomic_write_text(&file_path, &content, true)
-                .map_err(|error| AppError::internal(format!("迁移旧设置文件失败：{}", error.message)))?;
+            atomic_write_text(&file_path, &content, true).map_err(|error| {
+                AppError::internal(format!("迁移旧设置文件失败：{}", error.message))
+            })?;
         }
         store.read()?;
         Ok(store)
@@ -155,59 +162,7 @@ impl Store {
         Self::load(None, Some(dir))
     }
 
-    fn read(&mut self) -> AppResult<()> {
-        let content = match fs::read_to_string(&self.file_path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.settings = Settings::default();
-                if let Ok(mut digest) = self.saved_digest.lock() {
-                    *digest = None;
-                }
-                self.existed_on_disk
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let parsed: Settings = match serde_json::from_str(&content) {
-            Ok(parsed) => parsed,
-            Err(_) => {
-                let corrupt = self.corrupt_path();
-                let _ = fs::rename(&self.file_path, &corrupt);
-                let backup_path = backup_path_for(&self.file_path);
-                let recovered = fs::read_to_string(&backup_path)
-                    .ok()
-                    .and_then(|body| serde_json::from_str::<Settings>(&body).ok());
-                self.warning = Some(match recovered {
-                    Some(settings) => {
-                        self.settings = settings;
-                        format!(
-                            "本地设置文件已损坏，已隔离为 {} 并从备份恢复：{}",
-                            corrupt.display(),
-                            backup_path.display()
-                        )
-                    }
-                    None => {
-                        self.settings = Settings::default();
-                        format!(
-                            "本地设置文件已损坏，已隔离为 {} 并重置为默认设置",
-                            corrupt.display()
-                        )
-                    }
-                });
-                self.settings.version = SETTINGS_VERSION;
-                if let Ok(mut digest) = self.saved_digest.lock() {
-                    *digest = None;
-                }
-                self.existed_on_disk.store(
-                    self.file_path.is_file(),
-                    std::sync::atomic::Ordering::SeqCst,
-                );
-                let _ = self.save();
-                return Ok(());
-            }
-        };
-        let mut settings = parsed;
+    fn normalize_settings(mut settings: Settings) -> (Settings, bool, Option<String>) {
         if settings.rules.is_empty() {
             settings.rules = default_rules();
         }
@@ -249,6 +204,7 @@ impl Store {
             settings.rules = default_rules();
             migrated = true;
         }
+        let mut future_warning = None;
         if settings.version < SETTINGS_VERSION {
             if settings.version < 2 && settings.refresh_minutes == 60 {
                 settings.refresh_minutes = DEFAULT_REFRESH_MINUTES;
@@ -256,18 +212,177 @@ impl Store {
             settings.version = SETTINGS_VERSION;
             migrated = true;
         } else if settings.version > SETTINGS_VERSION {
-            self.warning = Some(format!(
+            future_warning = Some(format!(
                 "设置文件版本（{}）高于当前程序支持的版本（{}），已按兼容模式读取",
                 settings.version, SETTINGS_VERSION
             ));
         }
+        (settings, migrated, future_warning)
+    }
+
+    fn read_text_with_retry(path: &Path) -> std::io::Result<String> {
+        match fs::read_to_string(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                fs::read_to_string(path)
+            }
+            other => other,
+        }
+    }
+
+    fn recover_corrupt(&mut self, observed: &str) -> AppResult<()> {
+        let corrupt = self.corrupt_path();
+        atomic_write_text(&corrupt, observed, true)?;
+        if !replace_lock_if_matches(&self.file_path, observed, b"") {
+            let _ = fs::remove_file(&corrupt);
+            let current = fs::read(&self.file_path);
+            match &current {
+                Ok(current) if current.as_slice() != observed.as_bytes() => return self.read(),
+                _ => {
+                    self.settings = Settings::default();
+                    self.warning = Some(
+                        "本地设置文件已变化，未隔离本次读到的损坏内容；已停止自动覆盖以保护新设置，请刷新后重试".to_string(),
+                    );
+                    self.existed_on_disk
+                        .store(current.is_ok(), std::sync::atomic::Ordering::SeqCst);
+                    self.backup_protected
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    self.future_version
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(mut digest) = self.saved_digest.lock() {
+                        *digest = current.ok().map(|bytes| digest_bytes(&bytes));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if self.file_path.exists() && !remove_file_if_matches(&self.file_path, "") {
+            self.backup_protected
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.warning = Some(format!(
+                "损坏设置已隔离，但清理原文件时发现文件已变化；已停止自动覆盖以保护新设置，请手动检查 {}",
+                self.file_path.display()
+            ));
+            self.existed_on_disk
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut digest) = self.saved_digest.lock() {
+                *digest = fs::read(&self.file_path)
+                    .ok()
+                    .map(|bytes| digest_bytes(&bytes));
+            }
+            return Ok(());
+        }
+        let backup_path = backup_path_for(&self.file_path);
+        let recovered = fs::read_to_string(&backup_path)
+            .ok()
+            .and_then(|body| serde_json::from_str::<Settings>(&body).ok());
+        let mut future = false;
+        self.warning = Some(match recovered {
+            Some(parsed) => {
+                let (settings, _, future_warning) = Self::normalize_settings(parsed);
+                future = future_warning.is_some();
+                self.settings = settings;
+                let mut warning = format!(
+                    "本地设置文件已损坏，已隔离为 {} 并从备份恢复：{}",
+                    corrupt.display(),
+                    backup_path.display()
+                );
+                if let Some(future_warning) = future_warning {
+                    warning.push_str(&format!("；{future_warning}"));
+                }
+                warning
+            }
+            None => {
+                self.settings = Settings::default();
+                format!(
+                    "本地设置文件已损坏，已隔离为 {} 并重置为默认设置",
+                    corrupt.display()
+                )
+            }
+        });
+        if let Ok(mut digest) = self.saved_digest.lock() {
+            *digest = None;
+        }
+        self.existed_on_disk
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.backup_protected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.future_version
+            .store(future, std::sync::atomic::Ordering::SeqCst);
+        if !future {
+            let _ = self.save();
+        }
+        Ok(())
+    }
+
+    fn read(&mut self) -> AppResult<()> {
+        let content = match Self::read_text_with_retry(&self.file_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let backup_path = backup_path_for(&self.file_path);
+                if let Some(parsed) = fs::read_to_string(&backup_path)
+                    .ok()
+                    .and_then(|body| serde_json::from_str::<Settings>(&body).ok())
+                {
+                    let (settings, _migrated, future_warning) = Self::normalize_settings(parsed);
+                    let future = future_warning.is_some();
+                    self.settings = settings;
+                    let mut warning =
+                        format!("本地设置文件缺失，已从备份恢复：{}", backup_path.display());
+                    if let Some(future_warning) = future_warning {
+                        warning.push_str(&format!("；{future_warning}"));
+                    }
+                    self.warning = Some(warning);
+                    if let Ok(mut digest) = self.saved_digest.lock() {
+                        *digest = None;
+                    }
+                    self.existed_on_disk
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.backup_protected
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.future_version
+                        .store(future, std::sync::atomic::Ordering::SeqCst);
+                    if !future {
+                        let _ = self.save();
+                    }
+                    return Ok(());
+                }
+                self.settings = Settings::default();
+                if let Ok(mut digest) = self.saved_digest.lock() {
+                    *digest = None;
+                }
+                self.existed_on_disk
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                self.backup_protected
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                self.future_version
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let parsed: Settings = match serde_json::from_str(&content) {
+            Ok(parsed) => parsed,
+            Err(_) => return self.recover_corrupt(&content),
+        };
+        let (settings, migrated, future_warning) = Self::normalize_settings(parsed);
+        self.missing_reads
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let future = future_warning.is_some();
+        if let Some(warning) = future_warning {
+            self.warning = Some(warning);
+        }
         self.settings = settings;
         self.existed_on_disk
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.backup_protected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.future_version
+            .store(future, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut digest) = self.saved_digest.lock() {
             *digest = Some(digest_bytes(content.as_bytes()));
         }
-        if migrated {
+        if migrated && !future {
             self.save()?;
         }
         Ok(())
@@ -290,11 +405,81 @@ impl Store {
         &self.settings
     }
 
+    pub fn replace_settings(&mut self, settings: Settings) -> AppResult<()> {
+        let previous = self.settings.clone();
+        self.settings = settings;
+        self.persist(previous)
+    }
+
     pub fn file_path(&self) -> &Path {
         &self.file_path
     }
 
+    pub fn needs_reload(&self) -> bool {
+        match fs::read(&self.file_path) {
+            Ok(bytes) => {
+                self.missing_reads
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                let saved = *self
+                    .saved_digest
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match saved {
+                    Some(saved) => digest_bytes(&bytes) != saved,
+                    None => !self
+                        .existed_on_disk
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let missing = self
+                    .missing_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if self
+                    .existed_on_disk
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && missing >= 2
+                {
+                    self.backup_protected
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.existed_on_disk
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && missing >= 2
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn save(&self) -> AppResult<()> {
+        if self
+            .backup_protected
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::conflict(
+                "本地设置文件损坏且无法隔离，已禁止自动覆盖；请手动备份或修复后重启 vpn-cc",
+            ));
+        }
+        if self
+            .future_version
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppError::conflict(
+                "设置文件版本高于当前程序支持的版本，已按只读模式打开；请升级 vpn-cc 后再修改设置",
+            ));
+        }
+        if let Some(parent) = self.file_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+                if !restrict_dir(parent) {
+                    return Err(AppError::internal(format!(
+                        "无法收紧目录权限：{}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
         let _lock = SaveLock::acquire(&self.file_path)?;
         let existed = self
             .existed_on_disk
@@ -319,12 +504,22 @@ impl Store {
                 }
             }
             drop(base);
-            let _ = fs::copy(&self.file_path, backup_path_for(&self.file_path));
+            if !self
+                .backup_protected
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let backup_body = fs::read(&self.file_path)?;
+                atomic_write_bytes(&backup_path_for(&self.file_path), &backup_body, true)?;
+            }
         }
         let body = json_body(&self.settings)?;
         atomic_write_text(&self.file_path, &body, true)?;
         self.existed_on_disk
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.missing_reads
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.backup_protected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut digest) = self.saved_digest.lock() {
             *digest = Some(digest_bytes(body.as_bytes()));
         }
@@ -338,83 +533,180 @@ impl Store {
         PathBuf::from(name)
     }
 
+    fn persist(&mut self, previous: Settings) -> AppResult<()> {
+        match self.save() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.settings = previous;
+                Err(error)
+            }
+        }
+    }
+
+    fn validate_rules_for_settings(settings: &Settings, raw: &[String]) -> AppResult<Vec<String>> {
+        let all_tags = NodeTags::new(&settings.proxies)?;
+        let normalized = normalize_rules_for_nodes(raw, &all_tags)?;
+        let issues = crate::config::check_rules(settings.core_type, &normalized);
+        if !issues.is_empty() {
+            let unsupported: std::collections::HashSet<&str> =
+                issues.iter().map(|issue| issue.kind.as_str()).collect();
+            let rules = normalized
+                .iter()
+                .filter(|rule| unsupported.contains(crate::config::rule_kind(rule).as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(AppError::bad_request(format!(
+                "当前 {} 核心不支持以下分流规则：{rules}",
+                settings.core_type.label()
+            )));
+        }
+        let supported: Vec<&Proxy> = settings
+            .proxies
+            .iter()
+            .filter(|proxy| match settings.core_type {
+                CoreKind::Mihomo => true,
+                CoreKind::Xray => crate::config::xray::supports_proxy(proxy),
+                CoreKind::SingBox => crate::config::singbox::supports_proxy(proxy),
+            })
+            .collect();
+        let tags = NodeTags::from_proxies(supported.iter().copied())?;
+        normalize_rules_for_nodes(&normalized, &tags).map_err(|_| {
+            AppError::bad_request(format!(
+                "分流规则包含当前 {} 核心不支持的节点，请移除对应规则或更换节点",
+                settings.core_type.label()
+            ))
+        })
+    }
+
     pub fn set_subscription(&mut self, url: &str, result: &SubResult) -> AppResult<()> {
-        self.settings.subscription_url = url.to_string();
-        self.settings.updated_at = Some(now_iso());
-        self.settings.proxies = result.proxies.clone();
-        self.settings.skipped = result.skipped.clone();
+        let previous = self.settings.clone();
+        let mut candidate = previous.clone();
+        candidate.subscription_url = url.to_string();
+        candidate.updated_at = Some(now_iso());
+        candidate.proxies = result.proxies.clone();
+        candidate.skipped = result.skipped.clone();
         if !result
             .proxies
             .iter()
-            .any(|proxy| proxy.name == self.settings.selected_node)
+            .any(|proxy| proxy.name == candidate.selected_node)
         {
-            self.settings.selected_node = result
+            candidate.selected_node = result
                 .proxies
                 .first()
                 .map(|proxy| proxy.name.clone())
                 .unwrap_or_default();
         }
-        self.save()
+        candidate.rules = Self::validate_rules_for_settings(&candidate, &candidate.rules)
+            .map_err(|error| AppError::bad_request(format!("订阅更新失败：{}", error.message)))?;
+        self.settings = candidate;
+        self.persist(previous)
     }
 
     pub fn set_selected_node(&mut self, name: &str) -> AppResult<()> {
+        let previous = self.settings.clone();
         self.settings.selected_node = name.to_string();
-        self.save()
+        self.persist(previous)
+    }
+
+    pub fn restore_selected_node_if_current(
+        &mut self,
+        previous: &str,
+        expected: &str,
+    ) -> AppResult<()> {
+        if self.settings.selected_node != expected {
+            return Err(AppError::conflict(
+                "节点选择已在并发操作中变更，未覆盖新选择",
+            ));
+        }
+        self.set_selected_node(previous)
     }
 
     pub fn set_proxy_mode(&mut self, mode: ProxyMode) -> AppResult<()> {
+        let previous = self.settings.clone();
         self.settings.proxy_mode = mode;
-        self.save()
+        self.persist(previous)
     }
 
     pub fn set_mixed_port(&mut self, port: u16) -> AppResult<()> {
         validate_port(port as u32, "监听端口")?;
+        let previous = self.settings.clone();
         self.settings.mixed_port = port;
-        self.save()
+        self.persist(previous)
     }
 
     pub fn set_rules(&mut self, raw: &[String]) -> AppResult<Vec<String>> {
-        let rules = normalize_rules(raw)?;
+        let rules = Self::validate_rules_for_settings(&self.settings, raw)?;
+        let previous = self.settings.clone();
         self.settings.rules = rules.clone();
-        self.save()?;
+        self.persist(previous)?;
         Ok(rules)
     }
 
     pub fn reset_rules(&mut self) -> AppResult<Vec<String>> {
-        self.settings.rules = default_rules();
-        self.save()?;
-        Ok(self.settings.rules.clone())
+        let previous = self.settings.clone();
+        let rules = Self::validate_rules_for_settings(&self.settings, &default_rules())?;
+        self.settings.rules = rules.clone();
+        self.persist(previous)?;
+        Ok(rules)
     }
 
     pub fn set_block_ads(&mut self, enabled: bool) -> AppResult<()> {
+        let previous = self.settings.clone();
         self.settings.block_ads = enabled;
-        self.save()
+        self.persist(previous)
     }
 
     pub fn set_ipv6(&mut self, enabled: bool) -> AppResult<()> {
+        let previous = self.settings.clone();
         self.settings.ipv6 = enabled;
-        self.save()
+        self.persist(previous)
     }
 
     pub fn set_dns(&mut self, dns: DnsOptions) -> AppResult<DnsOptions> {
-        let normalized = DnsOptions {
-            enabled: dns.enabled,
-            domestic: normalize_dns_servers(&dns.domestic)?,
-            foreign: normalize_dns_servers(&dns.foreign)?,
+        let previous = self.settings.clone();
+        let normalized = if dns.enabled {
+            DnsOptions {
+                enabled: true,
+                domestic: normalize_dns_servers(&dns.domestic)?,
+                foreign: normalize_dns_servers(&dns.foreign)?,
+            }
+        } else {
+            let domestic = if dns.domestic.iter().all(|item| item.trim().is_empty()) {
+                self.settings.dns.domestic.clone()
+            } else {
+                normalize_dns_servers(&dns.domestic)?
+            };
+            let foreign = if dns.foreign.iter().all(|item| item.trim().is_empty()) {
+                self.settings.dns.foreign.clone()
+            } else {
+                normalize_dns_servers(&dns.foreign)?
+            };
+            DnsOptions {
+                enabled: false,
+                domestic,
+                foreign,
+            }
         };
         self.settings.dns = normalized.clone();
-        self.save()?;
+        self.persist(previous)?;
         Ok(normalized)
     }
 
     pub fn set_lan_share(&mut self, enabled: bool) -> AppResult<()> {
+        let previous = self.settings.clone();
         self.settings.lan_share = enabled;
-        self.save()
+        self.persist(previous)
     }
 
     pub fn set_core_kind(&mut self, kind: CoreKind) -> AppResult<()> {
-        self.settings.core_type = kind;
-        self.save()
+        let previous = self.settings.clone();
+        let mut candidate = previous.clone();
+        candidate.core_type = kind;
+        candidate.rules = Self::validate_rules_for_settings(&candidate, &candidate.rules)
+            .map_err(|error| AppError::bad_request(format!("无法切换核心：{}", error.message)))?;
+        self.settings = candidate;
+        self.persist(previous)
     }
 
     pub fn set_refresh_minutes(&mut self, minutes: u32) -> AppResult<()> {
@@ -423,8 +715,9 @@ impl Store {
                 "刷新周期仅支持 15 / 30 / 60 分钟".to_string(),
             ));
         }
+        let previous = self.settings.clone();
         self.settings.refresh_minutes = minutes;
-        self.save()
+        self.persist(previous)
     }
 
     pub fn set_xray_conn_minutes(&mut self, minutes: u32) -> AppResult<()> {
@@ -434,8 +727,9 @@ impl Store {
                 MAX_XRAY_CONN_MINUTES
             )));
         }
+        let previous = self.settings.clone();
         self.settings.xray_conn_minutes = minutes;
-        self.save()
+        self.persist(previous)
     }
 
     pub fn set_mirrors(&mut self, mirrors: &[String]) -> AppResult<Vec<String>> {
@@ -453,14 +747,16 @@ impl Store {
                 crate::install::MAX_MIRRORS
             )));
         }
+        let previous = self.settings.clone();
         self.settings.mirrors = normalized.clone();
-        self.save()?;
+        self.persist(previous)?;
         Ok(normalized)
     }
 
     pub fn set_mirror_mode(&mut self, mode: crate::install::MirrorMode) -> AppResult<()> {
+        let previous = self.settings.clone();
         self.settings.mirror_mode = mode;
-        self.save()
+        self.persist(previous)
     }
 
     pub fn summary(&self) -> SubscriptionSummary {
@@ -505,38 +801,59 @@ pub fn temp_path_for(target: &Path) -> PathBuf {
 }
 
 pub fn replace_file(temporary: &Path, target: &Path) -> AppResult<()> {
-    if let Err(error) = fs::rename(temporary, target) {
-        if !cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        fn wide(path: &Path) -> Vec<u16> {
+            path.as_os_str().encode_wide().chain(Some(0)).collect()
+        }
+        let source = wide(temporary);
+        let destination = wide(target);
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            let error = std::io::Error::last_os_error();
             let _ = fs::remove_file(temporary);
             return Err(error.into());
         }
-    } else {
-        return Ok(());
+        Ok(())
     }
-    let backup = temp_path_for(target);
-    let had_target = fs::rename(target, &backup).is_ok();
-    match fs::rename(temporary, target) {
-        Ok(()) => {
-            if had_target {
-                let _ = fs::remove_file(&backup);
-            }
-            Ok(())
-        }
-        Err(error) => {
-            if had_target {
-                let _ = fs::rename(&backup, target);
-            }
+    #[cfg(not(windows))]
+    {
+        if let Err(error) = fs::rename(temporary, target) {
             let _ = fs::remove_file(temporary);
-            Err(error.into())
+            return Err(error.into());
         }
+        Ok(())
     }
 }
 
-pub fn atomic_write_text(file_path: &Path, body: &str, private: bool) -> AppResult<()> {
+pub fn atomic_write_bytes(file_path: &Path, body: &[u8], private: bool) -> AppResult<()> {
     use std::io::Write;
     if let Some(parent) = file_path.parent() {
-        fs::create_dir_all(parent)?;
-        restrict_dir(parent);
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+            if private && !restrict_dir(parent) {
+                return Err(AppError::internal(format!(
+                    "无法收紧目录权限：{}",
+                    parent.display()
+                )));
+            }
+            if !private {
+                let _ = restrict_dir(parent);
+            }
+        }
     }
     let temporary = temp_path_for(file_path);
     {
@@ -545,18 +862,14 @@ pub fn atomic_write_text(file_path: &Path, body: &str, private: bool) -> AppResu
             .create(true)
             .truncate(true)
             .open(&temporary)?;
-        file.write_all(body.as_bytes())?;
+        file.write_all(body)?;
         file.sync_all()?;
     }
-    if private {
-        #[cfg(not(windows))]
-        restrict_file(&temporary);
+    if private && !restrict_file(&temporary) {
+        let _ = fs::remove_file(&temporary);
+        return Err(AppError::internal("无法收紧设置文件权限"));
     }
     replace_file(&temporary, file_path)?;
-    if private {
-        #[cfg(windows)]
-        restrict_file(file_path);
-    }
     #[cfg(unix)]
     if let Some(parent) = file_path.parent() {
         if let Ok(dir) = fs::File::open(parent) {
@@ -566,8 +879,659 @@ pub fn atomic_write_text(file_path: &Path, body: &str, private: bool) -> AppResu
     Ok(())
 }
 
+pub fn atomic_write_text(file_path: &Path, body: &str, private: bool) -> AppResult<()> {
+    atomic_write_bytes(file_path, body.as_bytes(), private)
+}
+
+pub fn atomic_copy_file(source: &Path, target: &Path, private: bool) -> AppResult<()> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+            if private && !restrict_dir(parent) {
+                return Err(AppError::internal(format!(
+                    "无法收紧目录权限：{}",
+                    parent.display()
+                )));
+            }
+            if !private {
+                let _ = restrict_dir(parent);
+            }
+        }
+    }
+    let temporary = temp_path_for(target);
+    let copied = (|| -> AppResult<()> {
+        let mut input = fs::File::open(source)?;
+        let mut output = fs::File::create(&temporary)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if private && !restrict_file(&temporary) {
+        let _ = fs::remove_file(&temporary);
+        return Err(AppError::internal("无法收紧设置文件权限"));
+    }
+    replace_file(&temporary, target)?;
+    #[cfg(unix)]
+    if let Some(parent) = target.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LockFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+fn lock_file_identity(meta: &fs::Metadata) -> LockFileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        LockFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        LockFileIdentity {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+fn read_lock_snapshot(path: &Path) -> Option<(String, LockFileIdentity)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    Some((content, lock_file_identity(&meta)))
+}
+
+fn lock_side_path(path: &Path, kind: &str) -> PathBuf {
+    let mut side = path.as_os_str().to_os_string();
+    side.push(format!(".{kind}"));
+    PathBuf::from(side)
+}
+
+fn file_stale_longer_than(path: &Path, age: std::time::Duration) -> bool {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|elapsed| elapsed > age)
+}
+
+fn is_sentinel_content(content: &str) -> bool {
+    content.trim_start().starts_with("sentinel:")
+}
+
+fn acquire_retire_sentinel(path: &Path) -> Option<PathBuf> {
+    use std::io::Write;
+    let sentinel = lock_side_path(path, "retire-sentinel");
+    for attempt in 0..2 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sentinel)
+        {
+            Ok(mut file) => {
+                let token = sentinel_content();
+                if file.write_all(token.as_bytes()).is_err() || file.sync_all().is_err() {
+                    drop(file);
+                    let _ = fs::remove_file(&sentinel);
+                    return None;
+                }
+                return Some(sentinel);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempt == 0
+                    && file_stale_longer_than(&sentinel, std::time::Duration::from_secs(30))
+                {
+                    let sidecar = fs::read_to_string(&sentinel).unwrap_or_default();
+                    let path_missing = !path.exists();
+                    let path_content = fs::read_to_string(path).unwrap_or_default();
+                    let path_sentinel = is_sentinel_content(&path_content);
+                    let stale_sidecar_sentinel = is_sentinel_content(&sidecar);
+                    let path_sentinel_stale = path_sentinel
+                        && file_stale_longer_than(path, std::time::Duration::from_secs(30));
+                    if stale_sidecar_sentinel
+                        || path_missing
+                        || path_sentinel_stale
+                        || !path_sentinel
+                    {
+                        let _ = fs::remove_file(&sentinel);
+                        continue;
+                    }
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn sentinel_content() -> String {
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    format!("sentinel:{}:{stamp}:{seq}", std::process::id())
+}
+
+pub(crate) fn replace_text_file_if_matches(path: &Path, expected: &str, replacement: &str) -> bool {
+    replace_lock_if_matches(path, expected, replacement.as_bytes())
+}
+
+pub(crate) fn rename_file_if_matches(path: &Path, target: &Path, expected: &str) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        rename_file_if_matches_exchange(path, target, expected)
+    }
+    #[cfg(windows)]
+    {
+        rename_file_if_matches_windows(path, target, expected)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        rename_file_if_matches_fallback(path, target, expected)
+    }
+}
+
+pub(crate) fn remove_file_if_matches(path: &Path, expected: &str) -> bool {
+    let target = temp_path_for(path);
+    if !rename_file_if_matches(path, &target, expected) {
+        return false;
+    }
+    let _ = fs::remove_file(target);
+    true
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_file_if_matches_exchange(path: &Path, target: &Path, expected: &str) -> bool {
+    let Some((snapshot, _)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let Some(sentinel) = write_lock_replacement(path, b"") else {
+        return false;
+    };
+    let Some((latest, identity)) = read_lock_snapshot(path) else {
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    };
+    if latest != expected {
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    if !exchange_lock_paths(path, &sentinel) {
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    let matched = read_lock_snapshot(&sentinel).is_some_and(|(swapped, swapped_identity)| {
+        swapped == expected && swapped_identity == identity
+    });
+    if !matched {
+        if !exchange_lock_paths(path, &sentinel) {
+            let _ = fs::rename(&sentinel, path);
+        }
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    let moved = fs::rename(&sentinel, target).is_ok();
+    if !moved {
+        if !exchange_lock_paths(path, &sentinel) {
+            let _ = fs::rename(&sentinel, path);
+        }
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    let _ = fs::remove_file(path);
+    true
+}
+
+#[cfg(windows)]
+fn rename_file_if_matches_windows(path: &Path, target: &Path, expected: &str) -> bool {
+    let Some((snapshot, _)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let Some(replacement) = write_lock_replacement(path, b"") else {
+        return false;
+    };
+    let Some((latest, identity)) = read_lock_snapshot(path) else {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    };
+    if latest != expected {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    }
+    let backup = temp_path_for(path);
+    let _ = fs::remove_file(&backup);
+    if !replace_file_windows(path, &replacement, Some(&backup)) {
+        let _ = fs::remove_file(&replacement);
+        let _ = fs::remove_file(&backup);
+        return false;
+    }
+    let matched = read_lock_snapshot(&backup).is_some_and(|(swapped, swapped_identity)| {
+        swapped == expected && swapped_identity == identity
+    });
+    if !matched {
+        let _ = replace_file_windows(path, &backup, None);
+        let _ = fs::remove_file(&backup);
+        return false;
+    }
+    if fs::rename(&backup, target).is_err() {
+        let _ = replace_file_windows(path, &backup, None);
+        let _ = fs::remove_file(&backup);
+        return false;
+    }
+    let _ = fs::remove_file(path);
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_file_if_matches_fallback(path: &Path, target: &Path, expected: &str) -> bool {
+    let Some((snapshot, identity)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let Some((latest, latest_identity)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if latest != expected || latest_identity != identity {
+        return false;
+    }
+    fs::rename(path, target).is_ok()
+}
+
+pub(crate) fn retire_stale_lock(path: &Path, expected: &str) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        retire_stale_lock_exchange(path, expected)
+    }
+    #[cfg(windows)]
+    {
+        retire_stale_lock_windows(path, expected)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        legacy_claim_stale_lock(path, expected)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exchange_lock_paths(path: &Path, sentinel: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let (Some(path), Some(sentinel)) = (
+        CString::new(path.as_os_str().as_bytes()).ok(),
+        CString::new(sentinel.as_os_str().as_bytes()).ok(),
+    ) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        #[link(name = "c")]
+        extern "C" {
+            fn renameat2(oldfd: i32, old: *const i8, newfd: i32, new: *const i8, flags: u32)
+                -> i32;
+        }
+        const RENAME_EXCHANGE: u32 = 2;
+        unsafe {
+            renameat2(
+                -100,
+                path.as_ptr(),
+                -100,
+                sentinel.as_ptr(),
+                RENAME_EXCHANGE,
+            ) == 0
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "c")]
+        extern "C" {
+            fn renamex_np(old: *const i8, new: *const i8, flags: u32) -> i32;
+        }
+        const RENAME_SWAP: u32 = 0x2;
+        unsafe { renamex_np(path.as_ptr(), sentinel.as_ptr(), RENAME_SWAP) == 0 }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn retire_stale_lock_exchange(path: &Path, expected: &str) -> bool {
+    let Some((snapshot, _)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let Some(sentinel) = acquire_retire_sentinel(path) else {
+        return false;
+    };
+    let Some((latest, identity)) = read_lock_snapshot(path) else {
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    };
+    if latest != expected {
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    if !exchange_lock_paths(path, &sentinel) {
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    let matched = read_lock_snapshot(&sentinel).is_some_and(|(swapped, swapped_identity)| {
+        swapped == expected && swapped_identity == identity
+    });
+    if !matched {
+        if !exchange_lock_paths(path, &sentinel) {
+            let _ = fs::rename(&sentinel, path);
+        }
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    if fs::remove_file(path).is_err() {
+        if !exchange_lock_paths(path, &sentinel) {
+            let _ = fs::rename(&sentinel, path);
+        }
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    let _ = fs::remove_file(&sentinel);
+    true
+}
+
+#[cfg(windows)]
+fn replace_file_windows(replaced: &Path, replacement: &Path, backup: Option<&Path>) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *mut std::ffi::c_void,
+            reserved: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+    let replaced = wide(replaced);
+    let replacement = wide(replacement);
+    let backup = backup.map(wide);
+    let backup_ptr = backup
+        .as_ref()
+        .map_or(std::ptr::null(), |value| value.as_ptr());
+    const REPLACEFILE_WRITE_THROUGH: u32 = 0x1;
+    unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            backup_ptr,
+            REPLACEFILE_WRITE_THROUGH,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) != 0
+    }
+}
+
+#[cfg(windows)]
+fn retire_stale_lock_windows(path: &Path, expected: &str) -> bool {
+    let Some((snapshot, _)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let Some(sentinel) = acquire_retire_sentinel(path) else {
+        return false;
+    };
+    let Some((latest, identity)) = read_lock_snapshot(path) else {
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    };
+    if latest != expected {
+        let _ = fs::remove_file(&sentinel);
+        return false;
+    }
+    let backup = lock_side_path(path, "retire-backup");
+    let _ = fs::remove_file(&backup);
+    if !replace_file_windows(path, &sentinel, Some(&backup)) {
+        let _ = fs::remove_file(&sentinel);
+        let _ = fs::remove_file(&backup);
+        return false;
+    }
+    let matched = read_lock_snapshot(&backup).is_some_and(|(swapped, swapped_identity)| {
+        swapped == expected && swapped_identity == identity
+    });
+    if !matched {
+        if !replace_file_windows(path, &backup, None) {
+            let _ = fs::remove_file(path);
+            let _ = fs::rename(&backup, path);
+        }
+        let _ = fs::remove_file(&backup);
+        return false;
+    }
+    if fs::remove_file(path).is_err() {
+        let _ = replace_file_windows(path, &backup, None);
+        let _ = fs::remove_file(&backup);
+        return false;
+    }
+    let _ = fs::remove_file(&backup);
+    true
+}
+
+fn write_lock_replacement(path: &Path, body: &[u8]) -> Option<PathBuf> {
+    use std::io::Write;
+    for _ in 0..4 {
+        let replacement = temp_path_for(path);
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&replacement)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        };
+        if file.write_all(body).and_then(|_| file.sync_all()).is_err() {
+            drop(file);
+            let _ = fs::remove_file(&replacement);
+            return None;
+        }
+        return Some(replacement);
+    }
+    None
+}
+
+pub(crate) fn replace_lock_if_matches(path: &Path, expected: &str, body: &[u8]) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        replace_lock_if_matches_exchange(path, expected, body)
+    }
+    #[cfg(windows)]
+    {
+        replace_lock_if_matches_windows(path, expected, body)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        replace_lock_if_matches_fallback(path, expected, body)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn replace_lock_if_matches_exchange(path: &Path, expected: &str, body: &[u8]) -> bool {
+    let Some((snapshot, _)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let Some(replacement) = write_lock_replacement(path, body) else {
+        return false;
+    };
+    let Some((latest, identity)) = read_lock_snapshot(path) else {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    };
+    if latest != expected {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    }
+    if !exchange_lock_paths(path, &replacement) {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    }
+    let matched = read_lock_snapshot(&replacement).is_some_and(|(swapped, swapped_identity)| {
+        swapped == expected && swapped_identity == identity
+    });
+    if matched {
+        let _ = fs::remove_file(&replacement);
+        return true;
+    }
+    if !exchange_lock_paths(path, &replacement) && fs::rename(&replacement, path).is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(&replacement);
+    false
+}
+
+#[cfg(windows)]
+fn replace_lock_if_matches_windows(path: &Path, expected: &str, body: &[u8]) -> bool {
+    let Some((snapshot, _)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let Some(replacement) = write_lock_replacement(path, body) else {
+        return false;
+    };
+    let Some((latest, identity)) = read_lock_snapshot(path) else {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    };
+    if latest != expected {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    }
+    let backup = temp_path_for(path);
+    let _ = fs::remove_file(&backup);
+    if !replace_file_windows(path, &replacement, Some(&backup)) {
+        let _ = fs::remove_file(&replacement);
+        let _ = fs::remove_file(&backup);
+        return false;
+    }
+    let matched = read_lock_snapshot(&backup).is_some_and(|(swapped, swapped_identity)| {
+        swapped == expected && swapped_identity == identity
+    });
+    if !matched {
+        if !replace_file_windows(path, &backup, None) {
+            if fs::remove_file(path).is_err() || fs::rename(&backup, path).is_err() {
+                return false;
+            }
+        }
+        let _ = fs::remove_file(&backup);
+        return false;
+    }
+    let _ = fs::remove_file(&backup);
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn replace_lock_if_matches_fallback(path: &Path, expected: &str, body: &[u8]) -> bool {
+    let Some((snapshot, identity)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let Some(replacement) = write_lock_replacement(path, body) else {
+        return false;
+    };
+    let current = read_lock_snapshot(path);
+    if !current
+        .is_some_and(|(latest, latest_identity)| latest == expected && latest_identity == identity)
+    {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    }
+    if fs::rename(&replacement, path).is_err() {
+        let _ = fs::remove_file(&replacement);
+        return false;
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn legacy_claim_stale_lock(path: &Path, expected: &str) -> bool {
+    let Some((snapshot, _)) = read_lock_snapshot(path) else {
+        return false;
+    };
+    if snapshot != expected {
+        return false;
+    }
+    let claim = lock_side_path(path, "retire-claim");
+    let _ = fs::remove_file(&claim);
+    if fs::rename(path, &claim).is_err() {
+        return false;
+    }
+    let matched = fs::read_to_string(&claim)
+        .ok()
+        .is_some_and(|body| body == expected);
+    if matched {
+        let _ = fs::remove_file(&claim);
+        return true;
+    }
+    let _ = fs::rename(&claim, path);
+    let _ = fs::remove_file(&claim);
+    false
+}
+
+fn save_lock_json_owner_is_live(path: &Path, pid: u32, start: Option<&str>) -> bool {
+    if !crate::system_proxy::process_is_running(pid) {
+        return false;
+    }
+    if let Some(expected) = start.map(str::trim).filter(|value| !value.is_empty()) {
+        return crate::daemon::process_start_key(pid).as_deref() == Some(expected);
+    }
+    crate::daemon::is_managed_process(pid)
+        && crate::daemon::legacy_lock_identity_matches(path, pid)
+        && !file_stale_longer_than(path, std::time::Duration::from_secs(30))
+}
+
+#[derive(Debug)]
 struct SaveLock {
     path: PathBuf,
+    owner: String,
 }
 
 impl SaveLock {
@@ -585,32 +1549,65 @@ impl SaveLock {
             {
                 Ok(mut file) => {
                     use std::io::Write;
-                    let _ = file.write_all(std::process::id().to_string().as_bytes());
-                    let _ = file.sync_all();
-                    drop(file);
-                    return Ok(Self { path });
+                    let owner = serde_json::to_string(&serde_json::json!({
+                        "pid": std::process::id(),
+                        "processStart": crate::daemon::process_start_key(std::process::id()),
+                    }))
+                    .expect("序列化设置锁");
+                    if let Err(error) = file
+                        .write_all(owner.as_bytes())
+                        .and_then(|_| file.sync_all())
+                    {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(error.into());
+                    }
+                    return Ok(Self { path, owner });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     attempt = attempt.saturating_add(1);
                     let check_holder = attempt == 1 || attempt % 25 == 0;
-                    let holder = fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|text| text.trim().parse::<u32>().ok());
+                    let raw = fs::read_to_string(&path).unwrap_or_default();
+                    let holder = raw.trim().parse::<u32>().ok();
                     let stale = match holder {
                         Some(pid) if pid != std::process::id() && check_holder => {
-                            !crate::system_proxy::process_is_running(pid)
+                            !(crate::system_proxy::process_is_running(pid)
+                                && crate::daemon::is_managed_process(pid)
+                                && crate::daemon::legacy_lock_identity_matches(&path, pid)
+                                && !file_stale_longer_than(
+                                    &path,
+                                    std::time::Duration::from_secs(30),
+                                ))
                         }
                         Some(pid) if pid != std::process::id() => false,
-                        _ => fs::metadata(&path)
-                            .ok()
-                            .and_then(|meta| meta.modified().ok())
-                            .and_then(|time| time.elapsed().ok())
-                            .is_some_and(|elapsed| {
-                                elapsed > std::time::Duration::from_secs(30)
-                            }),
+                        Some(_) => {
+                            file_stale_longer_than(&path, std::time::Duration::from_secs(30))
+                        }
+                        None => {
+                            let owner = serde_json::from_str::<serde_json::Value>(&raw).ok();
+                            let pid = owner
+                                .as_ref()
+                                .and_then(|value| value.get("pid"))
+                                .and_then(|value| value.as_u64())
+                                .and_then(|value| u32::try_from(value).ok());
+                            let start = owner
+                                .as_ref()
+                                .and_then(|value| value.get("processStart"))
+                                .and_then(|value| value.as_str())
+                                .map(str::to_string);
+                            match pid {
+                                Some(pid) if check_holder => {
+                                    !save_lock_json_owner_is_live(&path, pid, start.as_deref())
+                                }
+                                Some(_) => false,
+                                None => file_stale_longer_than(
+                                    &path,
+                                    std::time::Duration::from_secs(30),
+                                ),
+                            }
+                        }
                     };
-                    if stale {
-                        let _ = fs::remove_file(&path);
+                    if stale && retire_stale_lock(&path, &raw) {
                         continue;
                     }
                     if std::time::Instant::now() >= deadline {
@@ -628,11 +1625,7 @@ impl SaveLock {
 
 impl Drop for SaveLock {
     fn drop(&mut self) {
-        let mine = std::process::id().to_string();
-        let current = fs::read_to_string(&self.path).unwrap_or_default();
-        if current.trim() == mine {
-            let _ = fs::remove_file(&self.path);
-        }
+        crate::store::remove_file_if_matches(&self.path, &self.owner);
     }
 }
 
@@ -645,4 +1638,458 @@ fn json_body<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
 pub fn atomic_write_json<T: Serialize>(file_path: &Path, value: &T) -> AppResult<()> {
     let body = json_body(value)?;
     atomic_write_text(file_path, &body, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn file_cas_rename_does_not_move_a_newer_file() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-file-cas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("settings.json");
+        let target = dir.join("settings.corrupt");
+        fs::write(&path, "new-valid-settings\n").expect("写入新设置");
+        assert!(!rename_file_if_matches(
+            &path,
+            &target,
+            "old-corrupt-settings"
+        ));
+        assert!(!rename_file_if_matches(
+            &path,
+            &target,
+            "new-valid-settings"
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new-valid-settings\n");
+        assert!(!target.exists());
+        assert!(rename_file_if_matches(
+            &path,
+            &target,
+            "new-valid-settings\n"
+        ));
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new-valid-settings\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn stale_lock_claim_never_replaces_a_new_lock() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-store-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("settings.json.lock");
+        fs::write(&path, "new-owner").expect("写入新锁");
+        assert!(!retire_stale_lock(&path, "old-owner"));
+        assert_eq!(fs::read_to_string(&path).expect("读取新锁"), "new-owner");
+        fs::write(&path, "old-owner").expect("写入旧锁");
+        assert!(retire_stale_lock(&path, "old-owner"));
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn concurrent_stale_lock_claims_have_one_winner() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-claim-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("settings.json.lock");
+        fs::write(&path, "stale").expect("写入旧锁");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let winners = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                let winners = winners.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if retire_stale_lock(&path, "stale") {
+                        winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("等待锁竞争线程");
+        }
+        assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn stale_lock_retire_never_deletes_a_concurrently_created_live_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-store-claim-live-race-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        for round in 0..20 {
+            let path = dir.join(format!("settings-{round}.json.lock"));
+            fs::write(&path, "stale").expect("写入旧锁");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(9));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    retire_stale_lock(&path, "stale");
+                }));
+            }
+            let creator = {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..500 {
+                        match fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)
+                        {
+                            Ok(mut file) => {
+                                use std::io::Write;
+                                let _ = file.write_all(b"live-owner");
+                                let _ = file.sync_all();
+                                return true;
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let raw = fs::read_to_string(&path).unwrap_or_default();
+                                if raw.trim() == "live-owner" {
+                                    return true;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Err(_) => return false,
+                        }
+                    }
+                    false
+                })
+            };
+            for handle in handles {
+                handle.join().expect("等待回收线程");
+            }
+            assert!(
+                creator.join().expect("等待新持有者"),
+                "新持有者应成功创建锁"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).expect("读取新锁").trim(),
+                "live-owner",
+                "并发陈旧锁回收不得删除新创建的活锁"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn fresh_sentinel_lock_is_not_reclaimed_by_save_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-sentinel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let target = dir.join("settings.json");
+        fs::write(&target, "{}").expect("写入设置");
+        let lock_path = dir.join("settings.json.lock");
+        fs::write(&lock_path, "sentinel:1:2:3").expect("写入新鲜 sentinel");
+        let error = SaveLock::acquire(&target).expect_err("新鲜 sentinel 应视为占用");
+        assert!(error.message.contains("正被其他 vpn-cc 进程写入"));
+        assert_eq!(
+            fs::read_to_string(&lock_path).expect("读取锁文件"),
+            "sentinel:1:2:3"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_lock_json_identity_prefers_matching_start() {
+        let Some(process) = crate::daemon::test_support::spawn_unmanaged_process() else {
+            return;
+        };
+        assert!(!crate::daemon::is_managed_process(process.pid));
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-json-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let target = dir.join("settings.json");
+        let lock_path = dir.join("settings.json.lock");
+        fs::write(&target, "{}").expect("写入设置");
+        fs::write(&lock_path, "{}").expect("创建锁文件");
+        assert!(save_lock_json_owner_is_live(
+            &lock_path,
+            process.pid,
+            Some(&process.process_start)
+        ));
+        assert!(!save_lock_json_owner_is_live(
+            &lock_path,
+            process.pid,
+            Some("previous-instance")
+        ));
+        assert!(!save_lock_json_owner_is_live(&lock_path, process.pid, None));
+        assert!(save_lock_json_owner_is_live(
+            &lock_path,
+            std::process::id(),
+            None
+        ));
+
+        let raw = serde_json::json!({
+            "pid": process.pid,
+            "processStart": process.process_start,
+        })
+        .to_string();
+        fs::write(&lock_path, &raw).expect("写入非受管进程锁");
+        let error = SaveLock::acquire(&target).expect_err("精确启动标识应拒绝第二实例");
+        assert!(error.message.contains("正被其他 vpn-cc 进程写入"));
+        assert_eq!(fs::read_to_string(&lock_path).expect("读取锁文件"), raw);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rules_accept_runtime_tags_for_reserved_node_names() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-store-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut settings = store.settings().clone();
+        settings.proxies.push(Proxy {
+            name: "DIRECT".to_string(),
+            kind: "http".to_string(),
+            server: "example.com".to_string(),
+            port: 443,
+            options: std::collections::BTreeMap::new(),
+        });
+        store.replace_settings(settings).expect("保存节点");
+        let rules = store
+            .set_rules(&["MATCH,DIRECT (2)".to_string()])
+            .expect("保存运行时节点出口");
+        assert_eq!(rules, vec!["MATCH,DIRECT (2)".to_string()]);
+        assert_eq!(store.settings().rules, rules);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rules_reject_nodes_unsupported_by_the_current_core() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-rule-support-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut settings = store.settings().clone();
+        settings.core_type = CoreKind::SingBox;
+        for (name, kind) in [("DIRECT", "unsupported"), ("REJECT", "http")] {
+            settings.proxies.push(Proxy {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                server: "example.com".to_string(),
+                port: 443,
+                options: std::collections::BTreeMap::new(),
+            });
+        }
+        store.replace_settings(settings).expect("保存节点");
+        let before = store.settings().rules.clone();
+        let error = store
+            .set_rules(&["MATCH,DIRECT (2)".to_string()])
+            .expect_err("不支持节点出口应报错");
+        assert!(error.message.contains("不支持"));
+        assert_eq!(store.settings().rules, before);
+        let rules = store
+            .set_rules(&["MATCH,REJECT (2)".to_string()])
+            .expect("受支持节点出口应保存");
+        assert_eq!(rules, vec!["MATCH,REJECT (2)".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_kind_change_rejects_rules_with_unsupported_nodes() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-core-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut settings = store.settings().clone();
+        settings.core_type = CoreKind::Mihomo;
+        settings.proxies.push(Proxy {
+            name: "DIRECT".to_string(),
+            kind: "unsupported".to_string(),
+            server: "example.com".to_string(),
+            port: 443,
+            options: std::collections::BTreeMap::new(),
+        });
+        store.replace_settings(settings).expect("保存节点");
+        store
+            .set_rules(&["MATCH,DIRECT (2)".to_string()])
+            .expect("Mihomo 保存节点规则");
+        let before = fs::read(store.file_path()).expect("读取设置");
+        let error = store
+            .set_core_kind(CoreKind::Xray)
+            .expect_err("Xray 不支持该节点时应拒绝切换");
+        assert!(error.message.contains("无法切换核心"));
+        assert_eq!(store.settings().core_type, CoreKind::Mihomo);
+        assert_eq!(fs::read(store.file_path()).expect("读取设置"), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscription_update_rejects_removal_of_a_rule_target() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-sub-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut settings = store.settings().clone();
+        settings.subscription_url = "https://old.example/sub".to_string();
+        settings.proxies.push(Proxy {
+            name: "DIRECT".to_string(),
+            kind: "http".to_string(),
+            server: "example.com".to_string(),
+            port: 443,
+            options: std::collections::BTreeMap::new(),
+        });
+        store.replace_settings(settings).expect("保存原订阅");
+        store
+            .set_rules(&["MATCH,DIRECT (2)".to_string()])
+            .expect("保存节点规则");
+        let before = fs::read(store.file_path()).expect("读取设置");
+        let result = SubResult {
+            proxies: Vec::new(),
+            skipped: Vec::new(),
+            source_type: "json".to_string(),
+        };
+        let error = store
+            .set_subscription("https://new.example/sub", &result)
+            .expect_err("移除规则目标节点后应拒绝订阅更新");
+        assert!(error.message.contains("订阅更新失败"));
+        assert_eq!(store.settings().subscription_url, "https://old.example/sub");
+        assert_eq!(store.settings().proxies.len(), 1);
+        assert_eq!(store.settings().rules, vec!["MATCH,DIRECT (2)".to_string()]);
+        assert_eq!(fs::read(store.file_path()).expect("读取设置"), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_node_rollback_does_not_overwrite_a_new_selection() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-selection-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        store.set_selected_node("old").expect("保存原选择");
+        store.set_selected_node("pending").expect("保存新选择");
+        store.set_selected_node("concurrent").expect("保存并发选择");
+        assert!(store
+            .restore_selected_node_if_current("old", "pending")
+            .is_err());
+        assert_eq!(store.settings().selected_node, "concurrent");
+        store
+            .restore_selected_node_if_current("old", "concurrent")
+            .expect("恢复当前选择");
+        assert_eq!(store.settings().selected_node, "old");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_dns_survives_failed_mode_restart_without_rollback() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-store-pending-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let pending = DnsOptions {
+            enabled: true,
+            domestic: vec!["223.5.5.5".to_string()],
+            foreign: vec!["https://1.1.1.1/dns-query".to_string()],
+        };
+        store.set_dns(pending.clone()).expect("保存 pending DNS");
+        store.set_proxy_mode(ProxyMode::Rule).expect("保存模式");
+        let before = fs::read(store.file_path()).expect("读取设置");
+        let failure = crate::core::MihomoCore::restart_failure(AppError::internal("启动失败"));
+        assert!(failure.message.contains("设置已保留"));
+        assert_eq!(fs::read(store.file_path()).expect("读取设置"), before);
+        assert_eq!(store.settings().dns, pending);
+        assert_eq!(store.settings().proxy_mode, ProxyMode::Rule);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_settings_clear_backup_protection_on_reload() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-store-reset-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        store
+            .backup_protected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fs::write(store.file_path(), "replacement").expect("替换设置");
+        store.reload().expect("重新读取设置");
+        assert!(!store
+            .backup_protected
+            .load(std::sync::atomic::Ordering::SeqCst));
+        store
+            .backup_protected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fs::remove_file(store.file_path()).expect("删除设置");
+        store.reload().expect("重新读取缺失设置");
+        assert!(!store
+            .backup_protected
+            .load(std::sync::atomic::Ordering::SeqCst));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protected_corrupt_settings_are_not_overwritten() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-protected-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        store.save().expect("保存初始设置");
+        let before = fs::read(store.file_path()).expect("读取设置");
+        store
+            .backup_protected
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(store.set_mixed_port(12345).is_err());
+        assert_eq!(fs::read(store.file_path()).expect("读取设置"), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_permanent_settings_deletion_after_two_reads() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-store-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let store = Store::in_directory(&dir).expect("加载设置");
+        store.save().expect("保存初始设置");
+        fs::remove_file(store.file_path()).expect("删除设置");
+        assert!(!store.needs_reload());
+        assert!(store.needs_reload());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_settings_rolls_back_memory_when_save_is_rejected() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-store-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let previous_port = store.settings().mixed_port;
+        store
+            .future_version
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut next = store.settings().clone();
+        next.mixed_port = 12345;
+        assert!(store.replace_settings(next).is_err());
+        assert_eq!(store.settings().mixed_port, previous_port);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

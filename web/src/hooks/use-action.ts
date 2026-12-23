@@ -1,28 +1,62 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { errorMessage } from '@/lib/format'
 
-export function useAction(connected: boolean) {
+export function useAction(
+  connected: boolean,
+  refresh?: () => Promise<void>,
+) {
   const [busy, setBusy] = useState<string | null>(null)
+  const busyRef = useRef<string | null>(null)
+  const actionSequence = useRef(0)
+  const mountedRef = useRef(true)
+  const connectedRef = useRef(connected)
+  connectedRef.current = connected
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      actionSequence.current += 1
+    }
+  }, [])
 
   async function run<T>(
     key: string,
     action: () => Promise<T>,
     options: { silentSuccess?: boolean } = {},
   ): Promise<T | undefined> {
+    if (busyRef.current !== null || !mountedRef.current) return undefined
+    const actionId = ++actionSequence.current
+    busyRef.current = key
     setBusy(key)
     try {
       const result = await action()
-      if (!connected && !options.silentSuccess) {
-        const message = (result as { message?: string } | undefined)?.message
-        if (message) toast.success(message)
+      if (!mountedRef.current || actionId !== actionSequence.current) return undefined
+      if (!connectedRef.current) {
+        if (!options.silentSuccess) {
+          const data = result as unknown as
+            | { message?: string; messages?: string[]; job?: { message?: string } }
+            | undefined
+          const messages = Array.isArray(data?.messages)
+            ? data.messages.filter(Boolean).join('；')
+            : ''
+          const message = data?.message ?? (messages || data?.job?.message)
+          if (message) toast.success(message)
+        }
       }
+      if (refresh) void refresh()
       return result
     } catch (error) {
-      toast.error(errorMessage(error))
+      if (mountedRef.current && actionId === actionSequence.current) {
+        toast.error(errorMessage(error))
+      }
       return undefined
     } finally {
-      setBusy((current) => (current === key ? null : current))
+      if (mountedRef.current && actionId === actionSequence.current) {
+        if (busyRef.current === key) busyRef.current = null
+        setBusy((current) => (current === key ? null : current))
+      }
     }
   }
 

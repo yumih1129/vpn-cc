@@ -124,7 +124,11 @@ fn asset_file_name(kind: CoreKind, platform: &str, arch: &str) -> AppResult<Stri
         }
         CoreKind::SingBox => {
             let version = SINGBOX_VERSION.trim_start_matches('v');
-            let extension = if platform == "windows" { "zip" } else { "tar.gz" };
+            let extension = if platform == "windows" {
+                "zip"
+            } else {
+                "tar.gz"
+            };
             Ok(format!("sing-box-{version}-{platform}-{arch}.{extension}"))
         }
     }
@@ -300,6 +304,10 @@ pub(crate) fn mirror_direct() -> bool {
         .unwrap_or(false)
 }
 
+fn is_https_prefix(value: &str) -> bool {
+    value.len() > 8 && value.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+}
+
 pub(crate) fn mirror_prefixes() -> Vec<String> {
     let raw = std::env::var(MIRROR_ENV)
         .unwrap_or_default()
@@ -312,9 +320,7 @@ pub(crate) fn mirror_prefixes() -> Vec<String> {
         if let Some((mirrors, _)) = stored_mirrors() {
             let secure: Vec<String> = mirrors
                 .into_iter()
-                .filter(|value| {
-                    value.len() > 8 && value[..8].eq_ignore_ascii_case("https://")
-                })
+                .filter(|value| is_https_prefix(value))
                 .collect();
             if !secure.is_empty() {
                 return secure;
@@ -328,7 +334,7 @@ pub(crate) fn mirror_prefixes() -> Vec<String> {
     raw.split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("direct"))
-        .filter(|value| value.len() > 8 && value[..8].eq_ignore_ascii_case("https://"))
+        .filter(|value| is_https_prefix(value))
         .map(|value| {
             if value.ends_with('/') {
                 value.to_string()
@@ -337,6 +343,18 @@ pub(crate) fn mirror_prefixes() -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn download_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("重定向次数过多")
+        } else if attempt.url().scheme() != "https" {
+            attempt.error("仅允许 HTTPS 重定向")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 pub(crate) fn mirror_label(prefix: &str) -> String {
@@ -535,7 +553,16 @@ async fn resolve_download_url(
                 mode.label()
             );
         }
-        match usable_lines(client, kind.label(), group, &manual, false, line_order(mode)).await {
+        match usable_lines(
+            client,
+            kind.label(),
+            group,
+            &manual,
+            false,
+            line_order(mode),
+        )
+        .await
+        {
             Ok(lines) => return Ok(lines),
             Err(error) => last_error = Some(error),
         }
@@ -788,12 +815,234 @@ fn cleanup_staging(core_dir: &Path) {
             continue;
         };
         if name.starts_with('.') && name.ends_with(".tmp") {
-            let _ = fs::remove_file(entry.path());
+            let old = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|elapsed| elapsed > Duration::from_secs(300));
+            if old {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct InstallLockOwner {
+    pid: u32,
+    #[serde(rename = "processStart")]
+    process_start: Option<String>,
+}
+
+enum InstallLockHolder {
+    Json(InstallLockOwner),
+    LegacyPid(u32),
+    Invalid,
+}
+
+pub struct InstallLock {
+    path: PathBuf,
+    owner: InstallLockOwner,
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return;
+        };
+        if matches!(parse_install_lock_holder(&raw), InstallLockHolder::Json(owner) if owner == self.owner)
+        {
+            let tombstone = format!("retired:{}:{}", std::process::id(), crate::store::now_iso());
+            if crate::store::replace_lock_if_matches(&self.path, &raw, tombstone.as_bytes()) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+pub const INSTALL_LOCK_HELD_ENV: &str = "VPN_CC_INSTALL_LOCK_HELD";
+pub const INSTALL_LOCK_OWNER_PID_ENV: &str = "VPN_CC_INSTALL_LOCK_OWNER_PID";
+pub const INSTALL_LOCK_OWNER_START_ENV: &str = "VPN_CC_INSTALL_LOCK_OWNER_START";
+
+impl InstallLock {
+    pub fn child_env(&self) -> [(&'static str, String); 3] {
+        [
+            (INSTALL_LOCK_HELD_ENV, "1".to_string()),
+            (INSTALL_LOCK_OWNER_PID_ENV, self.owner.pid.to_string()),
+            (
+                INSTALL_LOCK_OWNER_START_ENV,
+                self.owner.process_start.clone().unwrap_or_default(),
+            ),
+        ]
+    }
+}
+
+pub fn install_lock_held_by_parent() -> bool {
+    std::env::var(INSTALL_LOCK_HELD_ENV).as_deref() == Ok("1")
+}
+
+pub fn core_install_lock_path() -> PathBuf {
+    paths::runtime_dir().join("install.lock")
+}
+
+fn parse_install_lock_holder(raw: &str) -> InstallLockHolder {
+    let text = raw.trim();
+    if text.starts_with('{') {
+        match serde_json::from_str::<InstallLockOwner>(text) {
+            Ok(owner) if owner.pid > 0 => InstallLockHolder::Json(owner),
+            _ => InstallLockHolder::Invalid,
+        }
+    } else {
+        match text.parse::<u32>() {
+            Ok(pid) if pid > 0 => InstallLockHolder::LegacyPid(pid),
+            _ => InstallLockHolder::Invalid,
+        }
+    }
+}
+
+fn install_lock_age(path: &Path) -> Duration {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.elapsed().ok())
+        .unwrap_or(Duration::ZERO)
+}
+
+fn install_lock_holder_active(holder: &InstallLockHolder, age: Duration) -> bool {
+    const LEGACY_GRACE: Duration = Duration::from_secs(30);
+    const LEGACY_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+    match holder {
+        InstallLockHolder::Json(owner) => match owner.process_start.as_deref() {
+            Some(expected) if !expected.is_empty() => {
+                crate::daemon::process_start_key(owner.pid).as_deref() == Some(expected)
+                    && crate::system_proxy::process_is_running(owner.pid)
+                    && crate::daemon::is_managed_process(owner.pid)
+            }
+            _ => {
+                age <= LEGACY_MAX_AGE
+                    && crate::system_proxy::process_is_running(owner.pid)
+                    && crate::daemon::is_managed_process(owner.pid)
+            }
+        },
+        InstallLockHolder::LegacyPid(pid) if *pid == std::process::id() => age <= LEGACY_GRACE,
+        InstallLockHolder::LegacyPid(pid) => {
+            age <= LEGACY_MAX_AGE
+                && crate::system_proxy::process_is_running(*pid)
+                && crate::daemon::is_managed_process(*pid)
+        }
+        InstallLockHolder::Invalid => age <= LEGACY_GRACE,
+    }
+}
+
+pub fn acquire_core_install_lock() -> AppResult<InstallLock> {
+    acquire_install_lock_at(&core_install_lock_path())
+}
+
+fn acquire_install_lock_at(path: &Path) -> AppResult<InstallLock> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    for _ in 0..2 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                let owner = InstallLockOwner {
+                    pid: std::process::id(),
+                    process_start: crate::daemon::process_start_key(std::process::id()),
+                };
+                let content = serde_json::to_vec(&owner).map_err(|error| {
+                    AppError::internal(format!("核心安装锁序列化失败：{error}"))
+                })?;
+                if let Err(error) = file.write_all(&content).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(path);
+                    return Err(error.into());
+                }
+                return Ok(InstallLock {
+                    path: path.to_path_buf(),
+                    owner,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let raw = fs::read_to_string(path).unwrap_or_default();
+                let holder = parse_install_lock_holder(&raw);
+                if install_lock_holder_active(&holder, install_lock_age(path)) {
+                    return Err(AppError::conflict(
+                        "核心正在安装或更新，请等待当前安装任务完成",
+                    ));
+                }
+                crate::store::retire_stale_lock(path, &raw);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(AppError::conflict("无法获取核心安装锁，请稍后重试"))
+}
+
+fn parent_lock_owner_from_env() -> AppResult<InstallLockOwner> {
+    let pid = std::env::var(INSTALL_LOCK_OWNER_PID_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| AppError::conflict("核心安装锁已失效，请等待当前安装任务完成"))?;
+    let process_start = std::env::var(INSTALL_LOCK_OWNER_START_ENV)
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|value| !value.is_empty());
+    Ok(InstallLockOwner { pid, process_start })
+}
+
+pub fn adopt_core_install_lock_from_parent() -> AppResult<InstallLock> {
+    let parent = parent_lock_owner_from_env()?;
+    adopt_install_lock_at(&core_install_lock_path(), &parent)
+}
+
+fn adopt_install_lock_at(path: &Path, parent: &InstallLockOwner) -> AppResult<InstallLock> {
+    let raw = fs::read_to_string(path)
+        .map_err(|_| AppError::conflict("核心安装锁已失效，请等待当前安装任务完成"))?;
+    match parse_install_lock_holder(&raw) {
+        InstallLockHolder::Json(owner) if owner == *parent => {}
+        _ => {
+            return Err(AppError::conflict(
+                "核心安装锁已变更，请等待当前安装任务完成",
+            ));
+        }
+    }
+    let owner = InstallLockOwner {
+        pid: std::process::id(),
+        process_start: crate::daemon::process_start_key(std::process::id()),
+    };
+    let content = serde_json::to_vec(&owner)
+        .map_err(|error| AppError::internal(format!("核心安装锁序列化失败：{error}")))?;
+    if !crate::store::replace_lock_if_matches(path, &raw, &content) {
+        return Err(AppError::conflict(
+            "核心安装锁已变更，请等待当前安装任务完成",
+        ));
+    }
+    Ok(InstallLock {
+        path: path.to_path_buf(),
+        owner,
+    })
+}
+
+pub fn core_install_in_progress() -> bool {
+    let path = core_install_lock_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    install_lock_holder_active(&parse_install_lock_holder(&raw), install_lock_age(&path))
+}
+
 pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
+    let _lock = acquire_core_install_lock()?;
+    install_core_locked(kind, force).await
+}
+
+pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
     let target = target_path(kind);
     if !force && target.is_file() {
         println!(
@@ -817,11 +1066,7 @@ pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
             fs::copy(&legacy, &target)?;
             restrict_file(&target);
             make_executable(&target);
-            println!(
-                "[{}] 已复用本地核心：{}",
-                kind.label(),
-                target.display()
-            );
+            println!("[{}] 已复用本地核心：{}", kind.label(), target.display());
             return Ok(target);
         }
     }
@@ -832,6 +1077,7 @@ pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
     let spec = release_spec(kind);
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(download_redirect_policy())
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|error| AppError::internal(format!("无法创建下载客户端：{error}")))?;
@@ -902,10 +1148,7 @@ pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
         }
         let hash = hex_digest(&data);
         if !hash.eq_ignore_ascii_case(digest) {
-            println!(
-                "[{}] 线路 {name} SHA-256 校验失败：{hash}",
-                kind.label()
-            );
+            println!("[{}] 线路 {name} SHA-256 校验失败：{hash}", kind.label());
             last_error = Some(AppError::internal(format!("SHA-256 校验失败：{hash}")));
             continue;
         }
@@ -1017,7 +1260,9 @@ fn extract_zip_entry(
     if copied > MAX_ASSET_BYTES as u64 {
         drop(output);
         let _ = fs::remove_file(target);
-        return Err(AppError::internal("解压后的核心文件超过 100 MB 上限，已中止"));
+        return Err(AppError::internal(
+            "解压后的核心文件超过 100 MB 上限，已中止",
+        ));
     }
     output.flush()?;
     Ok(())
@@ -1031,7 +1276,9 @@ fn extract_gzip(bytes: &[u8], target: &Path) -> AppResult<()> {
         .read_to_end(&mut buffer)
         .map_err(|error| AppError::internal(format!("无法解压安装包：{error}")))?;
     if buffer.len() > MAX_ASSET_BYTES {
-        return Err(AppError::internal("解压后的核心文件超过 100 MB 上限，已中止"));
+        return Err(AppError::internal(
+            "解压后的核心文件超过 100 MB 上限，已中止",
+        ));
     }
     let mut output = fs::File::create(target)?;
     output.write_all(&buffer)?;
@@ -1093,7 +1340,10 @@ fn extract_tar_gz_binary(
 }
 
 fn tar_text(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).trim().to_string()
 }
 
@@ -1102,8 +1352,7 @@ fn tar_size(bytes: &[u8]) -> AppResult<usize> {
     if text.is_empty() {
         return Ok(0);
     }
-    usize::from_str_radix(&text, 8)
-        .map_err(|_| AppError::internal("无法解析 tar 安装包条目大小"))
+    usize::from_str_radix(&text, 8).map_err(|_| AppError::internal("无法解析 tar 安装包条目大小"))
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
@@ -1142,6 +1391,7 @@ fn probe_url(prefix: &str) -> Option<String> {
 pub async fn probe_mirrors(prefixes: Vec<String>, include_direct: bool) -> Vec<MirrorProbe> {
     let client = match reqwest::Client::builder()
         .no_proxy()
+        .redirect(download_redirect_policy())
         .timeout(PROBE_TIMEOUT + Duration::from_secs(5))
         .build()
     {
@@ -1197,6 +1447,125 @@ mod tests {
     use super::*;
 
     #[test]
+    fn install_lock_identity_rejects_reused_pid_and_expires_legacy_locks() {
+        let current = std::process::id();
+        let start = crate::daemon::process_start_key(current).expect("当前进程启动标识");
+        assert!(install_lock_holder_active(
+            &InstallLockHolder::Json(InstallLockOwner {
+                pid: current,
+                process_start: Some(start),
+            }),
+            Duration::from_secs(24 * 60 * 60),
+        ));
+        assert!(!install_lock_holder_active(
+            &InstallLockHolder::Json(InstallLockOwner {
+                pid: current,
+                process_start: Some("stale".to_string()),
+            }),
+            Duration::ZERO,
+        ));
+        assert!(install_lock_holder_active(
+            &InstallLockHolder::LegacyPid(current),
+            Duration::from_secs(1),
+        ));
+        assert!(!install_lock_holder_active(
+            &InstallLockHolder::LegacyPid(current),
+            Duration::from_secs(31),
+        ));
+        assert!(!install_lock_holder_active(
+            &InstallLockHolder::Invalid,
+            Duration::from_secs(31),
+        ));
+    }
+
+    fn temp_lock_path(tag: &str) -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-install-lock-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("install.lock");
+        (dir, path)
+    }
+
+    #[test]
+    fn child_adopts_parent_install_lock_and_keeps_lock_after_parent_drop() {
+        let (dir, path) = temp_lock_path("adopt");
+        let parent = InstallLockOwner {
+            pid: 4_000_001,
+            process_start: Some("parent-start".to_string()),
+        };
+        fs::write(&path, serde_json::to_vec(&parent).unwrap()).unwrap();
+        let child = adopt_install_lock_at(&path, &parent).unwrap();
+        drop(InstallLock {
+            path: path.clone(),
+            owner: parent,
+        });
+        assert!(path.is_file());
+        let current_start = crate::daemon::process_start_key(std::process::id());
+        assert!(matches!(
+            parse_install_lock_holder(&fs::read_to_string(&path).unwrap()),
+            InstallLockHolder::Json(owner)
+                if owner.pid == std::process::id() && owner.process_start == current_start
+        ));
+        drop(child);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_rejects_install_lock_owned_by_someone_else() {
+        let (dir, path) = temp_lock_path("reject");
+        let parent = InstallLockOwner {
+            pid: 4_000_001,
+            process_start: Some("parent-start".to_string()),
+        };
+        let other = InstallLockOwner {
+            pid: 4_000_002,
+            process_start: Some("other-start".to_string()),
+        };
+        fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+        match adopt_install_lock_at(&path, &parent) {
+            Err(error) => assert_eq!(error.code, 409),
+            Ok(_) => panic!("锁 owner 已变化时不应接管"),
+        }
+        assert!(matches!(
+            parse_install_lock_holder(&fs::read_to_string(&path).unwrap()),
+            InstallLockHolder::Json(owner) if owner == other
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_lock_acquire_blocks_duplicate_and_releases_on_drop() {
+        let (dir, path) = temp_lock_path("acquire");
+        let guard = acquire_install_lock_at(&path).unwrap();
+        match acquire_install_lock_at(&path) {
+            Err(error) => assert_eq!(error.code, 409),
+            Ok(_) => panic!("活动安装锁不应被重复获取"),
+        }
+        drop(guard);
+        assert!(!path.exists());
+        let again = acquire_install_lock_at(&path).unwrap();
+        drop(again);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_lock_child_env_carries_parent_identity() {
+        let lock = InstallLock {
+            path: PathBuf::from("install.lock"),
+            owner: InstallLockOwner {
+                pid: 4321,
+                process_start: Some("start-key".to_string()),
+            },
+        };
+        let env = lock.child_env();
+        assert!(env.contains(&(INSTALL_LOCK_HELD_ENV, "1".to_string())));
+        assert!(env.contains(&(INSTALL_LOCK_OWNER_PID_ENV, "4321".to_string())));
+        assert!(env.contains(&(INSTALL_LOCK_OWNER_START_ENV, "start-key".to_string())));
+    }
+
+    #[test]
     fn normalizes_mirror_prefix() {
         assert_eq!(
             normalize_mirror_prefix("  https://gh-proxy.com ").as_deref(),
@@ -1229,7 +1598,9 @@ mod tests {
             "https://hub.gitmirror.com/".to_string(),
         ]));
         assert!(!is_prior_default_mirrors(&defaults));
-        assert!(!is_prior_default_mirrors(&["https://a.example/".to_string()]));
+        assert!(!is_prior_default_mirrors(&[
+            "https://a.example/".to_string()
+        ]));
         assert_eq!(
             normalize_mirror_prefix("https://ghfast.top/{url}").as_deref(),
             Ok("https://ghfast.top/")
@@ -1244,8 +1615,14 @@ mod tests {
 
     #[test]
     fn builds_mirror_env_value() {
-        let mirrors = vec!["https://a.example/".to_string(), "https://b.example/".to_string()];
-        assert_eq!(mirror_env_value(&mirrors), "https://a.example/,https://b.example/");
+        let mirrors = vec![
+            "https://a.example/".to_string(),
+            "https://b.example/".to_string(),
+        ];
+        assert_eq!(
+            mirror_env_value(&mirrors),
+            "https://a.example/,https://b.example/"
+        );
         assert_eq!(mirror_env_value(&[]), DEFAULT_MIRROR_PREFIXES.join(","));
         assert_eq!(default_mirrors().len(), DEFAULT_MIRROR_PREFIXES.len());
     }
@@ -1304,7 +1681,10 @@ mod tests {
 
     #[test]
     fn compares_version_numbers() {
-        assert_eq!(version_parts("Mihomo Meta v1.19.35 darwin arm64"), Some((1, 19, 35)));
+        assert_eq!(
+            version_parts("Mihomo Meta v1.19.35 darwin arm64"),
+            Some((1, 19, 35))
+        );
         assert_eq!(version_parts("v26.11.9"), Some((26, 11, 9)));
         assert_eq!(version_parts("sing-box version 1.14.10"), Some((1, 14, 10)));
         assert_eq!(version_parts("1.19"), Some((1, 19, 0)));
@@ -1377,8 +1757,7 @@ mod tests {
         tar.extend_from_slice(payload);
         let padding = 512 - payload.len() % 512;
         tar.extend(std::iter::repeat(0u8).take(padding));
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&tar).expect("压缩 tar");
         let archive = encoder.finish().expect("完成压缩");
 
@@ -1394,7 +1773,9 @@ mod tests {
     #[test]
     fn detects_html_error_pages_in_probe_body() {
         assert!(looks_like_html(b"<!DOCTYPE html><html></html>"));
-        assert!(looks_like_html(b" \r\n\t<html><head><title>Loading...</title>"));
+        assert!(looks_like_html(
+            b" \r\n\t<html><head><title>Loading...</title>"
+        ));
         assert!(!looks_like_html(&[0x1f, 0x8b, 0x08, 0x00]));
         assert!(!looks_like_html(b"PK\x03\x04"));
         assert!(!looks_like_html(b"   "));
@@ -1424,7 +1805,10 @@ mod tests {
     #[tokio::test]
     async fn probe_rejects_html_loading_page_mirror() {
         let url = serve_once(b"<html><head><title>Loading...</title></head></html>".to_vec()).await;
-        let client = reqwest::Client::builder().no_proxy().build().expect("客户端");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("客户端");
         let outcome = probe_candidate(&client, "gh-proxy".to_string(), url).await;
         assert!(
             outcome
@@ -1439,8 +1823,15 @@ mod tests {
     #[tokio::test]
     async fn probe_accepts_binary_asset_response() {
         let url = serve_once(vec![0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02, 0x03]).await;
-        let client = reqwest::Client::builder().no_proxy().build().expect("客户端");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("客户端");
         let outcome = probe_candidate(&client, "GitHub 直连".to_string(), url).await;
-        assert!(outcome.error.is_none(), "二进制响应应判定可用：{:?}", outcome.error);
+        assert!(
+            outcome.error.is_none(),
+            "二进制响应应判定可用：{:?}",
+            outcome.error
+        );
     }
 }

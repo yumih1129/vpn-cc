@@ -20,13 +20,15 @@ use tokio::sync::{broadcast, oneshot, watch};
 use crate::config::mihomo::{write_mihomo_config, ConfigOptions};
 use crate::config::singbox::{write_singbox_config, SingBoxOptions};
 use crate::config::xray::{write_xray_config, XrayOptions};
-use crate::config::{is_geoip_rule, is_geosite_rule, public_proxy, ProxyMode, PublicNode};
+use crate::config::{
+    is_geoip_rule, is_geosite_rule, public_proxy, NodeTags, ProxyMode, PublicNode,
+};
 use crate::error::{AppError, AppResult};
 use crate::paths;
 use crate::redact::{redact, truncate_chars};
 use crate::store::{lock_store, now_iso, Store};
 use crate::system_proxy::{
-    process_is_running, process_matches, process_name, terminate_process, Platform,
+    process_is_running, process_matches, process_name, terminate_process_if_matches, Platform,
     SystemProxyManager, SystemProxyStatus,
 };
 
@@ -44,6 +46,9 @@ const READY_TIMEOUT_SECONDS: u64 = 30;
 const MAX_CONNECTIONS: usize = 150;
 const UNKNOWN_PROCESS: &str = "未知进程";
 const TEST_CONCURRENCY: usize = 8;
+const LEGACY_START_CLOCK_SLACK: Duration = Duration::from_secs(5);
+const LEGACY_START_SESSION_MAX_AGE: Duration = Duration::from_secs(120);
+const LOCK_INVALID_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,7 +96,7 @@ pub struct LogEntry {
     pub chain: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionRow {
     pub id: String,
@@ -103,15 +108,19 @@ pub struct ConnectionRow {
     pub upload: u64,
     pub download: u64,
     pub start: String,
+    #[serde(default)]
+    pub active: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connections {
     pub connections: Vec<ConnectionRow>,
     pub upload_total: u64,
     pub download_total: u64,
     pub bytes_known: bool,
+    #[serde(default)]
+    pub connection_history: bool,
 }
 
 impl Default for Connections {
@@ -121,6 +130,7 @@ impl Default for Connections {
             upload_total: 0,
             download_total: 0,
             bytes_known: true,
+            connection_history: false,
         }
     }
 }
@@ -148,22 +158,40 @@ struct Session {
     #[serde(default)]
     owner_pid: u32,
     #[serde(default)]
+    owner_process_start: Option<String>,
+    #[serde(default)]
     mode: String,
     controller_port: u16,
     secret: String,
     mixed_port: u16,
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    exe: String,
+    #[serde(default)]
+    core_kind: Option<CoreKind>,
+    #[serde(default)]
+    proxy_mode: Option<ProxyMode>,
+    #[serde(default)]
+    process_start: Option<String>,
 }
 
 pub const HOST_MODE_START: &str = "cli";
 pub const HOST_MODE_DAEMON: &str = "daemon";
 pub const HOST_MODE_WEB: &str = "web";
+pub const HOST_MODE_TUI: &str = "tui";
+
+enum AutomaticStart {
+    Started,
+    Cancelled,
+    Failed(AppError),
+}
 
 struct CoreInner {
     state: CoreState,
     busy: bool,
     pid: Option<u32>,
+    process_start: Option<String>,
     secret: String,
     version: String,
     last_error: String,
@@ -175,13 +203,273 @@ struct CoreInner {
     proxy_download_total: u64,
     xray_conns: VecDeque<XrayConn>,
     xray_seq: u64,
+    xray_snapshot_at: Instant,
     xray_upload_total: u64,
     xray_download_total: u64,
     host_mode: String,
+    running_kind: Option<CoreKind>,
+    running_port: Option<u16>,
+    running_mode: Option<ProxyMode>,
+    running_settings: Option<crate::store::Settings>,
     crash_restarts: u32,
     crash_window_start: Option<Instant>,
     crash_restart_gen: u64,
     crash_restart_pending: bool,
+}
+
+#[derive(Clone)]
+struct TrackedCoreProcess {
+    pid: u32,
+    process_start: Option<String>,
+    legacy_verified: bool,
+}
+
+impl TrackedCoreProcess {
+    fn new(pid: u32, process_start: Option<String>) -> Self {
+        Self {
+            pid,
+            process_start,
+            legacy_verified: false,
+        }
+    }
+
+    fn legacy(pid: u32, process_start: Option<String>) -> Self {
+        Self {
+            pid,
+            process_start,
+            legacy_verified: true,
+        }
+    }
+
+    fn can_terminate(&self) -> bool {
+        self.process_start.is_some() || self.legacy_verified
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartupLockOwner {
+    pid: u32,
+    #[serde(default)]
+    process_start: Option<String>,
+}
+
+fn normalized_start(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn parse_startup_lock_owner(raw: &str) -> Option<StartupLockOwner> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.starts_with('{') {
+        let mut owner: StartupLockOwner = serde_json::from_str(text).ok()?;
+        if owner.pid == 0 {
+            return None;
+        }
+        owner.process_start = normalized_start(owner.process_start.as_deref()).map(str::to_string);
+        return Some(owner);
+    }
+    let pid = text.parse::<u32>().ok().filter(|pid| *pid > 0)?;
+    Some(StartupLockOwner {
+        pid,
+        process_start: None,
+    })
+}
+
+fn startup_lock_owner_live(path: &Path, owner: &StartupLockOwner) -> bool {
+    if owner.pid == 0 || !process_is_running(owner.pid) {
+        return false;
+    }
+    match normalized_start(owner.process_start.as_deref()) {
+        Some(expected) => crate::daemon::process_start_key(owner.pid).as_deref() == Some(expected),
+        None => {
+            crate::daemon::is_managed_process(owner.pid)
+                && crate::daemon::legacy_lock_identity_matches(path, owner.pid)
+                && !std::fs::metadata(path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.elapsed().ok())
+                    .is_some_and(|elapsed| elapsed > LOCK_INVALID_GRACE)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StartupLock {
+    path: PathBuf,
+    owner: StartupLockOwner,
+}
+
+impl StartupLock {
+    fn acquire(path: &Path) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mine = StartupLockOwner {
+            pid: std::process::id(),
+            process_start: normalized_start(
+                crate::daemon::process_start_key(std::process::id()).as_deref(),
+            )
+            .map(str::to_string),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let body = serde_json::to_vec(&mine).map_err(|error| {
+                        AppError::internal(format!("核心启动锁序列化失败：{error}"))
+                    })?;
+                    if let Err(error) = file.write_all(&body).and_then(|_| file.sync_all()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(path);
+                        return Err(error.into());
+                    }
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                        owner: mine,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut raw = std::fs::read_to_string(path).unwrap_or_default();
+                    let mut holder = parse_startup_lock_owner(&raw);
+                    if holder.is_none() {
+                        std::thread::sleep(Duration::from_millis(50));
+                        raw = std::fs::read_to_string(path).unwrap_or_default();
+                        holder = parse_startup_lock_owner(&raw);
+                    }
+                    match holder {
+                        Some(owner) => {
+                            if startup_lock_owner_live(path, &owner) {
+                                return Err(AppError::conflict(format!(
+                                    "另一个 vpn-cc 进程（PID {}）正在启动核心，请稍后重试",
+                                    owner.pid
+                                )));
+                            }
+                            if !crate::store::retire_stale_lock(path, &raw) {
+                                if Instant::now() >= deadline {
+                                    return Err(AppError::conflict(
+                                        "无法获取核心启动锁，请稍后重试",
+                                    ));
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        None => {
+                            let stale = std::fs::metadata(path)
+                                .ok()
+                                .and_then(|meta| meta.modified().ok())
+                                .and_then(|time| time.elapsed().ok())
+                                .is_some_and(|elapsed| elapsed > LOCK_INVALID_GRACE);
+                            if !stale {
+                                if Instant::now() >= deadline {
+                                    return Err(AppError::conflict(
+                                        "核心启动锁文件异常或尚未写入完成，请稍后重试",
+                                    ));
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                                continue;
+                            }
+                            if !crate::store::retire_stale_lock(path, &raw) {
+                                if Instant::now() >= deadline {
+                                    return Err(AppError::conflict(
+                                        "无法获取核心启动锁，请稍后重试",
+                                    ));
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    async fn acquire_wait(path: &Path, timeout: Duration) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mine = StartupLockOwner {
+            pid: std::process::id(),
+            process_start: normalized_start(
+                crate::daemon::process_start_key(std::process::id()).as_deref(),
+            )
+            .map(str::to_string),
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let body = serde_json::to_vec(&mine).map_err(|error| {
+                        AppError::internal(format!("核心生命周期锁序列化失败：{error}"))
+                    })?;
+                    if let Err(error) = file.write_all(&body).and_then(|_| file.sync_all()) {
+                        drop(file);
+                        let _ = std::fs::remove_file(path);
+                        return Err(error.into());
+                    }
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                        owner: mine.clone(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let mut raw = std::fs::read_to_string(path).unwrap_or_default();
+                    let mut holder = parse_startup_lock_owner(&raw);
+                    if holder.is_none() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        raw = std::fs::read_to_string(path).unwrap_or_default();
+                        holder = parse_startup_lock_owner(&raw);
+                    }
+                    let stale = match holder {
+                        Some(owner) => !startup_lock_owner_live(path, &owner),
+                        None => std::fs::metadata(path)
+                            .ok()
+                            .and_then(|meta| meta.modified().ok())
+                            .and_then(|time| time.elapsed().ok())
+                            .is_some_and(|elapsed| elapsed > LOCK_INVALID_GRACE),
+                    };
+                    if stale {
+                        crate::store::retire_stale_lock(path, &raw);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(AppError::conflict(
+                            "等待其他 vpn-cc 进程完成核心生命周期操作超时，请稍后重试",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+impl Drop for StartupLock {
+    fn drop(&mut self) {
+        let raw = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let Some(owner) = parse_startup_lock_owner(&raw) else {
+            return;
+        };
+        if owner.pid == self.owner.pid && owner.process_start == self.owner.process_start {
+            crate::store::remove_file_if_matches(&self.path, &raw);
+        }
+    }
 }
 
 struct XrayConn {
@@ -190,12 +478,20 @@ struct XrayConn {
     source_port: Option<u16>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct XrayConnectionSnapshot {
+    at: String,
+    connections: Connections,
+}
+
 impl Default for CoreInner {
     fn default() -> Self {
         Self {
             state: CoreState::Stopped,
             busy: false,
             pid: None,
+            process_start: None,
             secret: String::new(),
             version: String::new(),
             last_error: String::new(),
@@ -207,9 +503,14 @@ impl Default for CoreInner {
             proxy_download_total: 0,
             xray_conns: VecDeque::new(),
             xray_seq: 0,
+            xray_snapshot_at: Instant::now(),
             xray_upload_total: 0,
             xray_download_total: 0,
-            host_mode: "tui".to_string(),
+            host_mode: HOST_MODE_TUI.to_string(),
+            running_kind: None,
+            running_port: None,
+            running_mode: None,
+            running_settings: None,
             crash_restarts: 0,
             crash_window_start: None,
             crash_restart_gen: 0,
@@ -226,6 +527,9 @@ pub struct CoreOptions {
 pub struct MihomoCore {
     store: Arc<Mutex<Store>>,
     inner: Mutex<CoreInner>,
+    exit_cleanup_lock: tokio::sync::Mutex<()>,
+    stop_lock: tokio::sync::Mutex<()>,
+    transition_lock: tokio::sync::Mutex<()>,
     logs: Mutex<VecDeque<LogEntry>>,
     system_proxy: SystemProxyManager,
     events: broadcast::Sender<CoreEvent>,
@@ -248,6 +552,9 @@ impl MihomoCore {
         Arc::new(Self {
             store,
             inner: Mutex::new(CoreInner::default()),
+            exit_cleanup_lock: tokio::sync::Mutex::new(()),
+            stop_lock: tokio::sync::Mutex::new(()),
+            transition_lock: tokio::sync::Mutex::new(()),
             logs: Mutex::new(VecDeque::new()),
             system_proxy: SystemProxyManager::new(Platform::current(), paths::backup_path()),
             events,
@@ -276,6 +583,12 @@ impl MihomoCore {
     }
 
     pub fn core_kind(&self) -> CoreKind {
+        if let Some(kind) = self.lock().running_kind {
+            return kind;
+        }
+        if let Some(kind) = self.live_session().and_then(|session| session.core_kind) {
+            return kind;
+        }
         let store = lock_store(&self.store);
         store.settings().core_type
     }
@@ -290,15 +603,20 @@ impl MihomoCore {
         probe_version(kind, &executable).await
     }
     pub fn resolve_core_path(&self) -> AppResult<PathBuf> {
-        let kind = self.core_kind();
+        self.resolve_core_path_for(self.core_kind())
+    }
+
+    fn resolve_core_path_for(&self, kind: CoreKind) -> AppResult<PathBuf> {
         let mut candidates = Vec::new();
-        if let Some(path) = &self.core_path {
-            candidates.push(path.clone());
+        if kind == CoreKind::Mihomo {
+            if let Some(path) = &self.core_path {
+                candidates.push(path.clone());
+            }
         }
         candidates.extend(paths::core_candidates(kind));
         for candidate in candidates {
             if candidate.is_file() {
-                return Ok(candidate);
+                return Ok(paths::canonical_path(&candidate));
             }
         }
         Err(paths::core_missing_message(kind))
@@ -311,7 +629,17 @@ impl MihomoCore {
         } else {
             None
         };
-        let (state, busy, pid, version, last_error, mixed_port, proxy_mode, restart_pending, crash_restarts) = {
+        let (
+            state,
+            busy,
+            pid,
+            version,
+            last_error,
+            mixed_port,
+            proxy_mode,
+            restart_pending,
+            crash_restarts,
+        ) = {
             let inner = self.lock();
             let store = lock_store(&self.store);
             let settings = store.settings();
@@ -328,14 +656,23 @@ impl MihomoCore {
             } else {
                 inner.version.clone()
             };
+            let mixed_port = inner.running_port.unwrap_or_else(|| {
+                live.as_ref()
+                    .map(|session| session.mixed_port)
+                    .unwrap_or(settings.mixed_port)
+            });
+            let proxy_mode = inner
+                .running_mode
+                .or_else(|| live.as_ref().and_then(|session| session.proxy_mode))
+                .unwrap_or(settings.proxy_mode);
             (
                 state,
                 inner.busy,
                 pid,
                 version,
                 inner.last_error.clone(),
-                settings.mixed_port,
-                settings.proxy_mode,
+                mixed_port,
+                proxy_mode,
                 inner.crash_restart_pending,
                 inner.crash_restarts,
             )
@@ -357,7 +694,11 @@ impl MihomoCore {
     }
 
     fn emit_status(&self) {
-        let _ = self.events.send(CoreEvent::Status(self.status()));
+        let status = self.status();
+        if self.lock().host_mode == HOST_MODE_DAEMON {
+            crate::daemon::sync_core_pid(&paths::daemon_path(), status.pid);
+        }
+        let _ = self.events.send(CoreEvent::Status(status));
     }
 
     pub fn add_log(&self, message: &str, level: &str) {
@@ -399,7 +740,10 @@ impl MihomoCore {
         if self.core_kind() != CoreKind::Xray {
             return false;
         }
-        if access.outbound.trim().eq_ignore_ascii_case("api") {
+        let outbound = access.outbound.trim();
+        if outbound.eq_ignore_ascii_case("api")
+            || outbound.to_ascii_lowercase().starts_with("vpn-cc-api")
+        {
             return true;
         }
         let local_host = matches!(
@@ -422,6 +766,18 @@ impl MihomoCore {
         let source_port = access.source_port;
         let ttl = self.xray_conn_ttl();
         let mut inner = self.lock();
+        let identity_ok = match inner.pid {
+            Some(pid) => {
+                process_is_running(pid)
+                    && inner.process_start.as_deref().is_none_or(|expected| {
+                        crate::daemon::process_start_key(pid).as_deref() == Some(expected)
+                    })
+            }
+            None => false,
+        };
+        if !identity_ok {
+            return;
+        }
         inner.xray_seq += 1;
         let Some(row) = xray_access_row(inner.xray_seq, access, timestamp) else {
             return;
@@ -439,6 +795,27 @@ impl MihomoCore {
                 .is_some_and(|conn| now.duration_since(conn.at) > ttl)
         {
             inner.xray_conns.pop_back();
+        }
+        let snapshot = if inner.xray_snapshot_at.elapsed() >= Duration::from_millis(500) {
+            inner.xray_snapshot_at = now;
+            Some(Connections {
+                connections: inner
+                    .xray_conns
+                    .iter()
+                    .filter(|conn| now.duration_since(conn.at) <= ttl)
+                    .map(|conn| conn.row.clone())
+                    .collect(),
+                upload_total: inner.xray_upload_total,
+                download_total: inner.xray_download_total,
+                bytes_known: false,
+                connection_history: true,
+            })
+        } else {
+            None
+        };
+        drop(inner);
+        if let Some(snapshot) = snapshot {
+            self.write_xray_snapshot(&snapshot);
         }
     }
 
@@ -487,10 +864,7 @@ impl MihomoCore {
         else {
             return;
         };
-        let fresh = file
-            .metadata()
-            .map(|meta| meta.len() == 0)
-            .unwrap_or(true);
+        let fresh = file.metadata().map(|meta| meta.len() == 0).unwrap_or(true);
         if fresh {
             crate::config::mihomo::restrict_file(&path);
         }
@@ -522,10 +896,13 @@ impl MihomoCore {
         entries
     }
 
-    fn write_session(&self, session: &Session) {
-        if let Err(error) = crate::store::atomic_write_json(&self.session_path, session) {
-            self.add_log(&format!("会话文件写入失败：{}", error.message), "warn");
-        }
+    fn write_session(&self, session: &Session) -> AppResult<()> {
+        crate::store::atomic_write_json(&self.session_path, session).map_err(|error| {
+            AppError::internal(format!(
+                "写入核心会话文件失败：{}；为避免失去多实例保护，已取消本次启动",
+                error.message
+            ))
+        })
     }
 
     fn read_session(&self) -> Option<Session> {
@@ -533,45 +910,160 @@ impl MihomoCore {
         serde_json::from_str(&content).ok()
     }
 
-    fn remove_session(&self) {
-        let _ = std::fs::remove_file(&self.session_path);
+    fn remove_session(&self) -> AppResult<()> {
+        match std::fs::remove_file(&self.session_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(AppError::internal(format!(
+                "删除核心会话文件失败：{}；文件可能仍包含控制密钥，请手动检查 {}",
+                error,
+                self.session_path.display()
+            ))),
+        }
     }
 
-    fn remove_session_if_pid(&self, pid: Option<u32>) {
-        if let Some(pid) = pid {
-            if let Some(session) = self.read_session() {
-                if session.pid != pid {
-                    return;
-                }
-            }
+    fn startup_lock_path(&self) -> PathBuf {
+        self.runtime_dir.join("session.lock")
+    }
+
+    fn lifecycle_lock_path(&self) -> PathBuf {
+        self.runtime_dir.join("core.lifecycle.lock")
+    }
+
+    fn session_modified_time(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(&self.session_path).ok()?.modified().ok()
+    }
+
+    fn legacy_session_identity_verified(&self, session: &Session) -> bool {
+        if session.process_start.is_some()
+            || session.pid == 0
+            || session.pid == std::process::id()
+            || !process_is_running(session.pid)
+        {
+            return false;
         }
-        self.remove_session();
+        let Some(session_mtime) = self.session_modified_time() else {
+            return false;
+        };
+        let Some(process_start) = crate::daemon::process_start_time(session.pid) else {
+            return false;
+        };
+        if process_start > session_mtime + LEGACY_START_CLOCK_SLACK {
+            return false;
+        }
+        if session_mtime
+            .duration_since(process_start)
+            .is_ok_and(|gap| gap > LEGACY_START_SESSION_MAX_AGE)
+        {
+            return false;
+        }
+        let Some(actual_path) = crate::system_proxy::process_path(session.pid) else {
+            return false;
+        };
+        let actual_path = paths::canonical_path(&actual_path);
+        if session.exe.is_empty() {
+            self.known_core_paths().contains(&actual_path)
+        } else {
+            paths::canonical_path(&PathBuf::from(&session.exe)) == actual_path
+        }
+    }
+
+    fn tracked_from_session(&self, session: &Session) -> TrackedCoreProcess {
+        if let Some(start) = normalized_start(session.process_start.as_deref()) {
+            return TrackedCoreProcess::new(session.pid, Some(start.to_string()));
+        }
+        if self.legacy_session_identity_verified(session) {
+            TrackedCoreProcess::legacy(session.pid, crate::daemon::process_start_key(session.pid))
+        } else {
+            TrackedCoreProcess::new(session.pid, None)
+        }
+    }
+
+    fn tracked_matches_session(process: &TrackedCoreProcess, session: &Session) -> bool {
+        if process.pid != session.pid {
+            return false;
+        }
+        match normalized_start(session.process_start.as_deref()) {
+            Some(expected) => process.process_start.as_deref() == Some(expected),
+            None => process.legacy_verified,
+        }
+    }
+
+    fn remove_session_if_process(&self, process: &TrackedCoreProcess) -> AppResult<()> {
+        let Some(session) = self.read_session() else {
+            return Ok(());
+        };
+        if !Self::tracked_matches_session(process, &session) {
+            return Ok(());
+        }
+        self.remove_session()
+    }
+
+    fn process_instance_matches(pid: u32, expected: Option<&str>) -> bool {
+        expected.is_none_or(|expected| {
+            crate::daemon::process_start_key(pid).as_deref() == Some(expected)
+        })
     }
 
     fn live_session(&self) -> Option<Session> {
-        self.live_session_for(self.core_kind())
-    }
-
-    fn live_session_for(&self, kind: CoreKind) -> Option<Session> {
         let session = self.read_session()?;
         if session.pid == std::process::id() {
             return None;
         }
-        if !process_matches(session.pid, &self.core_process_names_for(kind)) {
+        let names: Vec<String> = CoreKind::ALL
+            .into_iter()
+            .flat_map(|kind| self.core_process_names_for(kind))
+            .collect();
+        if !process_matches(session.pid, &names) {
+            return None;
+        }
+        if !session.exe.is_empty() {
+            let actual = crate::system_proxy::process_path(session.pid)?;
+            if paths::canonical_path(&actual) != paths::canonical_path(&PathBuf::from(&session.exe))
+            {
+                return None;
+            }
+        }
+        if !Self::process_instance_matches(session.pid, session.process_start.as_deref()) {
             return None;
         }
         Some(session)
     }
 
-    fn owner_alive(session: &Session) -> bool {
-        session.owner_pid != 0
-            && session.owner_pid != std::process::id()
-            && process_is_running(session.owner_pid)
+    fn owner_process_verified(pid: u32, process_start: Option<&str>) -> bool {
+        normalized_start(process_start).is_some_and(|expected| {
+            process_is_running(pid)
+                && crate::daemon::process_start_key(pid).as_deref() == Some(expected)
+        })
+    }
+
+    fn session_owner_start(&self, session: &Session) -> Option<String> {
+        let pid = session.owner_pid;
+        if pid == 0 || !process_is_running(pid) {
+            return None;
+        }
+        if let Some(expected) = normalized_start(session.owner_process_start.as_deref()) {
+            return Self::process_instance_matches(pid, Some(expected))
+                .then(|| expected.to_string());
+        }
+        if pid == std::process::id() || !crate::daemon::is_managed_process(pid) {
+            return None;
+        }
+        let session_mtime = self.session_modified_time()?;
+        let owner_start = crate::daemon::process_start_time(pid)?;
+        if owner_start > session_mtime + LEGACY_START_CLOCK_SLACK {
+            return None;
+        }
+        crate::daemon::process_start_key(pid)
+    }
+
+    fn owner_alive(&self, session: &Session) -> bool {
+        self.session_owner_start(session).is_some()
     }
 
     pub fn historical_pid(&self) -> Option<u32> {
         self.live_session()
-            .filter(|session| !Self::owner_alive(session))
+            .filter(|session| !self.owner_alive(session))
             .map(|session| session.pid)
     }
 
@@ -610,6 +1102,26 @@ impl MihomoCore {
         self.lock().state == CoreState::Running || self.live_session().is_some()
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.lock().busy
+    }
+
+    fn runtime_port(&self) -> u16 {
+        if let Some(port) = self.lock().running_port {
+            return port;
+        }
+        if let Some(session) = self.live_session() {
+            return session.mixed_port;
+        }
+        let store = lock_store(&self.store);
+        store.settings().mixed_port
+    }
+
+    pub fn is_transitioning(&self) -> bool {
+        let inner = self.lock();
+        inner.busy || matches!(inner.state, CoreState::Starting | CoreState::Stopping)
+    }
+
     pub fn owns_core_process(&self) -> bool {
         self.lock().pid.is_some()
     }
@@ -624,11 +1136,11 @@ impl MihomoCore {
     }
 
     pub fn attach_live_monitor(&self) -> bool {
-        if self.core_kind() == CoreKind::Xray {
-            return false;
-        }
         if !self.external_running() {
             return false;
+        }
+        if self.core_kind() == CoreKind::Xray {
+            return true;
         }
         self.cancel_traffic();
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -642,19 +1154,22 @@ impl MihomoCore {
         true
     }
 
-    fn foreign_owner(&self) -> Option<u32> {
+    fn foreign_session(&self) -> Option<Session> {
         if self.lock().pid.is_some() {
             return None;
         }
         let session = self.live_session()?;
-        if !matches!(session.mode.as_str(), HOST_MODE_START | HOST_MODE_DAEMON) {
+        if !matches!(
+            session.mode.as_str(),
+            HOST_MODE_START | HOST_MODE_DAEMON | HOST_MODE_WEB | HOST_MODE_TUI
+        ) {
             return None;
         }
         let owner = session.owner_pid;
         if owner == 0 || owner == std::process::id() {
             return None;
         }
-        crate::daemon::is_managed_process(owner).then_some(owner)
+        self.session_owner_start(&session).map(|_| session)
     }
 
     pub fn set_host_mode(&self, mode: &str) {
@@ -662,22 +1177,24 @@ impl MihomoCore {
     }
 
     fn controller(&self) -> AppResult<Controller> {
-        let secret = {
+        let owned = {
             let inner = self.lock();
-            inner.secret.clone()
+            (inner.secret.clone(), inner.pid.is_some())
         };
-        let secret = if secret.is_empty() {
-            self.read_session()
-                .map(|session| session.secret)
-                .unwrap_or_default()
+        let (secret, controller_port) = if !owned.1 {
+            if let Some(session) = self.live_session() {
+                (session.secret, session.controller_port)
+            } else {
+                (owned.0, self.controller_port)
+            }
         } else {
-            secret
+            (owned.0, self.controller_port)
         };
         if secret.is_empty() {
             return Err(AppError::conflict("请先启动本地代理"));
         }
         Ok(Controller::with_client(
-            self.controller_port,
+            controller_port,
             &secret,
             self.http.clone(),
         ))
@@ -715,7 +1232,39 @@ impl MihomoCore {
     }
 
     pub async fn start(self: &Arc<Self>) -> AppResult<()> {
-        {
+        let _transition = self.transition_lock.lock().await;
+        self.start_internal(true).await
+    }
+
+    async fn start_automatic(self: &Arc<Self>, generation: u64) -> AutomaticStart {
+        let _transition = self.transition_lock.lock().await;
+        if !Self::automatic_start_is_current(&self.lock(), generation) {
+            return AutomaticStart::Cancelled;
+        }
+        match self.start_internal(false).await {
+            Ok(()) => AutomaticStart::Started,
+            Err(error) => {
+                if self.lock().crash_restart_gen == generation.wrapping_add(1) {
+                    AutomaticStart::Failed(error)
+                } else {
+                    AutomaticStart::Cancelled
+                }
+            }
+        }
+    }
+
+    fn automatic_start_is_current(inner: &CoreInner, generation: u64) -> bool {
+        inner.crash_restart_gen == generation
+            && inner.state == CoreState::Stopped
+            && !inner.busy
+            && inner.pid.is_none()
+    }
+
+    async fn start_internal(self: &Arc<Self>, reset_crash_counters: bool) -> AppResult<()> {
+        let _lifecycle =
+            StartupLock::acquire_wait(&self.lifecycle_lock_path(), Duration::from_secs(180))
+                .await?;
+        let generation = {
             let mut inner = self.lock();
             if inner.busy {
                 return Err(AppError::conflict("核心正忙，请稍后重试"));
@@ -728,39 +1277,86 @@ impl MihomoCore {
             inner.crash_restart_pending = false;
             inner.state = CoreState::Starting;
             inner.last_error.clear();
-        }
+            inner.crash_restart_gen
+        };
         self.emit_status();
-        match self.start_inner().await {
+        match self.start_inner(generation).await {
             Ok(()) => {
-                self.lock().busy = false;
+                let mut inner = self.lock();
+                Self::complete_start(&mut inner, generation, reset_crash_counters)?;
+                drop(inner);
                 self.emit_status();
                 Ok(())
             }
-            Err(error) => {
-                let had_child = {
-                    let mut inner = self.lock();
-                    inner.last_error = error.message.clone();
-                    inner.kill_tx.is_some() || inner.pid.is_some()
-                };
-                self.add_log(&format!("启动失败：{}", error.message), "error");
-                if had_child {
-                    self.stop_child().await;
-                }
-                {
+            Err(mut error) => {
+                if self.lock().crash_restart_gen == generation {
+                    let had_child = {
+                        let mut inner = self.lock();
+                        inner.last_error = error.message.clone();
+                        inner.kill_tx.is_some() || inner.pid.is_some()
+                    };
+                    self.add_log(&format!("启动失败：{}", error.message), "error");
+                    let mut cleanup_failed = false;
+                    if had_child {
+                        self.lock().state = CoreState::Stopping;
+                        if let Err(cleanup_error) = self.stop_child().await {
+                            cleanup_failed = true;
+                            error = AppError::internal(format!(
+                                "{}；启动失败后的核心清理失败：{}",
+                                error.message, cleanup_error.message
+                            ));
+                        }
+                    }
                     let mut inner = self.lock();
                     inner.state = CoreState::Stopped;
                     inner.busy = false;
+                    inner.running_kind = None;
+                    inner.running_port = None;
+                    inner.running_mode = None;
+                    inner.running_settings = None;
+                    if !cleanup_failed {
+                        inner.pid = None;
+                        inner.process_start = None;
+                        inner.kill_tx = None;
+                        inner.secret.clear();
+                    }
+                    drop(inner);
+                    self.emit_status();
                 }
-                self.emit_status();
                 Err(error)
             }
         }
     }
 
-    async fn start_inner(self: &Arc<Self>) -> AppResult<()> {
-        let kind = self.core_kind();
+    fn complete_start(
+        inner: &mut CoreInner,
+        generation: u64,
+        reset_crash_counters: bool,
+    ) -> AppResult<()> {
+        if inner.crash_restart_gen != generation || inner.state != CoreState::Running {
+            return Err(AppError::conflict("核心启动已取消"));
+        }
+        inner.busy = false;
+        if reset_crash_counters {
+            inner.crash_restarts = 0;
+            inner.crash_window_start = None;
+        }
+        Ok(())
+    }
+
+    fn ensure_start_generation(&self, generation: u64) -> AppResult<()> {
+        if self.lock().crash_restart_gen != generation {
+            return Err(AppError::conflict("核心启动已取消"));
+        }
+        Ok(())
+    }
+
+    async fn start_inner(self: &Arc<Self>, generation: u64) -> AppResult<()> {
+        self.ensure_start_generation(generation)?;
+        let startup_lock = StartupLock::acquire(&self.startup_lock_path())?;
+        self.ensure_start_generation(generation)?;
         if let Some(session) = self.live_session() {
-            if Self::owner_alive(&session) {
+            if self.owner_alive(&session) {
                 return Err(AppError::conflict(format!(
                     "另一个 vpn-cc 进程（PID {}）正在运行核心；请先停止该进程或执行 vpn-cc stop",
                     session.owner_pid
@@ -772,41 +1368,36 @@ impl MihomoCore {
                 &format!("检测到历史启动的核心（PID {pid}），先停止后重启"),
                 "info",
             );
-            self.stop_child().await;
+            self.stop_child().await?;
             if let Err(error) = self.system_proxy.disable().await {
                 self.add_log(&format!("系统代理还原失败：{}", error.message), "error");
             }
         }
-        let (proxies, selected, mode, rules, mixed_port) = {
-            let store = lock_store(&self.store);
-            let settings = store.settings();
-            (
-                settings.proxies.clone(),
-                settings.selected_node.clone(),
-                settings.proxy_mode,
-                settings.rules.clone(),
-                settings.mixed_port,
-            )
-        };
-        let (dns, block_ads, ipv6, lan_share) = {
-            let store = lock_store(&self.store);
-            let settings = store.settings();
-            (
-                settings.dns.clone(),
-                settings.block_ads,
-                settings.ipv6,
-                settings.lan_share,
-            )
-        };
+        self.ensure_start_generation(generation)?;
+        self.clear_xray_snapshot();
+        let settings = lock_store(&self.store).settings().clone();
+        let kind = settings.core_type;
+        let proxies = settings.proxies.clone();
+        let selected = settings.selected_node.clone();
+        let mode = settings.proxy_mode;
+        let rules = settings.rules.clone();
+        let mixed_port = settings.mixed_port;
+        let dns = settings.dns.clone();
+        let block_ads = settings.block_ads;
+        let ipv6 = settings.ipv6;
+        let lan_share = settings.lan_share;
         if proxies.is_empty() {
             return Err(AppError::conflict("请先导入订阅，再启动代理"));
         }
         crate::config::check_dns_for(kind, &dns)?;
-        let executable = self.resolve_core_path()?;
-        assert_port_free(mixed_port)?;
-        assert_port_free(self.controller_port)?;
+        let executable = self.resolve_core_path_for(kind)?;
+        let session_exe = paths::canonical_path(&executable)
+            .to_string_lossy()
+            .to_string();
+        assert_port_free(mixed_port, lan_share)?;
+        assert_port_free(self.controller_port, false)?;
         let xray_socks_port = if kind == CoreKind::Xray {
-            next_free_port(mixed_port)
+            next_free_port(mixed_port, lan_share, &[self.controller_port])
         } else {
             Some(mixed_port)
         };
@@ -817,51 +1408,81 @@ impl MihomoCore {
             );
         }
         let secret = random_secret()?;
+        let owner_process_start = crate::daemon::process_start_key(std::process::id());
         let geo_status = geo::status(&self.runtime_dir);
         let rules = crate::config::effective_rules(&rules, block_ads);
-        if kind == CoreKind::Mihomo && !geo_status.ready() {
-            if !geo_status.geosite {
-                let skipped = rules.iter().filter(|rule| is_geosite_rule(rule)).count();
-                if skipped > 0 {
-                    self.add_log(
-                        &format!(
-                            "GeoSite.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOSITE 规则（执行 vpn-cc geo install 安装）"
-                        ),
-                        "warn",
-                    );
-                }
+        if kind == CoreKind::Xray && crate::config::xray::has_no_resolve_rules(&rules) {
+            self.add_log(
+                "Xray 不支持逐规则 no-resolve；本次按 IPIfNonMatch 全局解析语义运行，含 no-resolve 的 IP 规则可能额外触发 DNS",
+                "warn",
+            );
+        }
+        let xray_rules = if kind == CoreKind::Xray {
+            crate::config::xray::without_no_resolve(&rules)
+        } else {
+            rules.clone()
+        };
+        if matches!(kind, CoreKind::Mihomo | CoreKind::SingBox) && !geo_status.geosite {
+            let skipped = rules.iter().filter(|rule| is_geosite_rule(rule)).count();
+            if skipped > 0 {
+                self.add_log(
+                    &format!(
+                        "GeoSite.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOSITE 规则（执行 vpn-cc geo install 安装）"
+                    ),
+                    "warn",
+                );
             }
-            if !geo_status.mmdb {
-                let skipped = rules.iter().filter(|rule| is_geoip_rule(rule)).count();
-                if skipped > 0 {
-                    self.add_log(
-                        &format!(
-                            "Country.mmdb 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（执行 vpn-cc geo install 安装）"
-                        ),
-                        "warn",
-                    );
-                }
+        }
+        if kind == CoreKind::Mihomo && !geo_status.mmdb {
+            let skipped = rules.iter().filter(|rule| is_geoip_rule(rule)).count();
+            if skipped > 0 {
+                self.add_log(
+                    &format!(
+                        "Country.mmdb 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（执行 vpn-cc geo install 安装）"
+                    ),
+                    "warn",
+                );
+            }
+        }
+        if kind == CoreKind::SingBox && !geo_status.geoip {
+            let skipped = rules.iter().filter(|rule| is_geoip_rule(rule)).count();
+            if skipped > 0 {
+                self.add_log(
+                    &format!(
+                        "geoip.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（执行 vpn-cc geo install 安装）"
+                    ),
+                    "warn",
+                );
             }
         }
         let mut xray_assets: Option<PathBuf> = None;
-        if kind == CoreKind::Xray && mode == ProxyMode::Rule {
-            if geo::xray_assets_ready(&self.runtime_dir) {
-                match geo::prepare_xray_assets(&self.runtime_dir, self).await {
-                    Ok(dir) => xray_assets = Some(dir),
+        let mut xray_geosite_ready = false;
+        let mut xray_geoip_ready = false;
+        if kind == CoreKind::Xray {
+            let (geosite_source, geoip_source) = geo::xray_source_ready(&self.runtime_dir);
+            if geosite_source || geoip_source {
+                match geo::prepare_xray_assets_from_ready(&self.runtime_dir) {
+                    Ok(Some((dir, geosite_copied, geoip_copied))) => {
+                        xray_assets = Some(dir);
+                        xray_geosite_ready = geosite_copied;
+                        xray_geoip_ready = geoip_copied;
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         let geosite_skipped =
                             rules.iter().filter(|rule| is_geosite_rule(rule)).count();
                         let geoip_skipped = rules.iter().filter(|rule| is_geoip_rule(rule)).count();
                         self.add_log(
                             &format!(
-                                "xray Geo 数据准备失败：{}；本次启动临时忽略 {geosite_skipped} 条 GEOSITE 与 {geoip_skipped} 条 GEOIP 规则",
+                                "xray Geo 资源准备失败：{}；本次启动临时忽略 {geosite_skipped} 条 GEOSITE 与 {geoip_skipped} 条 GEOIP 规则",
                                 error.message
                             ),
                             "warn",
                         );
                     }
                 }
-            } else {
+            }
+            if !(geosite_source && geoip_source) || xray_assets.is_none() {
                 let dir = self.runtime_dir.clone();
                 let core = self.clone();
                 tokio::spawn(async move {
@@ -876,30 +1497,55 @@ impl MihomoCore {
                         ),
                     }
                 });
-                self.add_log(
-                    "xray Geo 数据缺失，已在后台下载；本次启动暂时忽略 GEOSITE / GEOIP 规则",
-                    "warn",
-                );
+                if !geosite_source && !geoip_source {
+                    self.add_log(
+                        "xray Geo 数据缺失，已在后台下载；本次启动暂时忽略 GEOSITE / GEOIP 规则",
+                        "warn",
+                    );
+                } else if !(geosite_source && geoip_source) {
+                    self.add_log(
+                        "xray Geo 数据部分就绪，已在后台补齐缺失文件；本次先启用已就绪规则",
+                        "warn",
+                    );
+                }
             }
         }
-        let xray_ready = xray_assets.is_some();
-        if mode == ProxyMode::Rule {
-            let issues = crate::config::check_rules(kind, &rules);
-            if !issues.is_empty() {
-                let list = issues
-                    .iter()
-                    .map(|issue| format!("{}×{}（{}）", issue.kind, issue.count, issue.reason))
-                    .collect::<Vec<_>>()
-                    .join("、");
-                self.add_log(&format!("{} 规则提示：{list}", kind.label()), "warn");
-            }
+        self.ensure_start_generation(generation)?;
+        let issues = crate::config::check_rules(kind, &rules);
+        if !issues.is_empty() {
+            let kinds: std::collections::HashSet<&str> =
+                issues.iter().map(|issue| issue.kind.as_str()).collect();
+            let unsupported = rules
+                .iter()
+                .filter(|rule| kinds.contains(crate::config::rule_kind(rule).as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(AppError::bad_request(format!(
+                "当前 {} 核心不支持以下分流规则：{unsupported}",
+                kind.label()
+            )));
         }
         let singbox_schema = if kind == CoreKind::SingBox {
             let version = probe_version(CoreKind::SingBox, &executable).await;
+            self.ensure_start_generation(generation)?;
             crate::config::singbox::SingBoxSchema::from_version(version.as_deref())?
         } else {
             crate::config::singbox::SingBoxSchema::V14
         };
+        let mut singbox_dns = dns.clone();
+        if kind == CoreKind::SingBox
+            && singbox_schema == crate::config::singbox::SingBoxSchema::V12
+            && dns.enabled
+            && (dns.domestic.len() > 1 || dns.foreign.len() > 1)
+        {
+            self.add_log(
+                "sing-box 1.12 不支持同一 DNS 上游组配置多个服务器；本次启动仅使用每组首个上游，请升级至 1.14+ 以保留全部上游",
+                "warn",
+            );
+            singbox_dns.domestic.truncate(1);
+            singbox_dns.foreign.truncate(1);
+        }
         let config_path = match kind {
             CoreKind::Mihomo => write_mihomo_config(
                 &self.runtime_dir,
@@ -926,10 +1572,10 @@ impl MihomoCore {
                     controller_port: self.controller_port,
                     socks_port: xray_socks_port,
                     proxy_mode: mode,
-                    rules,
+                    rules: xray_rules,
                     selected_node: selected.clone(),
-                    geosite_ready: xray_ready,
-                    geoip_ready: xray_ready,
+                    geosite_ready: xray_geosite_ready,
+                    geoip_ready: xray_geoip_ready,
                     dns: dns.clone(),
                     lan_share,
                 },
@@ -944,7 +1590,7 @@ impl MihomoCore {
                     proxy_mode: mode,
                     rules,
                     selected_node: selected.clone(),
-                    dns: dns.clone(),
+                    dns: singbox_dns,
                     schema: singbox_schema,
                     lan_share,
                 },
@@ -959,72 +1605,105 @@ impl MihomoCore {
             if let Some(version) = probe_version(CoreKind::Xray, &executable).await {
                 self.lock().version = version;
             }
+            self.ensure_start_generation(generation)?;
         }
-        let child = process::spawn_core(
-            &executable,
-            &self.runtime_dir,
-            &config_path,
-            kind,
-            self.clone(),
-            xray_assets.as_deref(),
-        )?;
-        let pid = child.id().unwrap_or(0);
-        let (kill_tx, kill_rx) = oneshot::channel::<()>();
-        {
+        let (pid, child, kill_rx, session_result) = {
             let mut inner = self.lock();
+            if inner.crash_restart_gen != generation || inner.state != CoreState::Starting {
+                return Err(AppError::conflict("核心启动已取消"));
+            }
+            let child = process::spawn_core(
+                &executable,
+                &self.runtime_dir,
+                &config_path,
+                kind,
+                self.clone(),
+                xray_assets.as_deref(),
+            )?;
+            let pid = child.id().unwrap_or(0);
+            let process_start = crate::daemon::process_start_key(pid);
+            let (kill_tx, kill_rx) = oneshot::channel();
             inner.pid = Some(pid);
+            inner.process_start = process_start.clone();
             inner.kill_tx = Some(kill_tx);
             inner.xray_conns.clear();
             inner.xray_upload_total = 0;
             inner.xray_download_total = 0;
-        }
-        let (host_mode, version) = {
-            let inner = self.lock();
-            (inner.host_mode.clone(), inner.version.clone())
+            inner.secret = secret.clone();
+            inner.version.clear();
+            let session_result = self.write_session(&Session {
+                pid,
+                owner_pid: std::process::id(),
+                owner_process_start: owner_process_start.clone(),
+                mode: inner.host_mode.clone(),
+                controller_port: self.controller_port,
+                secret: secret.clone(),
+                mixed_port,
+                version: inner.version.clone(),
+                exe: session_exe.clone(),
+                core_kind: Some(kind),
+                proxy_mode: Some(mode),
+                process_start: process_start.clone(),
+            });
+            (pid, child, kill_rx, session_result)
         };
-        self.write_session(&Session {
-            pid,
-            owner_pid: std::process::id(),
-            mode: host_mode,
-            controller_port: self.controller_port,
-            secret: secret.clone(),
-            mixed_port,
-            version,
-        });
+        if let Err(error) = session_result {
+            let core = self.clone();
+            tokio::spawn(async move { core.watch_child(pid, generation, child, kill_rx).await });
+            return Err(error);
+        }
         self.add_log(&format!("正在启动 {} 核心", kind.display_name()), "info");
         let core = self.clone();
-        tokio::spawn(async move { core.watch_child(child, kill_rx).await });
-        if kind == CoreKind::Mihomo && !geo_status.ready() {
+        tokio::spawn(async move { core.watch_child(pid, generation, child, kill_rx).await });
+        if kind != CoreKind::Xray && !geo::is_ready_for(&self.runtime_dir, kind) {
             geo::spawn_prepare(&self.runtime_dir, self.clone());
         }
         self.wait_until_ready(kind, mixed_port).await?;
-        let (version, host_mode) = {
+        {
             let mut inner = self.lock();
+            if inner.crash_restart_gen != generation || inner.state != CoreState::Starting {
+                return Err(AppError::conflict("核心启动已取消"));
+            }
             inner.state = CoreState::Running;
             inner.proxy_seen.clear();
             inner.proxy_upload_total = 0;
             inner.proxy_download_total = 0;
-            (inner.version.clone(), inner.host_mode.clone())
-        };
-        self.write_session(&Session {
-            pid,
-            owner_pid: std::process::id(),
-            mode: host_mode,
-            controller_port: self.controller_port,
-            secret: secret.clone(),
-            mixed_port,
-            version: version.clone(),
-        });
+            inner.running_kind = Some(kind);
+            inner.running_port = Some(mixed_port);
+            inner.running_mode = Some(mode);
+            inner.running_settings = Some(settings.clone());
+            if let Err(error) = self.write_session(&Session {
+                pid,
+                owner_pid: std::process::id(),
+                owner_process_start: owner_process_start.clone(),
+                mode: inner.host_mode.clone(),
+                controller_port: self.controller_port,
+                secret: secret.clone(),
+                mixed_port,
+                version: inner.version.clone(),
+                exe: session_exe.clone(),
+                core_kind: Some(kind),
+                proxy_mode: Some(mode),
+                process_start: inner.process_start.clone(),
+            }) {
+                self.add_log(&error.message, "warn");
+            }
+        }
+        drop(startup_lock);
         self.add_log(
             &format!(
-                "{} {version} 已启动，本地代理监听 {mixed_port} 端口",
-                kind.display_name()
+                "{} {} 已启动，本地代理监听 {mixed_port} 端口",
+                kind.display_name(),
+                self.lock().version
             ),
             "info",
         );
         if kind == CoreKind::Mihomo && !selected.is_empty() {
             let _ = self.select_node(&selected, false).await;
         }
+        self.ensure_start_generation(generation)?;
+        let _cleanup = self.exit_cleanup_lock.lock().await;
+        self.ensure_start_generation(generation)?;
         match self.system_proxy.enable(mixed_port, xray_socks_port).await {
             Ok(()) => match xray_socks_port {
                 Some(socks) if socks != mixed_port => self.add_log(
@@ -1051,12 +1730,19 @@ impl MihomoCore {
         } else {
             self.start_traffic(&secret);
         }
+        if let Err(error) = self.ensure_start_generation(generation) {
+            self.cancel_traffic();
+            let _ = self.system_proxy.disable().await;
+            return Err(error);
+        }
         self.emit_status();
         Ok(())
     }
 
     async fn watch_child(
         self: Arc<Self>,
+        pid: u32,
+        generation: u64,
         mut child: tokio::process::Child,
         mut kill_rx: oneshot::Receiver<()>,
     ) {
@@ -1071,7 +1757,7 @@ impl MihomoCore {
             Ok(status) => status.code().unwrap_or(-1),
             Err(_) => -1,
         };
-        self.handle_exit(code).await;
+        self.handle_exit(pid, generation, code).await;
     }
 
     async fn wait_until_ready(&self, kind: CoreKind, mixed_port: u16) -> AppResult<()> {
@@ -1079,7 +1765,8 @@ impl MihomoCore {
         while Instant::now() < deadline {
             {
                 let inner = self.lock();
-                if inner.pid.is_none() || inner.state == CoreState::Stopped {
+                let child_exited = inner.pid.is_some_and(|pid| !process_is_running(pid));
+                if inner.pid.is_none() || child_exited || inner.state == CoreState::Stopped {
                     let message = if inner.last_error.is_empty() {
                         "核心在初始化期间退出，请查看运行日志".to_string()
                     } else {
@@ -1128,11 +1815,71 @@ impl MihomoCore {
         Err(AppError::gateway_timeout(message))
     }
 
-    async fn handle_exit(self: &Arc<Self>, code: i32) {
-        let (was_running, unexpected, exited_pid, crash_generation);
+    fn exit_is_current(inner: &CoreInner, pid: u32, generation: u64) -> bool {
+        inner.pid == Some(pid)
+            && (inner.crash_restart_gen == generation || inner.state == CoreState::Stopping)
+    }
+
+    async fn handle_exit(self: &Arc<Self>, pid: u32, generation: u64, code: i32) {
+        let _lifecycle =
+            match StartupLock::acquire_wait(&self.lifecycle_lock_path(), Duration::from_secs(180))
+                .await
+            {
+                Ok(lock) => lock,
+                Err(error) => {
+                    let message = format!(
+                        "暂时无法获取核心生命周期锁，退出清理将重试：{}",
+                        error.message
+                    );
+                    self.lock().last_error = message.clone();
+                    self.add_log(&message, "error");
+                    self.emit_status();
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        this.retry_exit_cleanup(pid, generation, code).await;
+                    });
+                    return;
+                }
+            };
+        self.handle_exit_inner(pid, generation, code).await;
+    }
+
+    async fn retry_exit_cleanup(self: &Arc<Self>, pid: u32, generation: u64, code: i32) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            {
+                let inner = self.lock();
+                if inner.pid != Some(pid) {
+                    return;
+                }
+            }
+            let _lifecycle = match StartupLock::acquire_wait(
+                &self.lifecycle_lock_path(),
+                Duration::from_secs(180),
+            )
+            .await
+            {
+                Ok(lock) => lock,
+                Err(_) => continue,
+            };
+            self.handle_exit_inner(pid, generation, code).await;
+            return;
+        }
+    }
+
+    async fn handle_exit_inner(self: &Arc<Self>, pid: u32, generation: u64, code: i32) {
+        let _cleanup = self.exit_cleanup_lock.lock().await;
+        let (was_running, unexpected, exited_kind, crash_generation, exited_process);
         {
             let mut inner = self.lock();
-            exited_pid = inner.pid.take();
+            if !Self::exit_is_current(&inner, pid, generation) {
+                return;
+            }
+            exited_process = Some(TrackedCoreProcess::new(pid, inner.process_start.clone()));
+            inner.pid = None;
+            inner.process_start = None;
+            inner.secret.clear();
+            exited_kind = inner.running_kind;
             inner.kill_tx = None;
             if let Some(cancel) = inner.traffic_cancel.take() {
                 let _ = cancel.send(true);
@@ -1140,15 +1887,26 @@ impl MihomoCore {
             was_running = inner.state == CoreState::Running;
             unexpected = !matches!(inner.state, CoreState::Stopping | CoreState::Stopped);
             inner.state = CoreState::Stopped;
+            inner.running_kind = None;
+            inner.running_port = None;
+            inner.running_mode = None;
+            inner.running_settings = None;
             if unexpected {
+                inner.busy = false;
                 inner.crash_restart_gen = inner.crash_restart_gen.wrapping_add(1);
             }
-            crash_generation = inner.crash_restart_gen;
             if unexpected && code != 0 {
                 inner.last_error = format!("核心意外退出（代码 {code}）");
             }
+            crash_generation = inner.crash_restart_gen;
         }
-        self.remove_session_if_pid(exited_pid);
+        if let Some(process) = exited_process.as_ref() {
+            if let Err(error) = self.remove_session_if_process(process) {
+                self.lock().last_error = error.message.clone();
+                self.add_log(&error.message, "error");
+            }
+        }
+        self.clear_xray_snapshot();
         if was_running {
             match self.system_proxy.disable().await {
                 Ok(()) => self.add_log("核心退出，系统代理已还原为原设置", "info"),
@@ -1162,12 +1920,14 @@ impl MihomoCore {
         self.add_log(
             &format!(
                 "{} 核心已退出（代码 {code}）",
-                self.core_kind().display_name()
+                exited_kind
+                    .unwrap_or_else(|| self.core_kind())
+                    .display_name()
             ),
             if unexpected { "warn" } else { "info" },
         );
         self.emit_status();
-        if unexpected {
+        if unexpected && was_running {
             self.schedule_crash_restart(crash_generation);
         }
     }
@@ -1180,7 +1940,7 @@ impl MihomoCore {
                 if inner.crash_restart_gen != generation {
                     return;
                 }
-                if inner.state != CoreState::Stopped || inner.busy || inner.pid.is_some() {
+                if inner.state != CoreState::Stopped || inner.pid.is_some() {
                     return;
                 }
                 let now = Instant::now();
@@ -1215,20 +1975,58 @@ impl MihomoCore {
                 "warn",
             );
             tokio::time::sleep(wait).await;
-            let should_start = {
-                let mut inner = this.lock();
-                let allowed = inner.crash_restart_gen == generation
-                    && inner.state == CoreState::Stopped
-                    && !inner.busy
-                    && inner.pid.is_none();
-                if inner.crash_restart_gen == generation {
-                    inner.crash_restart_pending = false;
+            let settle_deadline = Instant::now() + Duration::from_secs(30);
+            let should_start = loop {
+                let decision = {
+                    let mut inner = this.lock();
+                    if inner.crash_restart_gen != generation {
+                        Some(false)
+                    } else if inner.state == CoreState::Stopped
+                        && !inner.busy
+                        && inner.pid.is_none()
+                    {
+                        inner.crash_restart_pending = false;
+                        Some(true)
+                    } else if inner.state == CoreState::Running || inner.pid.is_some() {
+                        inner.crash_restart_pending = false;
+                        Some(false)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(should) = decision {
+                    break should;
                 }
-                allowed
+                if Instant::now() >= settle_deadline {
+                    let mut inner = this.lock();
+                    if inner.crash_restart_gen == generation {
+                        inner.crash_restart_pending = false;
+                    }
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
             };
             if should_start {
-                if let Err(error) = this.start().await {
-                    this.add_log(&format!("自动重启核心失败：{}", error.message), "error");
+                match this.start_automatic(generation).await {
+                    AutomaticStart::Started => {}
+                    AutomaticStart::Cancelled => {
+                        this.add_log("自动重启已取消", "info");
+                    }
+                    AutomaticStart::Failed(error) => {
+                        this.add_log(&format!("自动重启核心失败：{}", error.message), "error");
+                        let expected_generation = generation.wrapping_add(1);
+                        let retry_generation = {
+                            let inner = this.lock();
+                            (inner.crash_restart_gen == expected_generation
+                                && inner.state == CoreState::Stopped
+                                && !inner.busy
+                                && inner.pid.is_none())
+                            .then_some(expected_generation)
+                        };
+                        if let Some(generation) = retry_generation {
+                            this.schedule_crash_restart(generation);
+                        }
+                    }
                 }
             }
         });
@@ -1248,25 +2046,59 @@ impl MihomoCore {
         })
     }
 
-    fn tracked_core_pids(&self) -> Vec<u32> {
-        let mut pids = Vec::new();
-        if let Some(pid) = self.lock().pid {
-            pids.push(pid);
+    fn legacy_core_manual_error(&self, pid: u32) -> AppError {
+        AppError::conflict(format!(
+            "检测到旧版核心会话（PID {pid}）缺少可验证的进程启动标识，且无法通过会话文件时间与核心路径确认身份；已停止自动停止或清理以避免误杀。请确认 PID {pid} 为本机 vpn-cc 核心后手动结束该进程，并删除会话文件 {} 后重试",
+            self.session_path.display()
+        ))
+    }
+
+    fn tracked_core_processes(&self) -> Vec<TrackedCoreProcess> {
+        let mut processes = Vec::new();
+        let (pid, process_start) = {
+            let inner = self.lock();
+            (inner.pid, inner.process_start.clone())
+        };
+        if let Some(pid) = pid {
+            processes.push(TrackedCoreProcess::new(pid, process_start));
         }
-        if let Some(session) = self.read_session() {
-            if session.pid != std::process::id() {
-                pids.push(session.pid);
+        if let Some(session) = self.live_session() {
+            processes.push(self.tracked_from_session(&session));
+        }
+        processes.retain(|process| process.pid != 0 && process.pid != std::process::id());
+        processes.sort_by_key(|process| process.pid);
+        processes.dedup_by(|left, right| {
+            left.pid == right.pid && left.process_start == right.process_start
+        });
+        processes
+    }
+
+    fn tracked_process_alive(&self, process: &TrackedCoreProcess) -> bool {
+        process.can_terminate()
+            && Self::process_instance_matches(process.pid, process.process_start.as_deref())
+            && self.core_process_alive(process.pid)
+    }
+
+    fn session_matches_tracked(&self, session: &Session, tracked: &[TrackedCoreProcess]) -> bool {
+        tracked
+            .iter()
+            .any(|process| Self::tracked_matches_session(process, session))
+    }
+
+    fn is_tracked_instance(process: &TrackedCoreProcess, tracked: &[TrackedCoreProcess]) -> bool {
+        tracked.iter().any(|tracked| {
+            if tracked.pid != process.pid {
+                return false;
             }
-        }
-        if let Some(info) = crate::daemon::live_info(&paths::daemon_path()) {
-            if let Some(pid) = info.core_pid {
-                pids.push(pid);
+            if tracked.process_start == process.process_start
+                && (tracked.process_start.is_some() || tracked.legacy_verified)
+            {
+                return true;
             }
-        }
-        pids.retain(|pid| *pid != 0 && *pid != std::process::id());
-        pids.sort_unstable();
-        pids.dedup();
-        pids
+            tracked.legacy_verified
+                && tracked.process_start.is_none()
+                && process.process_start.is_some()
+        })
     }
 
     fn core_process_alive(&self, pid: u32) -> bool {
@@ -1276,7 +2108,7 @@ impl MihomoCore {
         cfg!(windows) || process_is_running(pid)
     }
 
-    async fn port_core_owners(&self, port: u16) -> Vec<u32> {
+    async fn port_core_owners(&self, port: u16) -> Vec<TrackedCoreProcess> {
         let pids = tokio::task::spawn_blocking(move || proc::resolve_pids(&[port]))
             .await
             .unwrap_or_default()
@@ -1300,68 +2132,159 @@ impl MihomoCore {
                 }
                 None => continue,
             }
-            owners.push(pid);
+            let process_start = crate::daemon::process_start_key(pid);
+            owners.push(TrackedCoreProcess::new(pid, process_start));
         }
-        owners.sort_unstable();
-        owners.dedup();
+        owners.sort_by_key(|process| process.pid);
+        owners.dedup_by(|left, right| {
+            left.pid == right.pid && left.process_start == right.process_start
+        });
         owners
     }
 
-    async fn release_proxy_port(&self, tracked: &[u32]) -> AppResult<()> {
-        let port = {
-            let store = lock_store(&self.store);
-            store.settings().mixed_port
-        };
+    fn port_owner_conflict(
+        &self,
+        owners: &[TrackedCoreProcess],
+        tracked: &[TrackedCoreProcess],
+    ) -> Option<AppError> {
+        let owner = owners
+            .iter()
+            .find(|owner| !Self::is_tracked_instance(owner, tracked))?;
+        if tracked
+            .iter()
+            .any(|process| process.pid == owner.pid && !process.can_terminate())
+        {
+            return Some(self.legacy_core_manual_error(owner.pid));
+        }
+        Some(AppError::conflict(
+            "检测到未跟踪或已更换实例的核心进程，已停止清理以避免误杀",
+        ))
+    }
+
+    async fn release_proxy_port(&self, tracked: &[TrackedCoreProcess], port: u16) -> AppResult<()> {
         let deadline = Instant::now() + Duration::from_secs(8);
+        let bind_deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let mut lingering: Vec<u32> = tracked
+            let mut lingering: Vec<TrackedCoreProcess> = tracked
                 .iter()
-                .copied()
-                .filter(|pid| self.core_process_alive(*pid))
+                .filter(|process| self.tracked_process_alive(process))
+                .cloned()
                 .collect();
             let mut owners = self.port_core_owners(port).await;
+            if let Some(error) = self.port_owner_conflict(&owners, tracked) {
+                return Err(error);
+            }
             lingering.append(&mut owners);
-            lingering.sort_unstable();
-            lingering.dedup();
+            lingering.sort_by_key(|process| process.pid);
+            lingering.dedup_by(|left, right| {
+                left.pid == right.pid && left.process_start == right.process_start
+            });
             if lingering.is_empty() {
                 if TcpListener::bind(("127.0.0.1", port)).is_ok() {
                     return Ok(());
                 }
-                if Instant::now() >= deadline {
-                    return Err(AppError::internal(format!(
-                        "监听端口 {port} 仍被占用，未能确认核心进程已释放端口"
-                    )));
+                if Instant::now() >= bind_deadline {
+                    self.add_log(
+                        &format!(
+                            "核心进程已停止，但监听端口 {port} 仍被其他程序占用（非 vpn-cc 核心）"
+                        ),
+                        "warn",
+                    );
+                    return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
             }
-            for pid in &lingering {
-                terminate_core(*pid).await;
+            for process in &lingering {
+                if self.tracked_process_alive(process) {
+                    terminate_core(process.pid, process.process_start.as_deref()).await;
+                }
             }
             if Instant::now() >= deadline {
-                let list = lingering
+                let mut remaining: Vec<TrackedCoreProcess> = tracked
                     .iter()
-                    .map(|pid| pid.to_string())
+                    .filter(|process| self.tracked_process_alive(process))
+                    .cloned()
+                    .collect();
+                let mut owners = self.port_core_owners(port).await;
+                if let Some(error) = self.port_owner_conflict(&owners, tracked) {
+                    return Err(error);
+                }
+                remaining.append(&mut owners);
+                remaining.sort_by_key(|process| process.pid);
+                remaining.dedup_by(|left, right| {
+                    left.pid == right.pid && left.process_start == right.process_start
+                });
+                if remaining.is_empty() && TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    return Ok(());
+                }
+                let list = remaining
+                    .iter()
+                    .map(|process| process.pid.to_string())
                     .collect::<Vec<_>>()
                     .join("、");
-                return Err(AppError::internal(format!(
-                    "监听端口 {port} 仍被核心进程占用（PID {list}）"
-                )));
+                let detail = if list.is_empty() {
+                    format!("监听端口 {port} 仍被核心进程占用")
+                } else {
+                    format!("监听端口 {port} 仍被核心进程占用（PID {list}）")
+                };
+                return Err(AppError::internal(detail));
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
 
     pub async fn stop(self: &Arc<Self>) -> AppResult<()> {
-        let foreign = self.foreign_owner().or_else(|| {
-            if self.lock().pid.is_some() {
-                return None;
+        let _transition = self.transition_lock.lock().await;
+        let _stop = self.stop_lock.lock().await;
+        self.stop_locked().await
+    }
+
+    async fn stop_locked(self: &Arc<Self>) -> AppResult<()> {
+        if let Some(session) = self.foreign_session() {
+            let owner_start = self.session_owner_start(&session);
+            if matches!(session.mode.as_str(), HOST_MODE_WEB | HOST_MODE_TUI) {
+                return self
+                    .stop_hosted(session.owner_pid, owner_start, session.mixed_port)
+                    .await;
             }
-            let info = crate::daemon::live_info(&paths::daemon_path())?;
-            (info.pid != std::process::id()).then_some(info.pid)
-        });
-        if let Some(owner) = foreign {
-            return self.stop_foreign(owner).await;
+            return self
+                .stop_foreign(session.owner_pid, owner_start, session.mixed_port)
+                .await;
+        }
+        let port = self.runtime_port();
+        let foreign = {
+            if self.lock().pid.is_some() {
+                None
+            } else {
+                crate::daemon::live_info(&paths::daemon_path())
+                    .map(|info| {
+                        let start = info
+                            .process_start
+                            .clone()
+                            .or_else(|| crate::daemon::process_start_key(info.pid));
+                        (info.pid, start)
+                    })
+                    .filter(|(pid, _)| *pid != std::process::id())
+            }
+        };
+        if let Some((owner, owner_start)) = foreign {
+            return self.stop_foreign(owner, owner_start, port).await;
+        }
+        let _lifecycle =
+            StartupLock::acquire_wait(&self.lifecycle_lock_path(), Duration::from_secs(180))
+                .await?;
+        if let Some(session) = self.foreign_session() {
+            drop(_lifecycle);
+            let owner_start = self.session_owner_start(&session);
+            if matches!(session.mode.as_str(), HOST_MODE_WEB | HOST_MODE_TUI) {
+                return self
+                    .stop_hosted(session.owner_pid, owner_start, session.mixed_port)
+                    .await;
+            }
+            return self
+                .stop_foreign(session.owner_pid, owner_start, session.mixed_port)
+                .await;
         }
         {
             let mut inner = self.lock();
@@ -1375,21 +2298,33 @@ impl MihomoCore {
                 inner.state = CoreState::Stopping;
             }
         }
-        let tracked = self.tracked_core_pids();
+        let tracked = self.tracked_core_processes();
         self.emit_status();
-        self.stop_child().await;
-        let release = self.release_proxy_port(&tracked).await;
+        let child_error = self.stop_child().await.err();
+        self.clear_xray_snapshot();
+        let release = self.release_proxy_port(&tracked, port).await;
         self.lock().last_error.clear();
-        if let Err(error) = self.system_proxy.disable().await {
-            let message = format!("系统代理还原失败：{}", error.message);
-            self.lock().last_error = message.clone();
-            self.add_log(&message, "error");
-        }
+        let _cleanup = self.exit_cleanup_lock.lock().await;
+        let proxy_error = match self.system_proxy.disable().await {
+            Ok(()) => None,
+            Err(error) => {
+                let message = format!("系统代理还原失败：{}", error.message);
+                self.add_log(&message, "error");
+                Some(message)
+            }
+        };
         {
             let mut inner = self.lock();
             inner.state = CoreState::Stopped;
             inner.busy = false;
-            if let Err(error) = &release {
+            inner.running_kind = None;
+            inner.running_port = None;
+            inner.running_mode = None;
+            inner.running_settings = None;
+            inner.secret.clear();
+            if let Some(error) = &proxy_error {
+                inner.last_error = error.clone();
+            } else if let Err(error) = &release {
                 inner.last_error = error.message.clone();
             }
         }
@@ -1398,131 +2333,519 @@ impl MihomoCore {
             self.emit_status();
             return Err(error);
         }
-        self.add_log("本地代理已停止，系统代理已还原为原设置", "info");
+        if let Some(error) = child_error {
+            self.lock().last_error = error.message.clone();
+            self.add_log(&error.message, "error");
+            self.emit_status();
+            return Err(error);
+        }
+        if let Some(error) = proxy_error {
+            self.add_log(
+                "本地代理已停止，但系统代理未能自动还原，请手动检查系统代理设置",
+                "warn",
+            );
+            self.emit_status();
+            return Err(AppError::internal(error));
+        } else {
+            self.add_log("本地代理已停止，系统代理已还原为原设置", "info");
+        }
         self.emit_status();
         Ok(())
     }
 
-    async fn stop_foreign(self: &Arc<Self>, owner: u32) -> AppResult<()> {
-        let tracked = self.tracked_core_pids();
-        let request = paths::stop_request_path();
-        crate::daemon::write_request(&request, owner)?;
-        let mut graceful = crate::daemon::wait_exit(owner, crate::daemon::STOP_TIMEOUT).await;
-        if !graceful {
-            for pid in &tracked {
-                if self.core_process_alive(*pid) {
-                    terminate_core(*pid).await;
-                }
-            }
-            terminate_core(owner).await;
-            graceful = crate::daemon::wait_exit(owner, crate::daemon::FORCE_WAIT).await;
+    async fn stop_hosted(
+        self: &Arc<Self>,
+        owner: u32,
+        owner_process_start: Option<String>,
+        port: u16,
+    ) -> AppResult<()> {
+        if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+            return Err(AppError::conflict(format!(
+                "无法确认托管界面进程（PID {owner}）实例身份，已拒绝自动停止；请在该界面中手动停止或直接关闭界面后重试"
+            )));
         }
-        crate::daemon::clear_request(&request);
-        let release = self.release_proxy_port(&tracked).await;
-        if let Err(error) = self.system_proxy.recover().await {
+        let tracked = self.tracked_core_processes();
+        let request = paths::stop_request_path();
+        let written_request = crate::daemon::write_request_with_token(&request, owner)?;
+        let deadline = Instant::now() + crate::daemon::STOP_TIMEOUT;
+        let mut stopped = false;
+        loop {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let session_gone = self
+                .read_session()
+                .is_none_or(|session| !self.session_matches_tracked(&session, &tracked));
+            let alive = tracked
+                .iter()
+                .any(|process| self.tracked_process_alive(process));
+            if session_gone && !alive {
+                stopped = true;
+                break;
+            }
+            if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+                stopped = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        crate::daemon::clear_request_if_matches(&request, &written_request);
+        if !stopped {
+            return Err(AppError::conflict(format!(
+                "托管界面（PID {owner}）未在 {} 秒内停止核心，请在该界面中手动停止或直接关闭界面",
+                crate::daemon::STOP_TIMEOUT.as_secs()
+            )));
+        }
+        let _lifecycle =
+            StartupLock::acquire_wait(&self.lifecycle_lock_path(), Duration::from_secs(180))
+                .await?;
+        let release = self.release_proxy_port(&tracked, port).await;
+        {
+            let mut inner = self.lock();
+            inner.state = CoreState::Stopped;
+            inner.pid = None;
+            inner.process_start = None;
+            inner.busy = false;
+            inner.running_kind = None;
+            inner.running_port = None;
+            inner.running_mode = None;
+            inner.running_settings = None;
+            inner.secret.clear();
+            if let Err(error) = &release {
+                inner.last_error = error.message.clone();
+            }
+        }
+        let release_error = match release {
+            Ok(()) => None,
+            Err(error) => {
+                self.add_log(&error.message, "error");
+                Some(error)
+            }
+        };
+        let release_ok = release_error.is_none();
+        let mut proxy_failed = false;
+        if self.live_session().is_some_and(|session| {
+            session.owner_pid != owner || !self.session_matches_tracked(&session, &tracked)
+        }) {
+            let message = "检测到新的核心会话，未还原系统代理".to_string();
+            self.lock().last_error = message.clone();
+            self.add_log(&message, "warn");
+            proxy_failed = true;
+        } else if let Err(error) = self.system_proxy.recover().await {
             let message = format!("系统代理还原失败：{}", error.message);
             self.lock().last_error = message.clone();
             self.add_log(&message, "error");
+            proxy_failed = true;
         }
-        if release.is_ok() && !crate::daemon::is_managed_process(owner) {
-            self.remove_session();
+        if !proxy_failed && self.system_proxy.status().enabled {
+            let message = "系统代理未能确认已还原，请手动检查系统代理设置".to_string();
+            self.lock().last_error = message.clone();
+            self.add_log(&message, "warn");
+            proxy_failed = true;
+        }
+        let mut session_error = None;
+        if release_ok {
+            if let Some(session) = self.read_session() {
+                if session.owner_pid == owner {
+                    if let Some(process) = tracked.iter().find(|process| {
+                        process.pid == session.pid
+                            && process.process_start == session.process_start
+                            && Self::process_instance_matches(
+                                process.pid,
+                                process.process_start.as_deref(),
+                            )
+                            && !self.tracked_process_alive(process)
+                    }) {
+                        if let Err(error) = self.remove_session_if_process(process) {
+                            self.lock().last_error = error.message.clone();
+                            self.add_log(&error.message, "error");
+                            session_error = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+        self.clear_xray_snapshot();
+        let (message, level) = if proxy_failed {
+            (
+                format!(
+                    "本地代理已停止（由托管界面 PID {owner} 执行），但系统代理未能自动还原，请手动检查系统代理设置"
+                ),
+                "warn",
+            )
+        } else if let Some(error) = &release_error {
+            (error.message.clone(), "error")
+        } else {
+            (
+                format!("本地代理已停止（由托管界面 PID {owner} 执行），系统代理已还原为原设置"),
+                "info",
+            )
+        };
+        self.add_log(&message, level);
+        self.emit_status();
+        if let Some(error) = session_error {
+            return Err(if proxy_failed {
+                AppError::internal(format!(
+                    "本地代理已停止，但系统代理未能确认还原；{}",
+                    error.message
+                ))
+            } else if let Some(release_error) = release_error.as_ref() {
+                AppError::internal(format!("{}；{}", release_error.message, error.message))
+            } else {
+                error
+            });
+        }
+        if proxy_failed {
+            let message = match release_error.as_ref() {
+                Some(release_error) => format!(
+                    "本地代理已停止，但系统代理未能确认还原；{}；请手动检查系统代理设置",
+                    release_error.message
+                ),
+                None => {
+                    "本地代理已停止，但系统代理未能确认还原，请手动检查系统代理设置".to_string()
+                }
+            };
+            return Err(AppError::internal(message));
+        }
+        if let Some(error) = release_error {
+            return Err(AppError::internal(error.message));
+        }
+        Ok(())
+    }
+
+    async fn wait_owner_exit(
+        owner: u32,
+        owner_process_start: Option<&str>,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !Self::owner_process_verified(owner, owner_process_start) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+
+    async fn stop_foreign(
+        self: &Arc<Self>,
+        owner: u32,
+        owner_process_start: Option<String>,
+        port: u16,
+    ) -> AppResult<()> {
+        if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+            return Err(AppError::conflict(format!(
+                "无法确认托管进程（PID {owner}）实例身份，已拒绝自动停止；请手动结束该进程后重试"
+            )));
+        }
+        let tracked = self.tracked_core_processes();
+        let request = paths::stop_request_path();
+        let written_request = crate::daemon::write_request_with_token(&request, owner)?;
+        let mut graceful = Self::wait_owner_exit(
+            owner,
+            owner_process_start.as_deref(),
+            crate::daemon::STOP_TIMEOUT,
+        )
+        .await;
+        if !graceful {
+            for process in &tracked {
+                if self.tracked_process_alive(process) {
+                    terminate_core(process.pid, process.process_start.as_deref()).await;
+                }
+            }
+            if Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+                terminate_core(owner, owner_process_start.as_deref()).await;
+            }
+            graceful = Self::wait_owner_exit(
+                owner,
+                owner_process_start.as_deref(),
+                crate::daemon::FORCE_WAIT,
+            )
+            .await;
+        }
+        crate::daemon::clear_request_if_matches(&request, &written_request);
+        let _lifecycle =
+            StartupLock::acquire_wait(&self.lifecycle_lock_path(), Duration::from_secs(180))
+                .await?;
+        let release = self.release_proxy_port(&tracked, port).await;
+        self.clear_xray_snapshot();
+        let mut proxy_failed = false;
+        if self.live_session().is_some_and(|session| {
+            session.owner_pid != owner || !self.session_matches_tracked(&session, &tracked)
+        }) {
+            let message = "检测到新的核心会话，未还原系统代理".to_string();
+            self.lock().last_error = message.clone();
+            self.add_log(&message, "warn");
+            proxy_failed = true;
+        } else if let Err(error) = self.system_proxy.recover().await {
+            let message = format!("系统代理还原失败：{}", error.message);
+            self.lock().last_error = message.clone();
+            self.add_log(&message, "error");
+            proxy_failed = true;
+        }
+        let mut session_error = None;
+        if release.is_ok()
+            && !Self::owner_process_verified(owner, owner_process_start.as_deref())
+            && self.live_session().is_none()
+        {
+            if let Some(process) = tracked.first() {
+                if let Err(error) = self.remove_session_if_process(process) {
+                    self.lock().last_error = error.message.clone();
+                    self.add_log(&error.message, "error");
+                    session_error = Some(error);
+                }
+            }
         }
         {
             let mut inner = self.lock();
             inner.state = CoreState::Stopped;
             inner.pid = None;
+            inner.process_start = None;
             inner.busy = false;
+            inner.running_kind = None;
+            inner.running_port = None;
+            inner.running_mode = None;
+            inner.running_settings = None;
+            inner.secret.clear();
             if let Err(error) = &release {
                 inner.last_error = error.message.clone();
             }
         }
         if let Err(error) = release {
-            self.add_log(&error.message, "error");
+            let message = match session_error {
+                Some(session_error) => format!("{}；{}", error.message, session_error.message),
+                None => error.message,
+            };
+            self.add_log(&message, "error");
             self.emit_status();
-            return Err(error);
+            return Err(AppError::internal(message));
         }
-        let message = if graceful {
-            "本地代理已停止，系统代理已还原为原设置"
+        let (message, level) = if proxy_failed {
+            (
+                "本地代理已停止，但系统代理未能自动还原，请手动检查系统代理设置",
+                "warn",
+            )
+        } else if graceful {
+            ("本地代理已停止，系统代理已还原为原设置", "info")
         } else {
-            "托管进程未响应，已强制停止并还原系统代理"
+            ("托管进程未响应，已强制停止并还原系统代理", "info")
         };
-        self.add_log(message, "info");
+        self.add_log(message, level);
         self.emit_status();
+        if let Some(error) = session_error {
+            return Err(if proxy_failed {
+                AppError::internal(format!(
+                    "本地代理已停止，但系统代理未能确认还原；{}",
+                    error.message
+                ))
+            } else {
+                error
+            });
+        }
+        if proxy_failed {
+            return Err(AppError::internal(
+                "本地代理已停止，但系统代理未能确认还原，请手动检查系统代理设置",
+            ));
+        }
         Ok(())
     }
 
-    async fn stop_child(&self) {
-        let (kill_tx, pid) = {
+    async fn stop_child(&self) -> AppResult<()> {
+        let (kill_tx, target) = {
             let mut inner = self.lock();
             if let Some(cancel) = inner.traffic_cancel.take() {
                 let _ = cancel.send(true);
             }
-            (inner.kill_tx.take(), inner.pid)
+            let target = inner
+                .pid
+                .map(|pid| TrackedCoreProcess::new(pid, inner.process_start.clone()));
+            (inner.kill_tx.take(), target)
+        };
+        let mut target = target;
+        let child_alive = |core: &MihomoCore, target: &TrackedCoreProcess| {
+            let inner = core.lock();
+            inner.pid == Some(target.pid)
+                && inner.process_start == target.process_start
+                && Self::process_instance_matches(target.pid, target.process_start.as_deref())
+                && process_is_running(target.pid)
         };
         if let Some(kill_tx) = kill_tx {
             let _ = kill_tx.send(());
             let mut exited = false;
             for _ in 0..45 {
-                if self.lock().pid.is_none() {
-                    exited = true;
-                    break;
+                if let Some(target) = &target {
+                    if !child_alive(self, target) {
+                        exited = true;
+                        break;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             if !exited {
-                if let Some(pid) = pid {
-                    terminate_core(pid).await;
-                    for _ in 0..30 {
-                        if self.lock().pid.is_none() {
-                            break;
+                if let Some(target) = &target {
+                    if !target.can_terminate() {
+                        if process_is_running(target.pid) {
+                            return Err(self.legacy_core_manual_error(target.pid));
                         }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    } else if Self::process_instance_matches(
+                        target.pid,
+                        target.process_start.as_deref(),
+                    ) {
+                        terminate_core(target.pid, target.process_start.as_deref()).await;
+                        for _ in 0..30 {
+                            if !child_alive(self, target) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
             }
-        } else if pid.is_none() {
-            if let Some(session) = self.live_session() {
-                terminate_core(session.pid).await;
+        } else if let Some(target) = target.as_ref() {
+            if target.can_terminate()
+                && Self::process_instance_matches(target.pid, target.process_start.as_deref())
+                && process_is_running(target.pid)
+            {
+                terminate_core(target.pid, target.process_start.as_deref()).await;
                 for _ in 0..30 {
-                    if !process_is_running(session.pid) {
+                    if !Self::process_instance_matches(target.pid, target.process_start.as_deref())
+                        || !process_is_running(target.pid)
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
+        } else if target.is_none() {
+            if let Some(session) = self.live_session() {
+                let process = self.tracked_from_session(&session);
+                if !process.can_terminate() {
+                    if process_is_running(process.pid) {
+                        return Err(self.legacy_core_manual_error(process.pid));
+                    }
+                } else if Self::process_instance_matches(
+                    process.pid,
+                    process.process_start.as_deref(),
+                ) {
+                    terminate_core(process.pid, process.process_start.as_deref()).await;
+                    for _ in 0..30 {
+                        if !Self::process_instance_matches(
+                            process.pid,
+                            process.process_start.as_deref(),
+                        ) || !process_is_running(process.pid)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                target = Some(process);
+            }
         }
-        self.remove_session_if_pid(pid);
-    }
-
-    pub async fn restart(self: &Arc<Self>) -> AppResult<()> {
-        if !self.is_running() {
-            return Ok(());
+        if let Some(target) = &target {
+            if !target.can_terminate() && process_is_running(target.pid) {
+                return Err(self.legacy_core_manual_error(target.pid));
+            }
+            if Self::process_instance_matches(target.pid, target.process_start.as_deref())
+                && process_is_running(target.pid)
+            {
+                return Err(AppError::internal(format!(
+                    "核心进程 PID {} 在停止后仍存活或无法确认进程实例",
+                    target.pid
+                )));
+            }
+            let mut inner = self.lock();
+            if inner.pid == Some(target.pid) && inner.process_start == target.process_start {
+                inner.pid = None;
+                inner.process_start = None;
+                inner.kill_tx = None;
+                inner.secret.clear();
+            }
         }
-        if let Some(owner) = self.foreign_owner() {
-            return self.request_reload(owner).await;
+        if let Some(target) = target.as_ref() {
+            self.remove_session_if_process(target)?;
         }
-        self.stop().await?;
-        self.start().await?;
         Ok(())
     }
 
-    async fn request_reload(self: &Arc<Self>, owner: u32) -> AppResult<()> {
+    fn ensure_restart_ready(inner: &CoreInner) -> AppResult<()> {
+        if inner.busy || matches!(inner.state, CoreState::Starting | CoreState::Stopping) {
+            return Err(AppError::conflict("核心正忙，请稍后重试"));
+        }
+        Ok(())
+    }
+
+    pub async fn restart(self: &Arc<Self>) -> AppResult<()> {
+        let _transition = self.transition_lock.lock().await;
+        Self::ensure_restart_ready(&self.lock())?;
+        if !self.is_running() {
+            return Ok(());
+        }
+        if let Some(session) = self.foreign_session() {
+            let owner_start = self.session_owner_start(&session);
+            return self.request_reload(session.owner_pid, owner_start).await;
+        }
+        {
+            let _stop = self.stop_lock.lock().await;
+            if let Err(error) = self.stop_locked().await {
+                let state = if self.status().state == CoreState::Stopped {
+                    "核心已停止"
+                } else {
+                    "核心状态可能未完全停止"
+                };
+                return Err(AppError::conflict(format!(
+                    "停止核心失败，{state}，当前设置已保留：{}",
+                    error.message
+                )));
+            }
+        }
+        if let Err(error) = self.start_internal(true).await {
+            return Err(Self::restart_failure(error));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restart_failure(error: AppError) -> AppError {
+        AppError::conflict(format!(
+            "核心重启失败，核心已停止，当前设置已保留（未自动回滚）：{}",
+            error.message
+        ))
+    }
+
+    async fn request_reload(
+        self: &Arc<Self>,
+        owner: u32,
+        owner_process_start: Option<String>,
+    ) -> AppResult<()> {
+        if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+            return Err(AppError::conflict(format!(
+                "无法确认托管进程（PID {owner}）实例身份，已拒绝自动重载；请手动执行 vpn-cc stop 后重新启动"
+            )));
+        }
         let before = self.read_session().map(|session| session.pid);
         let request = paths::reload_request_path();
-        crate::daemon::write_request(&request, owner)?;
+        let written_request = crate::daemon::write_request_with_token(&request, owner)?;
         let deadline = Instant::now() + crate::daemon::RELOAD_TIMEOUT;
         while Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(150)).await;
             let current = self.read_session().map(|session| session.pid);
             if current.is_some() && current != before {
-                crate::daemon::clear_request(&request);
-                return Ok(());
+                let live = self.live_session();
+                if live.as_ref().is_some_and(|session| {
+                    session.pid == current.unwrap_or(0) && session.owner_pid == owner
+                }) {
+                    crate::daemon::clear_request_if_matches(&request, &written_request);
+                    return Ok(());
+                }
             }
-            if !crate::daemon::is_managed_process(owner) {
+            if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
                 break;
             }
         }
-        crate::daemon::clear_request(&request);
+        crate::daemon::clear_request_if_matches(&request, &written_request);
         Err(AppError::conflict(format!(
             "后台托管进程在 {} 秒内未完成重载；可执行 vpn-cc stop 后重新启动",
             crate::daemon::RELOAD_TIMEOUT.as_secs()
@@ -1530,11 +2853,101 @@ impl MihomoCore {
     }
 
     pub async fn shutdown(self: &Arc<Self>) -> AppResult<()> {
-        if self.foreign_owner().is_some() {
+        let _transition = self.transition_lock.lock().await;
+        let _stop = self.stop_lock.lock().await;
+        if self.foreign_session().is_some() {
             self.cancel_traffic();
             return Ok(());
         }
-        self.stop().await
+        let port = self.runtime_port();
+        if !self.is_busy() {
+            let result = self.stop_locked().await;
+            if result.is_ok() && self.system_proxy.status().enabled {
+                return Err(AppError::internal(
+                    "本地代理已停止，但系统代理未能确认还原，请手动检查系统代理设置",
+                ));
+            }
+            return result;
+        }
+        let tracked = self.tracked_core_processes();
+        {
+            let mut inner = self.lock();
+            inner.state = CoreState::Stopping;
+            inner.crash_restart_gen = inner.crash_restart_gen.wrapping_add(1);
+            inner.crash_restart_pending = false;
+        }
+        let child_result = self.stop_child().await;
+        for process in &tracked {
+            if self.tracked_process_alive(process) {
+                terminate_core(process.pid, process.process_start.as_deref()).await;
+            }
+        }
+        let release = self.release_proxy_port(&tracked, port).await;
+        let _cleanup = self.exit_cleanup_lock.lock().await;
+        let proxy = self.system_proxy.disable().await;
+        let mut remaining: Vec<TrackedCoreProcess> = tracked
+            .iter()
+            .filter(|process| self.tracked_process_alive(process))
+            .cloned()
+            .collect();
+        if let Some(process) = {
+            let inner = self.lock();
+            inner
+                .pid
+                .map(|pid| TrackedCoreProcess::new(pid, inner.process_start.clone()))
+        } {
+            remaining.push(process);
+        }
+        remaining.sort_by_key(|process| process.pid);
+        remaining.dedup_by(|left, right| {
+            left.pid == right.pid && left.process_start == right.process_start
+        });
+        {
+            let mut inner = self.lock();
+            inner.state = CoreState::Stopped;
+            inner.busy = false;
+            inner.pid = None;
+            inner.process_start = None;
+            inner.running_kind = None;
+            inner.running_port = None;
+            inner.running_mode = None;
+            inner.running_settings = None;
+            inner.secret.clear();
+        }
+        let mut errors = Vec::new();
+        if remaining.is_empty() {
+            for process in &tracked {
+                if let Err(error) = self.remove_session_if_process(process) {
+                    errors.push(error.message);
+                }
+            }
+        }
+        self.clear_xray_snapshot();
+        self.emit_status();
+        if let Err(error) = child_result {
+            errors.push(error.message);
+        }
+        if !remaining.is_empty() {
+            errors.push(format!(
+                "核心进程仍未退出：{}",
+                remaining
+                    .iter()
+                    .map(|process| process.pid.to_string())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        }
+        if let Err(error) = release {
+            errors.push(error.message);
+        }
+        if let Err(error) = proxy {
+            errors.push(format!("系统代理还原失败：{}", error.message));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::internal(errors.join("；")))
+        }
     }
 
     pub async fn set_mode(self: &Arc<Self>, mode: ProxyMode) -> AppResult<ProxyMode> {
@@ -1585,6 +2998,34 @@ impl MihomoCore {
         Ok(rules)
     }
 
+    fn runtime_node_proxies(
+        kind: CoreKind,
+        settings: &crate::store::Settings,
+    ) -> Vec<crate::config::Proxy> {
+        settings
+            .proxies
+            .iter()
+            .filter(|proxy| match kind {
+                CoreKind::Mihomo => true,
+                CoreKind::SingBox => crate::config::singbox::supports_proxy(proxy),
+                CoreKind::Xray => crate::config::xray::supports_proxy(proxy),
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn runtime_node_tags(&self) -> AppResult<NodeTags> {
+        let kind = self.core_kind();
+        let running = self.lock().running_settings.clone();
+        let store = lock_store(&self.store);
+        let settings = running.as_ref().unwrap_or(&store.settings());
+        NodeTags::new(&Self::runtime_node_proxies(kind, settings))
+    }
+
+    fn original_node_name(&self, tags: &NodeTags, runtime: &str) -> String {
+        node_name_from_runtime(tags, runtime)
+    }
+
     pub async fn list_nodes(&self) -> Vec<PublicNode> {
         let (proxies, selected_node) = {
             let store = lock_store(&self.store);
@@ -1598,6 +3039,11 @@ impl MihomoCore {
             .map(|proxy| public_proxy(proxy, &selected_node))
             .collect();
         let running = self.is_running();
+        let tags = (running && self.core_kind() != CoreKind::Xray)
+            .then(|| self.runtime_node_tags())
+            .transpose()
+            .ok()
+            .flatten();
         if running && self.core_kind() != CoreKind::Xray {
             if let Ok(controller) = self.controller() {
                 if let Ok(data) = controller.get("/proxies", Duration::from_secs(6)).await {
@@ -1606,13 +3052,21 @@ impl MihomoCore {
                         .and_then(|groups| groups.get("PROXY"))
                         .and_then(|group| group.get("now"))
                         .and_then(|value| value.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                        .map(|runtime| {
+                            tags.as_ref()
+                                .map(|tags| self.original_node_name(tags, runtime))
+                                .unwrap_or_else(|| runtime.to_string())
+                        })
+                        .unwrap_or_default();
                     let mut delays: Vec<(String, (Option<u32>, bool))> = Vec::new();
                     for node in nodes.iter_mut() {
-                        if let Some(current) = data
-                            .get("proxies")
-                            .and_then(|groups| groups.get(node.name.as_str()))
+                        let Some(runtime) = tags.as_ref().and_then(|tags| tags.tag(&node.name))
+                        else {
+                            node.selected = node.name == selected_now;
+                            continue;
+                        };
+                        if let Some(current) =
+                            data.get("proxies").and_then(|groups| groups.get(runtime))
                         {
                             if let Some(latest) = current
                                 .get("history")
@@ -1653,35 +3107,76 @@ impl MihomoCore {
 
     pub async fn select_node(self: &Arc<Self>, name: &str, persist: bool) -> AppResult<()> {
         self.ensure_node(name)?;
-        let mut restart_needed = false;
-        if self.is_running() {
-            if self.core_kind() == CoreKind::Xray {
-                restart_needed = true;
-            } else {
+        let running = self.is_running();
+        let kind = self.core_kind();
+        if kind == CoreKind::Xray {
+            let tags = self.runtime_node_tags()?;
+            if tags.tag(name).is_none() {
+                return Err(AppError::bad_request(format!(
+                    "当前 Xray 核心不支持该节点协议：{name}"
+                )));
+            }
+        }
+        if running && kind == CoreKind::Xray {
+            if !persist {
+                return Err(AppError::bad_request("Xray 核心切换节点需要保存节点选择"));
+            }
+            lock_store(&self.store).set_selected_node(name)?;
+            self.add_log(&format!("已切换节点：{name}"), "info");
+            if let Err(error) = Box::pin(self.restart()).await {
+                return Err(AppError::conflict(format!(
+                    "节点已保存，核心重启失败，当前设置已保留：{}",
+                    error.message
+                )));
+            }
+            let nodes = self.list_nodes().await;
+            let _ = self.events.send(CoreEvent::Nodes(nodes));
+            return Ok(());
+        }
+        let previous = if persist {
+            let previous = lock_store(&self.store).settings().selected_node.clone();
+            lock_store(&self.store).set_selected_node(name)?;
+            Some(previous)
+        } else {
+            None
+        };
+        if running {
+            let runtime_result: AppResult<()> = async {
+                let tags = self.runtime_node_tags()?;
+                let runtime_name = tags
+                    .tag(name)
+                    .ok_or_else(|| AppError::not_found("节点不存在或已被订阅更新移除"))?;
                 let controller = self.controller()?;
                 controller
                     .put(
                         "/proxies/PROXY",
-                        serde_json::json!({ "name": name }),
+                        serde_json::json!({ "name": runtime_name }),
                         Duration::from_secs(6),
                     )
                     .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = runtime_result {
+                let Some(previous) = previous else {
+                    return Err(error);
+                };
+                return match lock_store(&self.store)
+                    .restore_selected_node_if_current(&previous, name)
+                {
+                    Ok(()) => Err(AppError::conflict(format!(
+                        "运行时节点切换失败，已恢复原节点选择：{}",
+                        error.message
+                    ))),
+                    Err(restore_error) => Err(AppError::conflict(format!(
+                        "运行时节点切换失败：{}；恢复原节点选择也失败：{}",
+                        error.message, restore_error.message
+                    ))),
+                };
             }
         }
         if persist {
-            {
-                let mut store = lock_store(&self.store);
-                store.set_selected_node(name)?;
-            }
             self.add_log(&format!("已切换节点：{name}"), "info");
-        }
-        if restart_needed {
-            if let Err(error) = Box::pin(self.restart()).await {
-                return Err(AppError::conflict(format!(
-                    "节点已保存，但核心重启失败：{}",
-                    error.message
-                )));
-            }
         }
         let nodes = self.list_nodes().await;
         let _ = self.events.send(CoreEvent::Nodes(nodes));
@@ -1702,8 +3197,13 @@ impl MihomoCore {
                 _ => Err(AppError::bad_gateway("节点连接超时")),
             };
         }
+        let tags = self.runtime_node_tags()?;
+        let runtime_name = tags
+            .tag(name)
+            .ok_or_else(|| AppError::not_found("节点不存在或已被订阅更新移除"))?;
         let controller = self.controller()?;
-        let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(runtime_name.as_bytes()).collect();
         let path = format!(
             "/proxies/{encoded}/delay?timeout=5000&url=http://www.gstatic.com/generate_204"
         );
@@ -1804,7 +3304,7 @@ impl MihomoCore {
                 Ok(values) => values,
                 Err(error) => {
                     self.add_log(&format!("xray 端到端测速不可用：{}", error.message), "warn");
-                    for proxy in pending[index - batch.len()..].iter() {
+                    for proxy in &pending[index - batch.len()..] {
                         self.lock().delays.insert(proxy.name.clone(), (None, false));
                         results.push(TestResult {
                             name: proxy.name.clone(),
@@ -1894,7 +3394,54 @@ impl MihomoCore {
         Ok(values)
     }
 
+    fn xray_snapshot_path(&self) -> PathBuf {
+        self.runtime_dir.join("xray-connections.json")
+    }
+
+    fn clear_xray_snapshot(&self) {
+        let _ = std::fs::remove_file(self.xray_snapshot_path());
+    }
+
+    fn write_xray_snapshot(&self, connections: &Connections) {
+        let snapshot = XrayConnectionSnapshot {
+            at: crate::store::now_iso(),
+            connections: connections.clone(),
+        };
+        let _ = crate::store::atomic_write_json(&self.xray_snapshot_path(), &snapshot);
+    }
+
+    fn read_xray_snapshot(&self) -> Connections {
+        let Ok(text) = std::fs::read_to_string(self.xray_snapshot_path()) else {
+            return Connections::default();
+        };
+        let Ok(snapshot) = serde_json::from_str::<XrayConnectionSnapshot>(&text) else {
+            return Connections::default();
+        };
+        let Ok(saved_at) = chrono::DateTime::parse_from_rfc3339(&snapshot.at) else {
+            return Connections::default();
+        };
+        let ttl = self.xray_conn_ttl();
+        let now = chrono::Local::now();
+        if now.signed_duration_since(saved_at).num_seconds() > ttl.as_secs() as i64 {
+            return Connections::default();
+        }
+        let mut connections = snapshot.connections;
+        connections.connection_history = true;
+        for row in &mut connections.connections {
+            row.active = false;
+        }
+        connections.connections.retain(|row| {
+            chrono::DateTime::parse_from_rfc3339(&row.start)
+                .map(|start| now.signed_duration_since(start).num_seconds() <= ttl.as_secs() as i64)
+                .unwrap_or(true)
+        });
+        connections
+    }
+
     async fn xray_connections(&self) -> Connections {
+        if self.lock().pid.is_none() {
+            return self.read_xray_snapshot();
+        }
         let ttl = self.xray_conn_ttl();
         let now = Instant::now();
         let (mut rows, pending, upload_total, download_total) = {
@@ -1939,12 +3486,15 @@ impl MihomoCore {
             }
         }
         sort_connections(&mut rows);
-        Connections {
+        let result = Connections {
             connections: rows,
             upload_total,
             download_total,
             bytes_known: false,
-        }
+            connection_history: true,
+        };
+        self.write_xray_snapshot(&result);
+        result
     }
 
     pub async fn get_connections(&self) -> Connections {
@@ -2011,11 +3561,16 @@ impl MihomoCore {
             upload_total,
             download_total,
             bytes_known: true,
+            connection_history: false,
         }
     }
 
     fn start_xray_stats(self: &Arc<Self>, executable: PathBuf) {
         self.cancel_traffic();
+        let proxy_tags: HashSet<String> = self
+            .runtime_node_tags()
+            .map(|tags| tags.tags().into_iter().collect())
+            .unwrap_or_default();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.lock().traffic_cancel = Some(cancel_tx);
         let core = self.clone();
@@ -2026,7 +3581,19 @@ impl MihomoCore {
                 if *cancel_rx.borrow() {
                     break;
                 }
-                if let Some((up, down)) = query_xray_stats(&executable, port).await {
+                let stats: Option<(u64, u64)> = tokio::select! {
+                    result = query_xray_stats(&executable, port, &proxy_tags) => result,
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
+                        None
+                    }
+                };
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                if let Some((up, down)) = stats {
                     let now = Instant::now();
                     let (rate_up, rate_down) = match previous {
                         Some((prev_up, prev_down, at)) => {
@@ -2039,10 +3606,31 @@ impl MihomoCore {
                         None => (0, 0),
                     };
                     previous = Some((up, down, now));
-                    {
+                    let snapshot = {
+                        let ttl = core.xray_conn_ttl();
                         let mut inner = core.lock();
                         inner.xray_upload_total = up;
                         inner.xray_download_total = down;
+                        if inner.xray_snapshot_at.elapsed() >= Duration::from_millis(500) {
+                            inner.xray_snapshot_at = now;
+                            Some(Connections {
+                                connections: inner
+                                    .xray_conns
+                                    .iter()
+                                    .filter(|conn| now.duration_since(conn.at) <= ttl)
+                                    .map(|conn| conn.row.clone())
+                                    .collect(),
+                                upload_total: up,
+                                download_total: down,
+                                bytes_known: false,
+                                connection_history: true,
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(snapshot) = snapshot {
+                        core.write_xray_snapshot(&snapshot);
                     }
                     let _ = core.events.send(CoreEvent::Traffic {
                         up: rate_up,
@@ -2103,8 +3691,12 @@ pub fn parse_core_version(output: &str) -> Option<String> {
 
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn terminate_core(pid: u32) {
-    let _ = tokio::task::spawn_blocking(move || terminate_process(pid)).await;
+async fn terminate_core(pid: u32, process_start: Option<&str>) {
+    let process_start = process_start.map(str::to_string);
+    let _ = tokio::task::spawn_blocking(move || {
+        terminate_process_if_matches(pid, process_start.as_deref())
+    })
+    .await;
 }
 
 pub async fn probe_version(kind: CoreKind, executable: &std::path::Path) -> Option<String> {
@@ -2114,6 +3706,7 @@ pub async fn probe_version(kind: CoreKind, executable: &std::path::Path) -> Opti
     };
     let mut command = tokio::process::Command::new(executable);
     command.arg(arg);
+    command.kill_on_drop(true);
     #[cfg(windows)]
     {
         command.creation_flags(CREATE_NO_WINDOW);
@@ -2140,6 +3733,10 @@ fn sort_connections(rows: &mut [ConnectionRow]) {
     rows.sort_by(|left, right| right.start.cmp(&left.start));
 }
 
+fn node_name_from_runtime(tags: &NodeTags, runtime: &str) -> String {
+    tags.original(runtime).unwrap_or(runtime).to_string()
+}
+
 fn xray_access_row(
     seq: u64,
     access: logparse::XrayAccess,
@@ -2161,6 +3758,7 @@ fn xray_access_row(
         upload: 0,
         download: 0,
         start: timestamp.to_string(),
+        active: false,
     })
 }
 
@@ -2254,18 +3852,26 @@ fn connection_row(item: &serde_json::Value) -> (ConnectionRow, Option<u16>) {
                 .and_then(|value| value.as_str())
                 .unwrap_or("")
                 .to_string(),
+            active: true,
         },
         source_port,
     )
 }
 
-async fn query_xray_stats(executable: &Path, port: u16) -> Option<(u64, u64)> {
+async fn query_xray_stats(
+    executable: &Path,
+    port: u16,
+    proxy_tags: &HashSet<String>,
+) -> Option<(u64, u64)> {
     let mut command = tokio::process::Command::new(executable);
     command
+        .kill_on_drop(true)
         .args([
             "api",
             "statsquery",
             &format!("--server=127.0.0.1:{port}"),
+            "-pattern",
+            "outbound>>>",
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -2281,10 +3887,10 @@ async fn query_xray_stats(executable: &Path, port: u16) -> Option<(u64, u64)> {
     if !output.status.success() {
         return None;
     }
-    parse_xray_stats_output(&String::from_utf8_lossy(&output.stdout))
+    parse_xray_stats_output_for(&String::from_utf8_lossy(&output.stdout), proxy_tags)
 }
 
-fn parse_xray_stats_output(output: &str) -> Option<(u64, u64)> {
+fn parse_xray_stats_output_for(output: &str, proxy_tags: &HashSet<String>) -> Option<(u64, u64)> {
     let value: serde_json::Value = serde_json::from_str(output.trim()).ok()?;
     let items = value.get("stat")?.as_array()?;
     let mut up = 0u64;
@@ -2294,7 +3900,13 @@ fn parse_xray_stats_output(output: &str) -> Option<(u64, u64)> {
         let Some(name) = item.get("name").and_then(|name| name.as_str()) else {
             continue;
         };
-        if !name.starts_with("inbound>>>") || name.starts_with("inbound>>>api>>>") {
+        let Some(tag) = name.strip_prefix("outbound>>>") else {
+            continue;
+        };
+        let Some((tag, _)) = tag.split_once(">>>traffic>>>") else {
+            continue;
+        };
+        if !proxy_tags.contains(tag) {
             continue;
         }
         let amount = match item.get("value") {
@@ -2313,8 +3925,13 @@ fn parse_xray_stats_output(output: &str) -> Option<(u64, u64)> {
     found.then_some((up, down))
 }
 
-fn assert_port_free(port: u16) -> AppResult<()> {
-    match TcpListener::bind(("127.0.0.1", port)) {
+fn assert_port_free(port: u16, lan_share: bool) -> AppResult<()> {
+    let host = if lan_share {
+        std::net::Ipv4Addr::UNSPECIFIED
+    } else {
+        std::net::Ipv4Addr::LOCALHOST
+    };
+    match TcpListener::bind((host, port)) {
         Ok(listener) => {
             drop(listener);
             Ok(())
@@ -2325,10 +3942,16 @@ fn assert_port_free(port: u16) -> AppResult<()> {
     }
 }
 
-fn next_free_port(base: u16) -> Option<u16> {
+fn next_free_port(base: u16, lan_share: bool, exclude: &[u16]) -> Option<u16> {
+    let host = if lan_share {
+        std::net::Ipv4Addr::UNSPECIFIED
+    } else {
+        std::net::Ipv4Addr::LOCALHOST
+    };
     (1..=5)
         .filter_map(|offset| base.checked_add(offset))
-        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .filter(|port| !exclude.contains(port))
+        .find(|port| TcpListener::bind((host, *port)).is_ok())
 }
 
 fn allocate_ports(count: usize) -> AppResult<Vec<u16>> {
@@ -2455,21 +4078,463 @@ mod tests {
         logparse::parse_xray_access(line).expect("解析 xray 访问日志")
     }
 
+    fn test_core(tag: &str) -> (Arc<MihomoCore>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-core-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let store = Arc::new(Mutex::new(Store::in_directory(&dir).expect("加载设置")));
+        let core = MihomoCore::new(
+            store,
+            CoreOptions {
+                core_path: None,
+                controller_port: 19090,
+            },
+        );
+        (core, dir)
+    }
+
     #[test]
-    fn sums_xray_stats_inbound_traffic_only() {
+    fn process_instances_reject_reused_pids_and_legacy_sessions() {
+        let Some(current) = crate::daemon::process_start_key(std::process::id()) else {
+            return;
+        };
+        assert!(MihomoCore::process_instance_matches(
+            std::process::id(),
+            Some(&current)
+        ));
+        assert!(!MihomoCore::process_instance_matches(
+            std::process::id(),
+            Some("stale")
+        ));
+        assert!(MihomoCore::process_instance_matches(
+            std::process::id(),
+            None
+        ));
+        assert!(!TrackedCoreProcess::new(std::process::id(), None).can_terminate());
+        assert!(TrackedCoreProcess::legacy(std::process::id(), None).can_terminate());
+        let old = TrackedCoreProcess::new(123, Some("old".to_string()));
+        let reused = TrackedCoreProcess::new(123, Some("new".to_string()));
+        assert!(MihomoCore::is_tracked_instance(
+            &old,
+            std::slice::from_ref(&old)
+        ));
+        assert!(!MihomoCore::is_tracked_instance(
+            &reused,
+            std::slice::from_ref(&old)
+        ));
+    }
+
+    #[test]
+    fn startup_lock_reclaims_stale_instances_and_rejects_live_owner() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-core-startup-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("session.lock");
+        std::fs::write(&path, r#"{"pid":4294967295,"processStart":"dead"}"#)
+            .expect("写入失效启动锁");
+        let lock = StartupLock::acquire(&path).expect("失效启动锁应可接管");
+        drop(lock);
+        assert!(!path.exists());
+        let pid = std::process::id();
+        if let Some(current) = crate::daemon::process_start_key(pid) {
+            std::fs::write(&path, format!(r#"{{"pid":{pid},"processStart":"stale"}}"#))
+                .expect("写入被复用 PID 的旧启动锁");
+            let lock = StartupLock::acquire(&path).expect("旧实例启动锁应可接管");
+            drop(lock);
+            assert!(!path.exists());
+            std::fs::write(
+                &path,
+                format!(r#"{{"pid":{pid},"processStart":"{current}"}}"#),
+            )
+            .expect("写入当前实例启动锁");
+            let conflict = StartupLock::acquire(&path).expect_err("当前实例应冲突");
+            assert!(conflict.message.contains("正在启动核心"));
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_identity_accepts_live_unmanaged_owner() {
+        let Some(process) = crate::daemon::test_support::spawn_unmanaged_process() else {
+            return;
+        };
+        assert!(!crate::daemon::is_managed_process(process.pid));
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-core-json-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let lock_path = dir.join("session.lock");
+        std::fs::write(
+            &lock_path,
+            serde_json::json!({
+                "pid": process.pid,
+                "processStart": process.process_start.clone(),
+            })
+            .to_string(),
+        )
+        .expect("写入非受管进程启动锁");
+        let owner = parse_startup_lock_owner(&std::fs::read_to_string(&lock_path).unwrap())
+            .expect("解析启动锁");
+        assert!(startup_lock_owner_live(&lock_path, &owner));
+        let conflict = StartupLock::acquire(&lock_path).expect_err("精确启动标识应拒绝第二实例");
+        assert!(conflict.message.contains("正在启动核心"));
+        std::fs::write(&lock_path, std::process::id().to_string()).expect("写入旧版启动锁");
+        let legacy = parse_startup_lock_owner(&std::fs::read_to_string(&lock_path).unwrap())
+            .expect("解析旧版启动锁");
+        assert!(startup_lock_owner_live(&lock_path, &legacy));
+
+        assert!(MihomoCore::owner_process_verified(
+            process.pid,
+            Some(&process.process_start)
+        ));
+        assert!(!MihomoCore::owner_process_verified(
+            process.pid,
+            Some("previous-instance")
+        ));
+        assert!(!MihomoCore::owner_process_verified(process.pid, None));
+
+        let (core, core_dir) = test_core("json-session-owner");
+        let session = Session {
+            pid: 123,
+            owner_pid: process.pid,
+            owner_process_start: Some(process.process_start.clone()),
+            mode: HOST_MODE_WEB.to_string(),
+            controller_port: 9090,
+            secret: "secret".to_string(),
+            mixed_port: 7890,
+            version: String::new(),
+            exe: String::new(),
+            core_kind: None,
+            proxy_mode: None,
+            process_start: None,
+        };
+        assert_eq!(
+            core.session_owner_start(&session).as_deref(),
+            Some(process.process_start.as_str())
+        );
+        let mut stale = session.clone();
+        stale.owner_process_start = Some("previous-instance".to_string());
+        assert!(core.session_owner_start(&stale).is_none());
+        let mut current_owner = session.clone();
+        current_owner.owner_pid = std::process::id();
+        current_owner.owner_process_start = crate::daemon::process_start_key(std::process::id());
+        if current_owner.owner_process_start.is_some() {
+            assert!(core.owner_alive(&current_owner));
+        }
+        let mut legacy = session;
+        legacy.owner_process_start = None;
+        assert!(core.session_owner_start(&legacy).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(core_dir);
+    }
+
+    #[test]
+    fn startup_lock_has_a_single_concurrent_cross_thread_winner() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-core-startup-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("session.lock");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let lock = StartupLock::acquire(&path);
+                    std::thread::sleep(Duration::from_millis(120));
+                    lock
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        for handle in handles {
+            if let Ok(lock) = handle.join().expect("等待启动锁线程") {
+                winners.push(lock);
+            }
+        }
+        assert_eq!(winners.len(), 1, "并发启动只应有一个持有者");
+        let raw = std::fs::read_to_string(&path).expect("读取启动锁");
+        let owner = parse_startup_lock_owner(&raw).expect("启动锁应为 JSON");
+        assert_eq!(owner.pid, std::process::id());
+        drop(winners);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_lock_waits_for_previous_owner() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-core-lifecycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("core.lifecycle.lock");
+        let first = StartupLock::acquire_wait(&path, Duration::from_millis(100))
+            .await
+            .expect("获取首个生命周期锁");
+        let wait_path = path.clone();
+        let waiter = tokio::spawn(async move {
+            StartupLock::acquire_wait(&wait_path, Duration::from_secs(1)).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        drop(first);
+        let second = waiter.await.expect("等待线程").expect("等待后获取锁");
+        drop(second);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_session_tracking_requires_verified_identity() {
+        let (core, dir) = test_core("legacy-track");
+        let session = Session {
+            pid: 123,
+            owner_pid: 456,
+            owner_process_start: None,
+            mode: HOST_MODE_WEB.to_string(),
+            controller_port: 9090,
+            secret: "secret".to_string(),
+            mixed_port: 7890,
+            version: String::new(),
+            exe: String::new(),
+            core_kind: None,
+            proxy_mode: None,
+            process_start: None,
+        };
+        let unverified = core.tracked_from_session(&session);
+        assert!(!unverified.can_terminate());
+        assert!(!MihomoCore::tracked_matches_session(&unverified, &session));
+        assert!(!MihomoCore::is_tracked_instance(
+            &TrackedCoreProcess::new(123, Some("linux:123".to_string())),
+            std::slice::from_ref(&unverified)
+        ));
+        if let Some(current) = crate::daemon::process_start_key(std::process::id()) {
+            let mut live_session = session;
+            live_session.pid = std::process::id();
+            let verified = TrackedCoreProcess::legacy(std::process::id(), Some(current.clone()));
+            assert!(verified.can_terminate());
+            assert!(MihomoCore::tracked_matches_session(
+                &verified,
+                &live_session
+            ));
+            assert!(MihomoCore::is_tracked_instance(
+                &TrackedCoreProcess::new(std::process::id(), Some(current)),
+                std::slice::from_ref(&verified)
+            ));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owner_identity_rejects_reused_vpn_cc_pids() {
+        let Some(current) = crate::daemon::process_start_key(std::process::id()) else {
+            #[cfg(target_os = "macos")]
+            panic!("macOS 必须能够读取当前进程启动标识");
+            #[cfg(not(target_os = "macos"))]
+            return;
+        };
+        assert!(MihomoCore::owner_process_verified(
+            std::process::id(),
+            Some(&current)
+        ));
+        assert!(!MihomoCore::owner_process_verified(
+            std::process::id(),
+            Some("stale")
+        ));
+        assert!(!MihomoCore::owner_process_verified(
+            std::process::id(),
+            None
+        ));
+    }
+
+    #[test]
+    fn manual_start_resets_crash_counters_but_automatic_start_preserves_them() {
+        let mut inner = CoreInner::default();
+        inner.state = CoreState::Running;
+        inner.busy = true;
+        inner.crash_restarts = 4;
+        inner.crash_window_start = Some(Instant::now());
+        inner.crash_restart_gen = 3;
+        MihomoCore::complete_start(&mut inner, 3, false).expect("自动启动完成");
+        assert_eq!(inner.crash_restarts, 4);
+        assert!(inner.crash_window_start.is_some());
+        inner.busy = true;
+        MihomoCore::complete_start(&mut inner, 3, true).expect("手动启动完成");
+        assert_eq!(inner.crash_restarts, 0);
+        assert!(inner.crash_window_start.is_none());
+    }
+
+    #[test]
+    fn automatic_start_rejects_a_generation_cancelled_by_explicit_stop() {
+        let mut inner = CoreInner::default();
+        inner.crash_restart_gen = 4;
+        assert!(MihomoCore::automatic_start_is_current(&inner, 4));
+        inner.crash_restart_gen = 5;
+        assert!(!MihomoCore::automatic_start_is_current(&inner, 4));
+        inner.busy = true;
+        assert!(!MihomoCore::automatic_start_is_current(&inner, 5));
+    }
+
+    #[test]
+    fn singbox_tags_exclude_unsupported_nodes() {
+        let mut settings = crate::store::Settings::default();
+        for (name, kind) in [("DIRECT", "unsupported"), ("REJECT", "http")] {
+            settings.proxies.push(crate::config::Proxy {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                server: "example.com".to_string(),
+                port: 443,
+                options: std::collections::BTreeMap::new(),
+            });
+        }
+        let mihomo = MihomoCore::runtime_node_proxies(CoreKind::Mihomo, &settings);
+        let singbox = MihomoCore::runtime_node_proxies(CoreKind::SingBox, &settings);
+        assert_eq!(mihomo.len(), 2);
+        assert_eq!(singbox.len(), 1);
+        let tags = NodeTags::new(&singbox).expect("创建 sing-box tag");
+        assert_eq!(tags.tag("DIRECT"), None);
+        assert_eq!(tags.tag("REJECT"), Some("REJECT (2)"));
+    }
+
+    #[tokio::test]
+    async fn stop_and_shutdown_wait_for_the_same_transition_lock() {
+        let (core, dir) = test_core("transition");
+        let transition = core.transition_lock.lock().await;
+        let mut stop = Box::pin(core.stop());
+        let mut shutdown = Box::pin(core.shutdown());
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut stop)
+            .await
+            .is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut shutdown)
+                .await
+                .is_err()
+        );
+        drop(stop);
+        drop(shutdown);
+        drop(transition);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn restart_cannot_pass_a_concurrent_explicit_stop() {
+        let (core, dir) = test_core("restart-transition");
+        let transition = core.transition_lock.lock().await;
+        let mut restart = Box::pin(core.restart());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut restart)
+                .await
+                .is_err()
+        );
+        drop(restart);
+        drop(transition);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sums_xray_proxy_outbound_traffic_only() {
         let output = r#"{
             "stat": [
-                {"name":"inbound>>>http-in>>>traffic>>>uplink","value":"100"},
-                {"name":"inbound>>>http-in>>>traffic>>>downlink","value":200},
-                {"name":"inbound>>>socks-in>>>traffic>>>uplink","value":"50"},
-                {"name":"inbound>>>socks-in>>>traffic>>>downlink"},
-                {"name":"inbound>>>api>>>traffic>>>uplink","value":"999"},
-                {"name":"outbound>>>direct>>>traffic>>>uplink","value":"888"}
+                {"name":"outbound>>>日本02>>>traffic>>>uplink","value":"100"},
+                {"name":"outbound>>>日本02>>>traffic>>>downlink","value":200},
+                {"name":"outbound>>>美国01>>>traffic>>>uplink","value":"50"},
+                {"name":"outbound>>>美国01>>>traffic>>>downlink"},
+                {"name":"outbound>>>DIRECT>>>traffic>>>uplink","value":"999"},
+                {"name":"outbound>>>REJECT>>>traffic>>>uplink","value":"999"},
+                {"name":"outbound>>>api>>>traffic>>>uplink","value":"999"},
+                {"name":"outbound>>>DIRECT (2)>>>traffic>>>uplink","value":"25"},
+                {"name":"inbound>>>http-in>>>traffic>>>uplink","value":"999"}
             ]
         }"#;
-        let (up, down) = parse_xray_stats_output(output).expect("解析 xray 统计");
-        assert_eq!(up, 150);
+        let tags = HashSet::from([
+            "日本02".to_string(),
+            "美国01".to_string(),
+            "DIRECT (2)".to_string(),
+        ]);
+        let (up, down) = parse_xray_stats_output_for(output, &tags).expect("解析 xray 统计");
+        assert_eq!(up, 175);
         assert_eq!(down, 200);
+    }
+
+    #[test]
+    fn xray_connections_are_explicitly_marked_as_history() {
+        let mut connections = Connections::default();
+        assert!(!connections.connection_history);
+        let row = xray_access_row(
+            1,
+            access("from 127.0.0.1:63916 accepted http://example.com/ [http-in -> 日本02]"),
+            "2026-12-19T03:24:03.000Z",
+        )
+        .expect("代理行");
+        assert!(!row.active);
+        connections.connections.push(row);
+        connections.connection_history = true;
+        let decoded: Connections =
+            serde_json::from_value(serde_json::to_value(&connections).expect("序列化连接"))
+                .expect("反序列化连接");
+        assert!(decoded.connection_history);
+        assert!(!decoded.connections[0].active);
+    }
+
+    #[test]
+    fn runtime_node_tags_round_trip_reserved_names() {
+        let proxies = vec![
+            crate::config::Proxy {
+                name: "DIRECT".to_string(),
+                kind: "http".to_string(),
+                server: "example.com".to_string(),
+                port: 443,
+                options: std::collections::BTreeMap::new(),
+            },
+            crate::config::Proxy {
+                name: "REJECT".to_string(),
+                kind: "http".to_string(),
+                server: "example.com".to_string(),
+                port: 443,
+                options: std::collections::BTreeMap::new(),
+            },
+        ];
+        let tags = NodeTags::new(&proxies).expect("创建运行时 tag");
+        assert_eq!(tags.tag("DIRECT"), Some("DIRECT (2)"));
+        assert_eq!(tags.tag("REJECT"), Some("REJECT (2)"));
+        assert_eq!(tags.resolve("DIRECT (2)"), Some("DIRECT (2)".to_string()));
+        assert_eq!(node_name_from_runtime(&tags, "DIRECT (2)"), "DIRECT");
+        assert_eq!(node_name_from_runtime(&tags, "unknown"), "unknown");
+    }
+
+    #[test]
+    fn restart_rejects_busy_transitions_but_allows_stopped() {
+        for state in [CoreState::Starting, CoreState::Stopping] {
+            let mut inner = CoreInner::default();
+            inner.state = state;
+            assert!(MihomoCore::ensure_restart_ready(&inner).is_err());
+        }
+        let mut inner = CoreInner::default();
+        inner.busy = true;
+        assert!(MihomoCore::ensure_restart_ready(&inner).is_err());
+        inner.busy = false;
+        inner.state = CoreState::Stopped;
+        assert!(MihomoCore::ensure_restart_ready(&inner).is_ok());
+        inner.state = CoreState::Running;
+        assert!(MihomoCore::ensure_restart_ready(&inner).is_ok());
+    }
+
+    #[test]
+    fn stale_exit_cannot_claim_a_new_core_generation() {
+        let mut inner = CoreInner::default();
+        inner.pid = Some(123);
+        inner.crash_restart_gen = 2;
+        assert!(MihomoCore::exit_is_current(&inner, 123, 2));
+        assert!(!MihomoCore::exit_is_current(&inner, 123, 1));
+        assert!(!MihomoCore::exit_is_current(&inner, 124, 2));
+        inner.state = CoreState::Stopping;
+        assert!(MihomoCore::exit_is_current(&inner, 123, 1));
+        inner.state = CoreState::Running;
+        assert!(!MihomoCore::exit_is_current(&inner, 123, 1));
     }
 
     #[test]
@@ -2565,7 +4630,33 @@ echo 'sing-box version 9.9.9'\n",
             upload: 0,
             download: 0,
             start: start.to_string(),
+            active: true,
         }
+    }
+
+    #[test]
+    fn session_round_trip_preserves_runtime_identity() {
+        let session = Session {
+            pid: 123,
+            owner_pid: 456,
+            owner_process_start: Some("linux:456".to_string()),
+            mode: HOST_MODE_WEB.to_string(),
+            controller_port: 9090,
+            secret: "secret".to_string(),
+            mixed_port: 7890,
+            version: "1.0".to_string(),
+            exe: "/tmp/mihomo".to_string(),
+            core_kind: Some(CoreKind::Xray),
+            proxy_mode: Some(ProxyMode::Rule),
+            process_start: Some("linux:123".to_string()),
+        };
+        let encoded = serde_json::to_string(&session).expect("序列化会话");
+        let decoded: Session = serde_json::from_str(&encoded).expect("反序列化会话");
+        assert_eq!(decoded.core_kind, Some(CoreKind::Xray));
+        assert_eq!(decoded.proxy_mode, Some(ProxyMode::Rule));
+        assert_eq!(decoded.process_start.as_deref(), Some("linux:123"));
+        assert_eq!(decoded.owner_process_start.as_deref(), Some("linux:456"));
+        assert_eq!(decoded.mixed_port, 7890);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
 
 usage() {
@@ -17,13 +17,19 @@ case "${1:-}" in
 esac
 
 name="${1:-vpn-cc}"
+invalid_name=0
 case "$name" in
-  ""|*/*|.|..)
-    echo "invalid output name: '${name}' (expected a plain file name)" >&2
-    usage >&2
-    exit 1
-    ;;
+  [A-Za-z0-9]*) ;;
+  *) invalid_name=1 ;;
 esac
+case "$name" in
+  *[!A-Za-z0-9._+-]*) invalid_name=1 ;;
+esac
+if [ "$invalid_name" -ne 0 ]; then
+  echo "invalid output name: '${name}' (expected letters, digits, '.', '_', '+', '-'; first character must be a letter or digit)" >&2
+  usage >&2
+  exit 1
+fi
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "package-mac.sh runs on macOS only (current: $(uname -s))" >&2
@@ -48,95 +54,271 @@ if command -v rustup >/dev/null 2>&1; then
   fi
 fi
 
+is_project_vpn_exe() {
+  local exe="$1"
+  case "$exe" in
+    "$root"/dist/*/*) return 1 ;;
+    "$root"/dist/*|"$root"/build/debug/vpn-cc|"$root"/build/release/vpn-cc) return 0 ;;
+  esac
+  return 1
+}
+
+resolve_process_exe() {
+  local pid="$1" comm="$2" exe=""
+  exe="$(lsof -a -p "$pid" -d txt -Fn 2>/dev/null | awk '/^n/ { sub(/^n/, ""); print; exit }' || true)"
+  if [ -z "$exe" ]; then
+    case "$comm" in
+      /*) exe="$comm" ;;
+      *) return 0 ;;
+    esac
+  fi
+  exe="${exe% (deleted)}"
+  if command -v realpath >/dev/null 2>&1; then
+    exe="$(realpath "$exe" 2>/dev/null || printf '%s' "$exe")"
+  elif command -v perl >/dev/null 2>&1; then
+    exe="$(perl -MCwd=abs_path -e 'print abs_path($ARGV[0])' "$exe" 2>/dev/null || printf '%s' "$exe")"
+  fi
+  printf '%s' "$exe"
+}
+
 collect_vpn_pids() {
+  local pid comm base exe
+  ps -axo pid=,comm= 2>/dev/null | while read -r pid comm; do
+    [ -n "$pid" ] && [ -n "$comm" ] || continue
+    base="${comm##*/}"
+    case "$comm" in
+      "$root"/dist/*|"$root"/build/debug/vpn-cc|"$root"/build/release/vpn-cc) ;;
+      *)
+        case "$base" in
+          "$name"|vpn-cc|vpn-cc.exe|vpn|vpn-cc-*) ;;
+          *) continue ;;
+        esac
+        ;;
+    esac
+    exe="$(resolve_process_exe "$pid" "$comm")"
+    [ -n "$exe" ] || continue
+    if is_project_vpn_exe "$exe"; then
+      echo "$pid"
+    fi
+  done | sort -u
+}
+
+pid_is_running() {
+  local state
+  state="$(ps -o stat= -p "$1" 2>/dev/null | tr -d '[:space:]' || true)"
+  [ -n "$state" ] || return 1
+  case "$state" in
+    Z*|X*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+process_exe() {
+  local pid="$1" comm exe
+  comm="$(ps -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
+  [ -n "$comm" ] || return 1
+  exe="$(resolve_process_exe "$pid" "$comm")"
+  [ -n "$exe" ] || return 1
+  printf '%s' "$exe"
+}
+
+process_start_time() {
+  local start
+  start="$(LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | awk '{$1=$1; print}' || true)"
+  [ -n "$start" ] || return 1
+  printf '%s' "$start"
+}
+
+capture_identity() {
+  local pid="$1" exe start
+  exe="$(process_exe "$pid" 2>/dev/null || true)"
+  start="$(process_start_time "$pid" 2>/dev/null || true)"
+  [ -n "$exe" ] && [ -n "$start" ] || return 1
+  printf '%s\t%s\t%s' "$pid" "$exe" "$start"
+}
+
+pid_matches_identity() {
+  local pid="$1" expected_exe="$2" expected_start="$3" exe start
+  pid_is_running "$pid" || return 1
+  exe="$(process_exe "$pid" 2>/dev/null || true)"
+  [ -n "$exe" ] && [ "$exe" = "$expected_exe" ] || return 1
+  start="$(process_start_time "$pid" 2>/dev/null || true)"
+  [ -n "$start" ] && [ "$start" = "$expected_start" ]
+}
+
+tracked_pids_running() {
+  local records="$1" pid exe start
+  while IFS=$'\t' read -r pid exe start; do
+    [ -n "$pid" ] || continue
+    if pid_matches_identity "$pid" "$exe" "$start"; then
+      return 0
+    fi
+  done <<EOF
+$records
+EOF
+  return 1
+}
+
+collect_descendants() {
+  local parent="$1" child
+  while read -r child; do
+    [ -n "$child" ] || continue
+    echo "$child"
+    collect_descendants "$child"
+  done < <(ps -axo pid=,ppid= 2>/dev/null | awk -v parent="$parent" '$2 == parent { print $1 }')
+}
+
+refresh_target_records() {
+  local records="$1" pid exe start child
   {
-    pgrep -x vpn-cc 2>/dev/null || true
-    pgrep -x vpn 2>/dev/null || true
-    ps -axo pid=,comm= 2>/dev/null | while read -r pid comm; do
-      [ -n "$comm" ] || continue
-      case "$comm" in
-        */*)
-          case "$comm" in
-            "$root"/*)
-              base="$(basename "$comm")"
-              case "$base" in
-                vpn-cc|vpn-cc.exe|vpn|vpn.exe|vpn-cc-*) echo "$pid" ;;
-              esac
-              ;;
-          esac
-          ;;
-        vpn-cc|vpn-cc.exe|vpn|vpn.exe|vpn-cc-*) echo "$pid" ;;
-      esac
-    done
-  } | sort -u
+    printf '%s\n' "$records"
+    while IFS=$'\t' read -r pid exe start; do
+      [ -n "$pid" ] || continue
+      pid_matches_identity "$pid" "$exe" "$start" || continue
+      for child in $(collect_descendants "$pid"); do
+        capture_identity "$child" || true
+        printf '\n'
+      done
+    done <<EOF
+$records
+EOF
+  } | sed '/^$/d' | sort -u
 }
 
 stop_running_vpn() {
-  local pids pid i
+  local pids pid child raw_pids target_records exe start i
   pids="$(collect_vpn_pids)"
   if [ -z "$pids" ]; then
     echo "vpn-cc is not running."
     return 0
   fi
   echo "vpn-cc is running (PID $(printf '%s' "$pids" | tr '\n' ' ')); stopping..."
+  raw_pids=""
   for pid in $pids; do
-    kill -TERM "$pid" 2>/dev/null || true
+    raw_pids="$raw_pids $pid"
+    for child in $(collect_descendants "$pid"); do
+      raw_pids="$raw_pids $child"
+    done
   done
+  target_records="$(for pid in $(printf '%s\n' $raw_pids | sort -u); do
+    capture_identity "$pid" || true
+    printf '\n'
+  done | sed '/^$/d' | sort -u)"
+  target_records="$(refresh_target_records "$target_records")"
+  while IFS=$'\t' read -r pid exe start; do
+    [ -n "$pid" ] || continue
+    if pid_matches_identity "$pid" "$exe" "$start"; then
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done <<EOF
+$target_records
+EOF
+
   i=0
   while [ "$i" -lt 15 ]; do
-    pids="$(collect_vpn_pids)"
-    if [ -z "$pids" ]; then
-      echo "vpn-cc stopped."
+    if ! tracked_pids_running "$target_records" && [ -z "$(collect_vpn_pids)" ]; then
+      echo "vpn-cc and child processes stopped."
       return 0
     fi
     sleep 1
     i=$((i + 1))
   done
-  for pid in $pids; do
-    echo "force stopping vpn-cc PID $pid"
-    kill -KILL "$pid" 2>/dev/null || true
+  target_records="$(refresh_target_records "$target_records")"
+  while IFS=$'\t' read -r pid exe start; do
+    [ -n "$pid" ] || continue
+    if pid_matches_identity "$pid" "$exe" "$start"; then
+      echo "force stopping vpn-cc process PID $pid"
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done <<EOF
+$target_records
+EOF
+  i=0
+  while [ "$i" -lt 5 ]; do
+    if ! tracked_pids_running "$target_records" && [ -z "$(collect_vpn_pids)" ]; then
+      echo "vpn-cc and child processes stopped."
+      return 0
+    fi
+    sleep 1
+    i=$((i + 1))
   done
-  sleep 1
-  pids="$(collect_vpn_pids)"
-  if [ -n "$pids" ]; then
-    echo "failed to stop vpn-cc processes: $(printf '%s' "$pids" | tr '\n' ' ')" >&2
-    return 1
-  fi
-  echo "vpn-cc stopped."
+  echo "failed to stop vpn-cc processes or children; stop them manually and retry" >&2
+  return 1
 }
 
 stop_running_vpn
 
-bash scripts/build-web.sh
-cargo build --release --message-format short
+if ! bash scripts/build-web.sh; then
+  echo "Web UI build failed" >&2
+  exit 1
+fi
+if ! cargo build --release --message-format short; then
+  echo "cargo build --release failed" >&2
+  exit 1
+fi
 
 dist="$root/dist"
-mkdir -p "$dist"
+if ! mkdir -p "$dist"; then
+  echo "cannot create output directory: $dist" >&2
+  exit 1
+fi
 
 exe="$root/build/release/vpn-cc"
 if [ ! -f "$exe" ]; then
   echo "build artifact not found: $exe" >&2
   exit 1
 fi
-
 target="$dist/$name"
-cp -f "$exe" "$target"
-chmod 755 "$target"
+if [ -e "$target" ] && [ ! -f "$target" ]; then
+  echo "output target is not a regular file: $target" >&2
+  exit 1
+fi
 
+if ! temporary="$(mktemp "$dist/.${name}.tmp.XXXXXX")"; then
+  echo "cannot create temporary artifact in: $dist" >&2
+  exit 1
+fi
+cleanup() {
+  rm -f "$temporary"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if ! cp "$exe" "$temporary"; then
+  echo "cannot copy build artifact to: $temporary" >&2
+  exit 1
+fi
+if ! chmod 755 "$temporary"; then
+  echo "cannot set executable permissions: $temporary" >&2
+  exit 1
+fi
 if command -v codesign >/dev/null 2>&1; then
-  if ! codesign --force --sign - "$target" >/dev/null 2>&1; then
-    echo "warning: ad-hoc codesign failed: $target" >&2
+  if ! codesign --force --sign - "$temporary" >/dev/null 2>&1; then
+    echo "ad-hoc codesign failed: $temporary" >&2
+    exit 1
+  fi
+fi
+if ! xattr -d com.apple.quarantine "$temporary" >/dev/null 2>&1; then
+  if xattr "$temporary" 2>/dev/null | grep -q 'com.apple.quarantine'; then
+    echo "cannot remove quarantine attribute: $temporary" >&2
+    exit 1
+  fi
+fi
+if ! mv -f "$temporary" "$target"; then
+  echo "cannot replace packaged artifact: $target" >&2
+  exit 1
+fi
+trap - EXIT HUP INT TERM
+
+if [ "$name" != "vpn" ] && { [ -f "$dist/vpn" ] || [ -L "$dist/vpn" ]; }; then
+  if ! rm -f "$dist/vpn"; then
+    echo "cannot remove stale alias: $dist/vpn" >&2
+    exit 1
   fi
 fi
 
-xattr -d com.apple.quarantine "$target" >/dev/null 2>&1 || true
-
-if [ "$name" != "vpn" ] && [ -f "$dist/vpn" ]; then
-  rm -f "$dist/vpn"
-fi
-
 size="$(du -h "$target" 2>/dev/null | awk '{ print $1 }' || true)"
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
 echo "packaged single executable: $target"
 echo "version: ${version:-unknown}, author: Yumih"
 echo "arch: $(uname -m) ($host), size: ${size:-unknown}"

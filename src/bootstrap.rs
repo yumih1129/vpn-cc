@@ -29,14 +29,7 @@ pub struct InitReport {
 
 pub fn initialize_layout(root: &Path, data_dir: &Path) -> AppResult<InitReport> {
     let marker = data_dir.join(MARKER_FILE);
-    if marker.is_file() {
-        return Ok(InitReport {
-            initialized: false,
-            root: root.to_path_buf(),
-            data_dir: data_dir.to_path_buf(),
-        });
-    }
-
+    let initialized = marker.is_file();
     let bin_dir = root.join("bin");
     let core_dir = root.join("core");
     let config_dir = root.join("config");
@@ -44,6 +37,13 @@ pub fn initialize_layout(root: &Path, data_dir: &Path) -> AppResult<InitReport> 
     for dir in [&bin_dir, &core_dir, &config_dir, data_dir, &runtime_dir] {
         fs::create_dir_all(dir)?;
         restrict_dir(dir);
+    }
+    if initialized {
+        return Ok(InitReport {
+            initialized: false,
+            root: root.to_path_buf(),
+            data_dir: data_dir.to_path_buf(),
+        });
     }
 
     let config_file = config_dir.join(".env");

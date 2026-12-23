@@ -1,8 +1,9 @@
 pub mod launch;
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
@@ -20,11 +21,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+use crate::core::MihomoCore;
 use crate::error::{AppError, AppResult};
 use crate::paths;
 use crate::service::{ConfigPatch, ControlService, ServiceEvent};
 use crate::store::Store;
-use crate::core::MihomoCore;
 
 use launch::{WebInfo, WebLock};
 
@@ -95,9 +96,12 @@ fn host_allowed(host: &str, port: u16) -> bool {
         format!("localhost:{port}"),
         format!("[::1]:{port}"),
     ];
-    if cfg!(debug_assertions) {
-        candidates.push("127.0.0.1:5173".to_string());
-        candidates.push("localhost:5173".to_string());
+    if port == 80 {
+        candidates.extend([
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+            "[::1]".to_string(),
+        ]);
     }
     candidates.iter().any(|candidate| candidate == &host)
 }
@@ -109,9 +113,12 @@ fn origin_allowed(origin: &str, port: u16) -> bool {
         format!("http://localhost:{port}"),
         format!("http://[::1]:{port}"),
     ];
-    if cfg!(debug_assertions) {
-        candidates.push("http://127.0.0.1:5173".to_string());
-        candidates.push("http://localhost:5173".to_string());
+    if port == 80 {
+        candidates.extend([
+            "http://127.0.0.1".to_string(),
+            "http://localhost".to_string(),
+            "http://[::1]".to_string(),
+        ]);
     }
     candidates.iter().any(|candidate| candidate == &origin)
 }
@@ -123,11 +130,7 @@ fn token_from_query(query: Option<&str>) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-async fn host_guard(
-    State(state): State<WebState>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn host_guard(State(state): State<WebState>, request: Request, next: Next) -> Response {
     let host = request
         .headers()
         .get(header::HOST)
@@ -146,11 +149,7 @@ async fn host_guard(
     next.run(request).await
 }
 
-async fn auth_middleware(
-    State(state): State<WebState>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn auth_middleware(State(state): State<WebState>, request: Request, next: Next) -> Response {
     if let Some(origin) = request
         .headers()
         .get(header::ORIGIN)
@@ -211,8 +210,14 @@ fn asset_response(path: &str, content: rust_embed::EmbeddedFile) -> Response {
     if let Ok(value) = HeaderValue::from_str(cache) {
         headers.insert(header::CACHE_CONTROL, value);
     }
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -238,7 +243,9 @@ async fn static_handler(uri: axum::http::Uri) -> Response {
     let lower = raw.to_ascii_lowercase();
     if raw.contains('\\')
         || raw.contains('\0')
-        || raw.split('/').any(|segment| segment == ".." || segment == ".")
+        || raw
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
         || lower.contains("%2e")
         || lower.contains("%2f")
         || lower.contains("%5c")
@@ -249,12 +256,21 @@ async fn static_handler(uri: axum::http::Uri) -> Response {
     if let Some(content) = WebAssets::get(path) {
         return asset_response(path, content);
     }
-    if path.starts_with("assets/") || path.rsplit('/').next().is_some_and(|name| name.contains('.')) {
+    if path.starts_with("assets/")
+        || path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.contains('.'))
+    {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     }
     match WebAssets::get(INDEX) {
         Some(content) => asset_response(INDEX, content),
-        None => (StatusCode::NOT_FOUND, "Web UI 未构建，请先执行 pnpm --dir web build").into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "Web UI 未构建，请先执行 pnpm --dir web build",
+        )
+            .into_response(),
     }
 }
 
@@ -272,33 +288,78 @@ fn serialize_event(event: ServiceEvent) -> (&'static str, Option<String>) {
     }
 }
 
+async fn api_health(State(state): State<WebState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "pid": std::process::id(),
+        "port": state.port,
+    }))
+}
+
 async fn api_snapshot(State(state): State<WebState>) -> Json<Value> {
     let snapshot = state.service.snapshot().await;
     Json(serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})))
+}
+
+fn drain_pending_events(
+    receiver: &mut broadcast::Receiver<ServiceEvent>,
+) -> VecDeque<ServiceEvent> {
+    let mut drained = VecDeque::new();
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => drained.push_back(event),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(broadcast::error::TryRecvError::Empty)
+            | Err(broadcast::error::TryRecvError::Closed) => return drained,
+        }
+    }
+}
+
+async fn snapshot_for_stream(
+    service: &ControlService,
+    receiver: &mut broadcast::Receiver<ServiceEvent>,
+) -> (String, VecDeque<ServiceEvent>) {
+    let mut preserved: VecDeque<ServiceEvent> = drain_pending_events(receiver)
+        .into_iter()
+        .filter(|event| matches!(event, ServiceEvent::Toast(_)))
+        .collect();
+    let snapshot =
+        serde_json::to_string(&service.snapshot().await).unwrap_or_else(|_| "{}".to_string());
+    preserved.extend(drain_pending_events(receiver));
+    (snapshot, preserved)
 }
 
 async fn api_events(
     State(state): State<WebState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let service = state.service.clone();
-    let initial = serde_json::to_string(&service.snapshot().await)
-        .unwrap_or_else(|_| "{}".to_string());
-    let receiver = service.subscribe();
+    let mut receiver = service.subscribe();
+    let (initial, queued) = snapshot_for_stream(&service, &mut receiver).await;
     let interval = tokio::time::interval(Duration::from_secs(15));
     let shutdown = state.shutdown.clone();
-    let state = (Some(initial), receiver, interval, shutdown);
+    let state = (Some(initial), queued, receiver, interval, shutdown, service);
     let stream = stream::unfold(
         state,
-        |(mut initial, mut receiver, mut interval, mut shutdown)| async move {
-            if initial.is_none() && *shutdown.borrow() {
+        |(mut initial, mut queued, mut receiver, mut interval, mut shutdown, service)| async move {
+            if initial.is_none() && queued.is_empty() && *shutdown.borrow() {
                 return None;
             }
             if let Some(data) = initial.take() {
                 let event = Event::default().event("snapshot").data(data);
                 return Some((
                     Ok::<_, Infallible>(event),
-                    (initial, receiver, interval, shutdown),
+                    (initial, queued, receiver, interval, shutdown, service),
                 ));
+            }
+            if let Some(message) = queued.pop_front() {
+                let (name, data) = serialize_event(message);
+                if let Some(data) = data {
+                    let event = Event::default().event(name).data(data);
+                    return Some((
+                        Ok(event),
+                        (initial, queued, receiver, interval, shutdown, service),
+                    ));
+                }
             }
             loop {
                 tokio::select! {
@@ -308,16 +369,30 @@ async fn api_events(
                                 let (name, data) = serialize_event(message);
                                 if let Some(data) = data {
                                     let event = Event::default().event(name).data(data);
-                                    return Some((Ok(event), (initial, receiver, interval, shutdown)));
+                                    return Some((
+                                        Ok(event),
+                                        (initial, queued, receiver, interval, shutdown, service),
+                                    ));
                                 }
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let (data, pending) = snapshot_for_stream(&service, &mut receiver).await;
+                                queued = pending;
+                                let event = Event::default().event("snapshot").data(data);
+                                return Some((
+                                    Ok(event),
+                                    (initial, queued, receiver, interval, shutdown, service),
+                                ));
+                            }
                             Err(broadcast::error::RecvError::Closed) => return None,
                         }
                     }
                     _ = interval.tick() => {
                         let event = Event::default().comment("keep-alive");
-                        return Some((Ok(event), (initial, receiver, interval, shutdown)));
+                        return Some((
+                            Ok(event),
+                            (initial, queued, receiver, interval, shutdown, service),
+                        ));
                     }
                     _ = shutdown.changed() => return None,
                 }
@@ -384,9 +459,7 @@ async fn api_subscription_import(
     api_ok(state.service.import_subscription(&payload.url).await)
 }
 
-async fn api_subscription_refresh(
-    State(state): State<WebState>,
-) -> Result<Json<Value>, ApiError> {
+async fn api_subscription_refresh(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
     api_ok(state.service.refresh_subscription().await)
 }
 
@@ -522,6 +595,7 @@ async fn api_job_cancel(
 
 fn build_router(state: WebState) -> Router {
     let api = Router::new()
+        .route("/health", get(api_health))
         .route("/snapshot", get(api_snapshot))
         .route("/events", get(api_events))
         .route("/core/start", post(api_core_start))
@@ -542,7 +616,10 @@ fn build_router(state: WebState) -> Router {
         .route("/mirrors/probe", post(api_mirror_probe))
         .route("/geo/install", post(api_geo_install))
         .route("/jobs/{id}/cancel", post(api_job_cancel))
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
     Router::new()
         .nest("/api/v1", api)
         .fallback(get(static_handler))
@@ -550,15 +627,15 @@ fn build_router(state: WebState) -> Router {
         .with_state(state)
 }
 
-async fn wait_shutdown(owner: u32) {
+async fn wait_shutdown(owner: u32) -> Option<crate::daemon::ControlRequest> {
     let shutdown = crate::cli::shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = &mut shutdown => break,
+            _ = &mut shutdown => return None,
             _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                if crate::daemon::take_request(&paths::web_stop_request_path(), owner) {
-                    break;
+                if let Some(request) = crate::daemon::take_request(&paths::web_stop_request_path(), owner) {
+                    return Some(request);
                 }
             }
         }
@@ -583,22 +660,115 @@ pub async fn run_web_server(
                 AppError::internal(format!("Web 端口 {port} 启动失败：{error}"))
             }
         })?;
+    let token = launch::generate_token()?;
     let service = ControlService::new(core.clone(), store, Some(port));
+    service.prepare_geo();
     service.start_collector();
     core.attach_live_monitor();
-    if !crate::core::geo::is_ready(&paths::runtime_dir()) {
-        crate::core::geo::spawn_prepare(&paths::runtime_dir(), core.clone());
-    }
-    let token = launch::generate_token();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut shutdown_watch = shutdown_rx.clone();
+    let patrol_shutdown = shutdown_rx.clone();
+    let patrol_service = service.clone();
     let state = WebState {
-        service,
+        service: service.clone(),
         token: Arc::new(token.clone()),
         port,
         shutdown: shutdown_rx,
     };
     let owner = std::process::id();
+    {
+        enum PatrolTaskKind {
+            Stop,
+            Reload,
+        }
+        let patrol_service = patrol_service;
+        let control_task: Arc<Mutex<Option<(PatrolTaskKind, tokio::task::JoinHandle<()>)>>> =
+            Arc::new(Mutex::new(None));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if *patrol_shutdown.borrow() {
+                    return;
+                }
+                if control_task.lock().ok().is_some_and(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|(_, handle)| handle.is_finished())
+                }) {
+                    if let Ok(mut slot) = control_task.lock() {
+                        *slot = None;
+                    }
+                }
+                if crate::daemon::take_request(&paths::stop_request_path(), owner).is_some() {
+                    let busy = {
+                        let slot = match control_task.lock() {
+                            Ok(slot) => slot,
+                            Err(_) => {
+                                crate::cli::requeue_control_request_if_empty(
+                                    &paths::stop_request_path(),
+                                    owner,
+                                );
+                                continue;
+                            }
+                        };
+                        match slot.as_ref() {
+                            Some((PatrolTaskKind::Reload, _)) => true,
+                            Some((PatrolTaskKind::Stop, _)) => true,
+                            None => false,
+                        }
+                    };
+                    if busy {
+                        crate::cli::requeue_control_request_if_empty(
+                            &paths::stop_request_path(),
+                            owner,
+                        );
+                    } else {
+                        let patrol_service = patrol_service.clone();
+                        let handle = tokio::spawn(async move {
+                            if let Err(error) = patrol_service.stop_core().await {
+                                if error.code == 409 {
+                                    crate::cli::requeue_control_request_if_empty(
+                                        &paths::stop_request_path(),
+                                        owner,
+                                    );
+                                } else {
+                                    eprintln!("[vpn-cc] 处理停止核心请求失败：{}", error.message);
+                                }
+                            }
+                        });
+                        if let Ok(mut slot) = control_task.lock() {
+                            *slot = Some((PatrolTaskKind::Stop, handle));
+                        }
+                    }
+                }
+                if crate::daemon::take_request(&paths::reload_request_path(), owner).is_some() {
+                    let busy = control_task.lock().ok().is_some_and(|slot| slot.is_some());
+                    if busy {
+                        crate::cli::requeue_control_request_if_empty(
+                            &paths::reload_request_path(),
+                            owner,
+                        );
+                    } else {
+                        let patrol_service = patrol_service.clone();
+                        let handle = tokio::spawn(async move {
+                            if let Err(error) = patrol_service.handle_external_reload().await {
+                                if error.code == 409 {
+                                    crate::cli::requeue_control_request_if_empty(
+                                        &paths::reload_request_path(),
+                                        owner,
+                                    );
+                                } else {
+                                    eprintln!("[vpn-cc] 处理重载请求失败：{}", error.message);
+                                }
+                            }
+                        });
+                        if let Ok(mut slot) = control_task.lock() {
+                            *slot = Some((PatrolTaskKind::Reload, handle));
+                        }
+                    }
+                }
+            }
+        });
+    }
     let info = WebInfo {
         pid: owner,
         port,
@@ -606,12 +776,16 @@ pub async fn run_web_server(
         log_path: paths::web_log_path().display().to_string(),
         url: format!("http://127.0.0.1:{port}/"),
         token,
+        process_start: launch::process_start_key(owner).unwrap_or_default(),
     };
     launch::write_info(&info)?;
     println!("[vpn-cc] Web 控制台已启动：{}（PID {owner}）", info.url);
     let app = build_router(state);
     let trigger = async move {
-        wait_shutdown(owner).await;
+        let request = wait_shutdown(owner).await;
+        if let Some(request) = request {
+            crate::daemon::clear_request_if_matches(&paths::web_stop_request_path(), &request);
+        }
         let _ = shutdown_tx.send(true);
     };
     let server = async move {
@@ -636,9 +810,9 @@ pub async fn run_web_server(
             }
         }
     };
+    service.cancel_and_wait_download_jobs().await;
     launch::clear_info(owner);
-    launch::cleanup_request();
-    if core.owns_core_process() {
+    if core.owns_core_process() || core.is_busy() {
         if let Err(error) = core.shutdown().await {
             eprintln!("[vpn-cc] Web 服务退出清理失败：{}", error.message);
         }
@@ -658,6 +832,77 @@ mod tests {
     }
 
     #[test]
+    fn drains_events_queued_before_snapshot() {
+        let (sender, mut receiver) = broadcast::channel(4);
+        assert!(sender
+            .send(ServiceEvent::Toast(crate::service::Toast {
+                level: "info".to_string(),
+                message: "queued".to_string(),
+            }))
+            .is_ok());
+        assert_eq!(drain_pending_events(&mut receiver).len(), 1);
+        assert!(drain_pending_events(&mut receiver).is_empty());
+    }
+
+    #[test]
+    fn preserves_events_queued_after_snapshot() {
+        let (sender, mut receiver) = broadcast::channel(4);
+        assert!(
+            sender
+                .send(ServiceEvent::Toast(crate::service::Toast {
+                    level: "info".to_string(),
+                    message: "before".to_string(),
+                }))
+                .is_ok(),
+            "发送快照前事件"
+        );
+        drain_pending_events(&mut receiver);
+        for message in ["after-first", "after-second"] {
+            assert!(
+                sender
+                    .send(ServiceEvent::Toast(crate::service::Toast {
+                        level: "info".to_string(),
+                        message: message.to_string(),
+                    }))
+                    .is_ok(),
+                "发送快照后事件"
+            );
+        }
+        let queued = drain_pending_events(&mut receiver);
+        let messages: Vec<String> = queued
+            .into_iter()
+            .map(|event| match event {
+                ServiceEvent::Toast(toast) => toast.message,
+                _ => panic!("预期 Toast 事件"),
+            })
+            .collect();
+        assert_eq!(messages, vec!["after-first", "after-second"]);
+    }
+
+    #[test]
+    fn drains_lagged_events_before_snapshot() {
+        let (sender, mut receiver) = broadcast::channel(1);
+        for message in ["first", "second"] {
+            assert!(sender
+                .send(ServiceEvent::Toast(crate::service::Toast {
+                    level: "info".to_string(),
+                    message: message.to_string(),
+                }))
+                .is_ok());
+        }
+        let drained = drain_pending_events(&mut receiver);
+        let messages: Vec<String> = drained
+            .into_iter()
+            .map(|event| match event {
+                ServiceEvent::Toast(toast) => toast.message,
+                _ => panic!("预期 Toast 事件"),
+            })
+            .collect();
+        assert_eq!(messages, vec!["second"]);
+        assert!(drain_pending_events(&mut receiver).is_empty());
+    }
+
+    #[test]
     fn restricts_hosts_and_origins_to_loopback() {
         assert!(host_allowed("127.0.0.1:7891", 7891));
         assert!(host_allowed("localhost:7891", 7891));
@@ -667,6 +912,8 @@ mod tests {
         assert!(origin_allowed("http://127.0.0.1:7891", 7891));
         assert!(origin_allowed("http://localhost:7891/", 7891));
         assert!(!origin_allowed("http://evil.example:7891", 7891));
+        assert!(!origin_allowed("http://localhost:5173", 7891));
+        assert!(!host_allowed("localhost:5173", 7891));
         assert!(!origin_allowed("null", 7891));
     }
 }

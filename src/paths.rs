@@ -6,6 +6,110 @@ use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
 
 const CORE_DIR_KEY: &str = "CORE_DIR";
+const ENV_FILE_KEYS_ENV: &str = "VPN_CC_ENV_FILE_KEYS";
+
+/// 解析可选 export、标准变量名、引号值与空白后的 # 注释，不做变量展开。
+/// 双引号仅解义反斜杠和双引号，其余反斜杠按字面保留。
+pub fn parse_env_entry(line: &str) -> Option<(String, String)> {
+    let mut line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("export") {
+        if rest.chars().next().is_some_and(char::is_whitespace) {
+            line = rest.trim();
+        }
+    }
+    let (key, raw) = line.split_once('=')?;
+    let key = key.trim();
+    let mut chars = key.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric());
+    if !valid {
+        return None;
+    }
+    Some((key.to_string(), parse_env_value(raw)))
+}
+
+fn parse_env_value(raw: &str) -> String {
+    let raw = raw.trim();
+    let mut chars = raw.chars();
+    match chars.next() {
+        Some(quote @ ('\'' | '"')) => {
+            let mut escaped = false;
+            for (offset, ch) in raw.char_indices().skip(1) {
+                if ch == quote && !escaped {
+                    let trailing = raw[offset + ch.len_utf8()..].trim();
+                    if trailing.is_empty() || trailing.starts_with('#') {
+                        let value = &raw[..offset];
+                        return if quote == '"' {
+                            unescape_double_quoted(&value[1..])
+                        } else {
+                            value[1..].to_string()
+                        };
+                    }
+                    break;
+                }
+                if quote == '"' && ch == '\\' && !escaped {
+                    escaped = true;
+                } else {
+                    escaped = false;
+                }
+            }
+        }
+        _ => {}
+    }
+    let end = raw
+        .char_indices()
+        .find(|(offset, ch)| {
+            *ch == '#'
+                && (*offset == 0
+                    || raw[..*offset]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace))
+        })
+        .map(|(offset, _)| offset)
+        .unwrap_or(raw.len());
+    raw[..end].trim().to_string()
+}
+
+fn quote_env_value(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len() + 2);
+    encoded.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => encoded.push_str("\\\\"),
+            '"' => encoded.push_str("\\\""),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push('"');
+    encoded
+}
+
+fn unescape_double_quoted(value: &str) -> String {
+    let mut decoded = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            decoded.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => decoded.push('"'),
+            Some('\\') => decoded.push('\\'),
+            Some(other) => {
+                decoded.push('\\');
+                decoded.push(other);
+            }
+            None => decoded.push('\\'),
+        }
+    }
+    decoded
+}
 
 pub fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -128,7 +232,7 @@ pub fn resolve_core_dir(root: &Path, raw: Option<&str>) -> PathBuf {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
         None => root.join("core"),
         Some(value) => {
-            let path = PathBuf::from(value);
+            let path = PathBuf::from(normalize_core_dir(value));
             if path.is_absolute() {
                 path
             } else {
@@ -149,14 +253,50 @@ pub fn mark_env_file_key(key: &str) {
     let slot =
         CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     if let Ok(mut guard) = slot.lock() {
+        if let Ok(keys) = std::env::var(ENV_FILE_KEYS_ENV) {
+            guard.extend(
+                keys.split(',')
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_string),
+            );
+        }
         guard.insert(key.to_string());
+        publish_env_file_keys(&guard);
+    }
+}
+
+pub fn mark_explicit_env_key(key: &str) {
+    let slot =
+        CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut guard) = slot.lock() {
+        guard.remove(key);
+        if let Ok(keys) = std::env::var(ENV_FILE_KEYS_ENV) {
+            guard.extend(
+                keys.split(',')
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string),
+            );
+            guard.remove(key);
+        }
+        publish_env_file_keys(&guard);
     }
 }
 
 pub fn env_file_key_loaded(key: &str) -> bool {
     let slot =
         CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    slot.lock().ok().is_some_and(|guard| guard.contains(key))
+    if slot.lock().ok().is_some_and(|guard| guard.contains(key)) {
+        return true;
+    }
+    std::env::var(ENV_FILE_KEYS_ENV)
+        .ok()
+        .is_some_and(|keys| keys.split(',').any(|candidate| candidate == key))
+}
+
+fn publish_env_file_keys(keys: &std::collections::HashSet<String>) {
+    let mut keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    keys.sort_unstable();
+    std::env::set_var(ENV_FILE_KEYS_ENV, keys.join(","));
 }
 
 fn core_dir_override() -> Option<String> {
@@ -199,28 +339,16 @@ pub fn parse_env_values(content: &str) -> (Option<String>, Option<String>) {
     let mut core_dir = None;
     let mut mihomo_path = None;
     for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((key, value)) = parse_env_entry(line) else {
             continue;
         };
-        let value = value.trim().trim_matches('"').trim_matches('\'');
-        match key.trim() {
+        let value = (!value.is_empty()).then_some(value);
+        match key.as_str() {
             "CORE_DIR" => {
-                core_dir = if value.is_empty() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
+                core_dir = value;
             }
             "MIHOMO_PATH" => {
-                mihomo_path = if value.is_empty() {
-                    None
-                } else {
-                    Some(value.to_string())
-                }
+                mihomo_path = value;
             }
             _ => {}
         }
@@ -243,6 +371,32 @@ pub fn env_values_from_files(contents: &[String]) -> (Option<String>, Option<Str
     (core_dir, mihomo_path)
 }
 
+pub fn snapshot_env_files(files: &[PathBuf]) -> Option<([u8; 32], Option<String>, Option<String>)> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut contents: Vec<String> = Vec::new();
+    for path in files {
+        hasher.update(path.to_string_lossy().as_bytes());
+        hasher.update([0u8]);
+        match fs::read(path) {
+            Ok(bytes) => {
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+                contents.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update([0u8]);
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&hasher.finalize());
+    let (core_dir, mihomo_path) = env_values_from_files(&contents);
+    Some((digest, core_dir, mihomo_path))
+}
+
 pub fn env_file_paths() -> Vec<PathBuf> {
     let mut candidates = vec![config_file(), layout_root().join(".env")];
     if is_dev_build_exe() {
@@ -260,7 +414,19 @@ pub fn env_file_paths() -> Vec<PathBuf> {
 pub fn core_dir_raw() -> String {
     core_dir_override()
         .or_else(|| env_value(CORE_DIR_KEY))
+        .map(|value| normalize_core_dir(&value))
         .unwrap_or_else(|| "core".to_string())
+}
+
+pub fn effective_core_dir_env() -> String {
+    core_dir_raw()
+}
+
+pub fn effective_mihomo_path_env() -> Option<String> {
+    match mihomo_path_override() {
+        Some(value) => value,
+        None => env_value("MIHOMO_PATH"),
+    }
 }
 
 pub fn core_dir() -> PathBuf {
@@ -305,12 +471,17 @@ pub fn save_core_dir(raw: &str) -> AppResult<()> {
     let normalized = normalize_core_dir(raw);
     let value = normalized.as_str();
     let value = if value.is_empty() { "core" } else { value };
+    let encoded = quote_env_value(value);
     let file = config_file();
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
         restrict_dir(parent);
     }
-    let existing = fs::read_to_string(&file).unwrap_or_default();
+    let (existing, existed) = match fs::read_to_string(&file) {
+        Ok(content) => (content, true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+        Err(error) => return Err(error.into()),
+    };
     let mut lines: Vec<String> = Vec::new();
     let mut replaced = false;
     for line in existing.lines() {
@@ -319,18 +490,26 @@ pub fn save_core_dir(raw: &str) -> AppResult<()> {
             .map(|(key, _)| key.trim() == CORE_DIR_KEY)
             .unwrap_or(false);
         if is_key {
-            lines.push(format!("{CORE_DIR_KEY}={value}"));
+            lines.push(format!("{CORE_DIR_KEY}={encoded}"));
             replaced = true;
         } else if !line.is_empty() {
             lines.push(line.to_string());
         }
     }
     if !replaced {
-        lines.push(format!("{CORE_DIR_KEY}={value}"));
+        lines.push(format!("{CORE_DIR_KEY}={encoded}"));
     }
     let mut body = lines.join("\n");
     body.push('\n');
-    crate::store::atomic_write_text(&file, &body, true)?;
+    if existed {
+        if !crate::store::replace_text_file_if_matches(&file, &existing, &body) {
+            return Err(AppError::conflict(
+                "环境配置文件已被其他进程修改，请重试".to_string(),
+            ));
+        }
+    } else {
+        crate::store::atomic_write_text(&file, &body, true)?;
+    }
     set_core_dir_override(value);
     Ok(())
 }
@@ -467,6 +646,11 @@ mod tests {
             resolve_core_dir(root, Some("core")),
             PathBuf::from("/opt/vpn-cc/core")
         );
+        let home = home_directory().expect("存在用户主目录");
+        assert_eq!(
+            resolve_core_dir(root, Some("~/vpn-cores")),
+            home.join("vpn-cores")
+        );
     }
 
     #[test]
@@ -490,11 +674,59 @@ mod tests {
 
     #[test]
     fn parses_env_values() {
-        let content = "# comment\nMIHOMO_PATH=\"/opt/mihomo\"\nCORE_DIR='cores/xray'\nIGNORED=1\n";
+        let content = "# comment\nexport MIHOMO_PATH=\"/opt/mihomo\" # inline\nCORE_DIR='cores/xray' # inline\nIGNORED=1\n";
         let (core_dir, mihomo_path) = parse_env_values(content);
         assert_eq!(core_dir.as_deref(), Some("cores/xray"));
         assert_eq!(mihomo_path.as_deref(), Some("/opt/mihomo"));
         assert_eq!(parse_env_values(""), (None, None));
+        for raw in ["/opt/core #1", "#cores", r#"C:\cores\"quoted""#] {
+            let line = format!("CORE_DIR={}", quote_env_value(raw));
+            assert_eq!(
+                parse_env_entry(&line),
+                Some(("CORE_DIR".to_string(), raw.to_string())),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_export_quotes_and_inline_comments() {
+        let content = "\
+export CORE_DIR = \"~/cores/xray\" # comment
+MIHOMO_PATH='/opt/mihomo #1' # comment
+URL=https://example.com/path#fragment
+EMPTY= # comment
+HASH=abc#def
+INVALID-KEY=value
+";
+        assert_eq!(
+            parse_env_entry(content.lines().nth(0).unwrap()),
+            Some(("CORE_DIR".to_string(), "~/cores/xray".to_string()))
+        );
+        assert_eq!(
+            parse_env_entry(content.lines().nth(1).unwrap()),
+            Some(("MIHOMO_PATH".to_string(), "/opt/mihomo #1".to_string()))
+        );
+        assert_eq!(
+            parse_env_entry(content.lines().nth(2).unwrap()),
+            Some((
+                "URL".to_string(),
+                "https://example.com/path#fragment".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_env_entry(content.lines().nth(3).unwrap()),
+            Some(("EMPTY".to_string(), String::new()))
+        );
+        assert_eq!(
+            parse_env_entry(content.lines().nth(4).unwrap()),
+            Some(("HASH".to_string(), "abc#def".to_string()))
+        );
+        assert_eq!(parse_env_entry(content.lines().nth(5).unwrap()), None);
+        assert_eq!(
+            parse_env_entry(r#"WINDOWS_PATH="C:\new\test""#),
+            Some(("WINDOWS_PATH".to_string(), r"C:\new\test".to_string()))
+        );
     }
 
     #[test]

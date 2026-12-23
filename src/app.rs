@@ -17,7 +17,7 @@ use crate::subscription::fetch_subscription;
 use crate::ui::theme::Theme;
 
 pub const TRAFFIC_SAMPLES: usize = 60;
-const MAX_LOG_LINES: usize = 200;
+pub(crate) const MAX_LOG_LINES: usize = 200;
 const TOAST_TICKS: u16 = 20;
 const CORE_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -371,6 +371,7 @@ fn has_refresh_modifier(key: &KeyEvent) -> bool {
 pub struct App {
     pub core: Arc<MihomoCore>,
     pub store: Arc<Mutex<Store>>,
+    pub action_lock: Arc<tokio::sync::Mutex<()>>,
     pub theme: Theme,
     pub view: View,
     pub status: CoreStatus,
@@ -427,6 +428,8 @@ pub struct App {
     store_stamp: Option<[u8; 32]>,
     core_stamp: Option<CoreFileStamp>,
     core_probe_at: Option<std::time::Instant>,
+    background_generation: u64,
+    install_generation: u64,
     config_env_stamp: Option<[u8; 32]>,
     config_env_files: Vec<std::path::PathBuf>,
     config_core_dir: Option<String>,
@@ -442,6 +445,7 @@ impl App {
         let mut app = Self {
             core,
             store,
+            action_lock: Arc::new(tokio::sync::Mutex::new(())),
             theme: Theme::dark(),
             view: View::Overview,
             status,
@@ -498,6 +502,8 @@ impl App {
             store_stamp: None,
             core_stamp: None,
             core_probe_at: None,
+            background_generation: 0,
+            install_generation: 0,
             config_env_stamp: None,
             config_env_files: paths::env_file_paths(),
             config_core_dir: None,
@@ -529,8 +535,57 @@ impl App {
         self.clamp_selection();
     }
 
+    pub fn sync_external_status(&mut self, status: CoreStatus) -> bool {
+        let changed =
+            runtime_state_changed(self.status.state, self.status.pid, status.state, status.pid)
+                || self.status.running != status.running
+                || self.status.busy != status.busy
+                || self.status.version != status.version
+                || self.status.last_error != status.last_error
+                || self.status.mixed_port != status.mixed_port
+                || self.status.proxy_mode != status.proxy_mode
+                || self.status.system_proxy.enabled != status.system_proxy.enabled
+                || self.status.restart_pending != status.restart_pending
+                || self.status.crash_restarts != status.crash_restarts;
+        if changed {
+            self.status = status;
+            self.core_available = self.core.resolve_core_path().is_ok();
+            if !self.status.running {
+                self.clear_runtime_activity();
+            }
+        }
+        changed
+    }
+
+    fn clear_runtime_activity(&mut self) {
+        self.conns = Connections::default();
+        self.conn_selected = 0;
+        self.current_up = 0;
+        self.current_down = 0;
+        self.traffic_up.clear();
+        self.traffic_down.clear();
+    }
+
     pub fn invalidate_lan(&mut self) {
         self.lan_stale = true;
+    }
+
+    pub fn bump_background_generation(&mut self) -> u64 {
+        self.background_generation = self.background_generation.wrapping_add(1);
+        self.background_generation
+    }
+
+    pub fn background_generation(&self) -> u64 {
+        self.background_generation
+    }
+
+    pub fn bump_install_generation(&mut self) -> u64 {
+        self.install_generation = self.install_generation.wrapping_add(1);
+        self.install_generation
+    }
+
+    pub fn install_generation(&self) -> u64 {
+        self.install_generation
     }
 
     pub fn lan_due(&self) -> bool {
@@ -543,16 +598,9 @@ impl App {
     }
 
     pub fn lan_query(&self) -> (u16, Option<std::path::PathBuf>) {
-        let (port, fallback) = {
-            let store = lock_store(&self.store);
-            let settings = store.settings();
-            (
-                settings.mixed_port,
-                paths::core_dir().join(settings.core_type.file_name()),
-            )
-        };
+        let fallback = paths::core_dir().join(self.core.core_kind().file_name());
         (
-            port,
+            self.status.mixed_port,
             Some(self.core.resolve_core_path().unwrap_or(fallback)),
         )
     }
@@ -562,21 +610,17 @@ impl App {
         self.lan_checked_at = Some(std::time::Instant::now());
     }
 
-    pub fn apply_background(&mut self, result: BackgroundResult) {
-        let settings_saved = result.settings_saved;
-        if !result.message.is_empty() {
-            self.push_toast(result.level, result.message);
+    pub fn apply_probe_fields(&mut self, result: &mut BackgroundResult) -> bool {
+        let mut applied = false;
+        if let Some(version) = result.core_version.take() {
+            self.core_version = version;
+            applied = true;
         }
-        if let Some(version) = result.core_version {
-            self.core_version = version.clone();
-            if !version.is_empty() && self.status.running {
-                self.status.version = version;
-            }
-        }
-        if let Some(info) = result.platform_info {
+        if let Some(info) = result.platform_info.take() {
             self.platform_info = info;
+            applied = true;
         }
-        if let Some(probes) = result.mirror_probe {
+        if let Some(probes) = result.mirror_probe.take() {
             self.mirror_probe = probes
                 .into_iter()
                 .map(|probe| {
@@ -588,10 +632,22 @@ impl App {
                     (probe.prefix, state)
                 })
                 .collect();
+            applied = true;
         }
-        if let Some(versions) = result.update_versions {
+        if let Some(versions) = result.update_versions.take() {
             self.apply_update_versions(versions);
+            applied = true;
         }
+        applied
+    }
+
+    pub fn apply_background(&mut self, mut result: BackgroundResult) {
+        let settings_saved = result.settings_saved;
+        if !result.message.is_empty() {
+            let message = std::mem::take(&mut result.message);
+            self.push_toast(result.level, message);
+        }
+        self.apply_probe_fields(&mut result);
         if result.install_done {
             self.install_task = None;
             self.install_failed = None;
@@ -674,11 +730,41 @@ impl App {
 
     pub fn target_installed(&self, target: InstallTarget) -> bool {
         match target {
-            InstallTarget::Core(kind) => crate::paths::core_candidates(kind)
-                .iter()
-                .any(|path| path.is_file()),
-            InstallTarget::Geo => crate::core::geo::is_ready(&paths::runtime_dir()),
+            InstallTarget::Core(kind) => {
+                if kind == self.core.core_kind() {
+                    if let Ok(path) = self.core.resolve_core_path() {
+                        return path.is_file();
+                    }
+                }
+                crate::paths::core_candidates(kind)
+                    .iter()
+                    .any(|path| path.is_file())
+            }
+            InstallTarget::Geo => {
+                crate::core::geo::is_ready_for(&paths::runtime_dir(), self.core.core_kind())
+            }
         }
+    }
+
+    pub(crate) fn install_blocked_reason(&self, target: InstallTarget) -> Option<String> {
+        let status = self.core.status();
+        active_install_blocked(self.core.core_kind(), target, status.state, status.busy)
+    }
+
+    fn core_change_blocked(&mut self, action: &str) -> bool {
+        let local_installing = self
+            .install_task
+            .as_ref()
+            .is_some_and(|task| matches!(task.target, InstallTarget::Core(_)));
+        if let Some(message) = core_change_blocked_message(
+            local_installing,
+            crate::install::core_install_in_progress(),
+            action,
+        ) {
+            self.push_toast(ToastLevel::Error, message);
+            return true;
+        }
+        false
     }
 
     pub fn apply_nodes(&mut self, nodes: Vec<PublicNode>) {
@@ -687,6 +773,9 @@ impl App {
     }
 
     pub fn apply_conns(&mut self, conns: Connections) {
+        if !self.status.running {
+            return;
+        }
         self.conns = conns;
         if self.conns.connections.is_empty() {
             self.conn_selected = 0;
@@ -756,30 +845,7 @@ impl App {
     fn snapshot_env_files(
         files: &[std::path::PathBuf],
     ) -> Option<([u8; 32], Option<String>, Option<String>)> {
-        use sha2::{Digest, Sha256};
-
-        let mut hasher = Sha256::new();
-        let mut contents: Vec<String> = Vec::new();
-        for path in files {
-            hasher.update(path.to_string_lossy().as_bytes());
-            hasher.update([0u8]);
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    hasher.update([1u8]);
-                    hasher.update((bytes.len() as u64).to_le_bytes());
-                    hasher.update(&bytes);
-                    contents.push(String::from_utf8_lossy(&bytes).into_owned());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    hasher.update([0u8]);
-                }
-                Err(_) => return None,
-            }
-        }
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&hasher.finalize());
-        let (core_dir, mihomo_path) = paths::env_values_from_files(&contents);
-        Some((digest, core_dir, mihomo_path))
+        paths::snapshot_env_files(files)
     }
 
     fn reload_config_env_stamp(&mut self) {
@@ -843,6 +909,9 @@ impl App {
     }
 
     fn apply_config_env_changes(&mut self) -> bool {
+        if self.core.is_transitioning() || self.core.status().state != CoreState::Stopped {
+            return false;
+        }
         let Some((stamp, core_dir, mihomo_path)) = Self::snapshot_env_files(&self.config_env_files)
         else {
             return false;
@@ -895,61 +964,56 @@ impl App {
 
     /// 检测并载入其他进程对设置文件或核心文件的修改；返回是否发生刷新。
     pub fn poll_store_changes(&mut self) -> bool {
+        if self.core.is_transitioning() {
+            return false;
+        }
         let mut changed = false;
-        if let Some(stamp) = self.store_file_stamp() {
-            if Some(stamp) != self.store_stamp {
-                let before_kind = {
-                    let store = lock_store(&self.store);
-                    store.settings().core_type
-                };
-                let (result, warning) = {
-                    let mut store = lock_store(&self.store);
-                    let result = store.reload();
-                    let warning = store.take_warning();
-                    (result, warning)
-                };
-                let corrupted = warning
-                    .as_deref()
-                    .is_some_and(|text| text.contains("已损坏"));
-                if corrupted {
+        let stamp = self.store_file_stamp();
+        let missing_confirmed =
+            stamp.is_none() && self.store_stamp.is_some() && lock_store(&self.store).needs_reload();
+        if stamp != self.store_stamp && (stamp.is_some() || missing_confirmed) {
+            let before_kind = self.core.core_kind();
+            let (result, warning) = {
+                let mut store = lock_store(&self.store);
+                let result = store.reload();
+                let warning = store.take_warning();
+                (result, warning)
+            };
+            let corrupted = warning
+                .as_deref()
+                .is_some_and(|text| text.contains("已损坏"));
+            match result {
+                Ok(()) if corrupted => {
                     self.store_stamp = self.store_file_stamp();
-                } else {
-                    self.store_stamp = Some(stamp);
+                    self.sync_texts();
+                    self.refresh_local();
+                    self.invalidate_lan();
+                    self.reset_core_runtime_state();
+                    self.core_stamp = None;
+                    self.core_probe_at = None;
+                    self.push_toast(
+                        ToastLevel::Error,
+                        format!("设置自动重载失败：{}", warning.unwrap_or_default()),
+                    );
                 }
-                match result {
-                    Ok(()) if corrupted => {
-                        self.sync_texts();
-                        self.refresh_local();
-                        self.invalidate_lan();
+                Ok(()) => {
+                    self.store_stamp = self.store_file_stamp();
+                    let core_kind_changed = self.core.core_kind() != before_kind;
+                    self.sync_texts();
+                    self.refresh_local();
+                    self.invalidate_lan();
+                    if core_kind_changed {
                         self.reset_core_runtime_state();
                         self.core_stamp = None;
                         self.core_probe_at = None;
-                        self.push_toast(
-                            ToastLevel::Error,
-                            format!("设置自动重载失败：{}", warning.unwrap_or_default()),
-                        );
                     }
-                    Ok(()) => {
-                        let core_kind_changed = {
-                            let store = lock_store(&self.store);
-                            store.settings().core_type != before_kind
-                        };
-                        self.sync_texts();
-                        self.refresh_local();
-                        self.invalidate_lan();
-                        if core_kind_changed {
-                            self.reset_core_runtime_state();
-                            self.core_stamp = None;
-                            self.core_probe_at = None;
-                        }
-                        changed = true;
-                    }
-                    Err(error) => {
-                        self.push_toast(
-                            ToastLevel::Error,
-                            format!("设置自动重载失败：{}", error.message),
-                        );
-                    }
+                    changed = true;
+                }
+                Err(error) => {
+                    self.push_toast(
+                        ToastLevel::Error,
+                        format!("设置自动重载失败：{}", error.message),
+                    );
                 }
             }
         }
@@ -958,6 +1022,9 @@ impl App {
         }
         if self.refresh_core_stamp() {
             changed = true;
+        }
+        if changed {
+            self.bump_background_generation();
         }
         changed
     }
@@ -1018,8 +1085,16 @@ impl App {
 
     pub fn apply_event(&mut self, event: CoreEvent) {
         match event {
-            CoreEvent::Status(status) => self.status = status,
+            CoreEvent::Status(status) => {
+                self.status = status;
+                if !self.status.running {
+                    self.clear_runtime_activity();
+                }
+            }
             CoreEvent::Traffic { up, down } => {
+                if !self.status.running {
+                    return;
+                }
                 self.current_up = up;
                 self.current_down = down;
                 push_sample(&mut self.traffic_up, up);
@@ -1115,8 +1190,10 @@ impl App {
     }
 
     fn current_mode(&self) -> ProxyMode {
-        let store = lock_store(&self.store);
-        store.settings().proxy_mode
+        if self.status.state == CoreState::Stopped {
+            return lock_store(&self.store).settings().proxy_mode;
+        }
+        self.status.proxy_mode
     }
 
     fn other_mode(&self) -> ProxyMode {
@@ -1942,6 +2019,30 @@ impl App {
         store.settings().mirrors.clone()
     }
 
+    pub fn begin_update_check(&mut self) {
+        let mut states: HashMap<InstallTarget, UpdateState> = HashMap::new();
+        for target in InstallTarget::ALL {
+            if let InstallTarget::Core(_) = target {
+                if self.target_installed(target) {
+                    states.insert(target, UpdateState::Checking);
+                }
+            }
+        }
+        self.update_state = states;
+    }
+
+    pub fn begin_mirror_probe(&mut self) -> Vec<String> {
+        let mirrors = self.mirrors();
+        self.mirror_probe.clear();
+        for prefix in &mirrors {
+            self.mirror_probe
+                .insert(prefix.clone(), MirrorProbeState::Probing);
+        }
+        self.mirror_probe
+            .insert(String::new(), MirrorProbeState::Probing);
+        mirrors
+    }
+
     pub fn mirror_mode(&self) -> crate::install::MirrorMode {
         let store = lock_store(&self.store);
         store.settings().mirror_mode
@@ -1970,6 +2071,7 @@ impl App {
     }
 
     fn core_locked(&mut self, action: &str) -> bool {
+        self.status = self.core.status();
         if self.status.state == CoreState::Stopped {
             return false;
         }
@@ -1978,8 +2080,7 @@ impl App {
     }
 
     fn current_core_kind(&self) -> CoreKind {
-        let store = lock_store(&self.store);
-        store.settings().core_type
+        self.core.core_kind()
     }
 
     fn handle_core_dir_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
@@ -2013,10 +2114,23 @@ impl App {
             KeyCode::Enter => {
                 self.port_editing = false;
                 let raw = self.port_input.trim().to_string();
-                match crate::config::validate_port(raw.parse::<u32>().unwrap_or(0), "监听端口")
-                {
-                    Ok(port) => return vec![AppCommand::SetProxyPort(port)],
-                    Err(error) => self.push_toast(ToastLevel::Error, error.message),
+                match raw.parse::<u16>() {
+                    Ok(port) => match crate::service::ControlService::validate_proxy_port(
+                        port,
+                        Some(
+                            crate::web::launch::live_info()
+                                .map(|info| info.port)
+                                .unwrap_or_else(crate::paths::default_web_port),
+                        ),
+                        self.core.status().state,
+                    ) {
+                        Ok(()) => return vec![AppCommand::SetProxyPort(port)],
+                        Err(error) => self.push_toast(ToastLevel::Error, error.message),
+                    },
+                    Err(_) => self.push_toast(
+                        ToastLevel::Error,
+                        "监听端口必须是 1–65535 之间的整数".to_string(),
+                    ),
                 }
             }
             KeyCode::Backspace => {
@@ -2036,18 +2150,53 @@ impl App {
     }
 
     pub fn execute(&mut self, command: AppCommand) -> AppResult<CommandOutcome> {
+        let _settings_guard = match &command {
+            AppCommand::SetCoreKind(_)
+            | AppCommand::SetProxyPort(_)
+            | AppCommand::SetCoreDir(_)
+            | AppCommand::SetRefreshMinutes(_)
+            | AppCommand::SetLanShare(_) => match self.action_lock.clone().try_lock_owned() {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    self.push_toast(
+                        ToastLevel::Info,
+                        "核心或配置操作正在进行中，请稍后重试".to_string(),
+                    );
+                    return Ok(CommandOutcome::Done);
+                }
+            },
+            _ => None,
+        };
+        self.bump_background_generation();
         let core = self.core.clone();
         match command {
             AppCommand::Quit => return Ok(CommandOutcome::Quit),
             AppCommand::StartCore => {
-                let message = if crate::core::geo::is_ready(&crate::paths::runtime_dir()) {
+                if self.core_change_blocked("启动核心") {
+                    return Ok(CommandOutcome::Done);
+                }
+                if let Some(reason) =
+                    self.install_blocked_reason(InstallTarget::Core(self.core.core_kind()))
+                {
+                    self.push_toast(ToastLevel::Error, reason);
+                    return Ok(CommandOutcome::Done);
+                }
+                let message = if crate::core::geo::is_ready_for(
+                    &crate::paths::runtime_dir(),
+                    self.core.core_kind(),
+                ) {
                     "正在启动核心…"
                 } else {
-                    "正在下载 Geo 数据，完成后启动核心…"
+                    "正在启动核心，并准备 Geo 数据…"
                 };
                 self.push_toast(ToastLevel::Info, message.to_string());
                 let store = self.store.clone();
-                return Ok(CommandOutcome::Background(background_start(core, store)));
+                let action_lock = self.action_lock.clone();
+                return Ok(CommandOutcome::Background(background_start(
+                    core,
+                    store,
+                    action_lock,
+                )));
             }
             AppCommand::StopCore => {
                 let daemon = self.stop_daemon_hosted;
@@ -2060,7 +2209,11 @@ impl App {
                     }
                     .to_string(),
                 );
-                return Ok(CommandOutcome::Background(background_stop(core, daemon)));
+                return Ok(CommandOutcome::Background(background_stop(
+                    core,
+                    daemon,
+                    self.action_lock.clone(),
+                )));
             }
             AppCommand::RefreshAll => {
                 self.invalidate_lan();
@@ -2073,7 +2226,9 @@ impl App {
             AppCommand::SelectNode(name) => {
                 self.push_toast(ToastLevel::Info, format!("正在切换节点：{name}"));
                 return Ok(CommandOutcome::Background(background_select_node(
-                    core, name,
+                    core,
+                    name,
+                    self.action_lock.clone(),
                 )));
             }
             AppCommand::TestNode(name) => {
@@ -2087,21 +2242,33 @@ impl App {
             AppCommand::ImportSubscription(url) => {
                 self.push_toast(ToastLevel::Info, "正在抓取订阅…".to_string());
                 let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
                 return Ok(CommandOutcome::Background(background_import(
-                    core, store, url,
+                    core,
+                    store,
+                    url,
+                    action_lock,
                 )));
             }
             AppCommand::RefreshSubscription(url) => {
                 self.push_toast(ToastLevel::Info, "正在刷新订阅…".to_string());
                 let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
                 return Ok(CommandOutcome::Background(background_refresh_subscription(
-                    core, store, url,
+                    core,
+                    store,
+                    url,
+                    action_lock,
                 )));
             }
             AppCommand::SetMode(mode) => {
                 let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
                 return Ok(CommandOutcome::Background(background_set_mode(
-                    core, mode, store,
+                    core,
+                    mode,
+                    store,
+                    action_lock,
                 )));
             }
             AppCommand::SetRefreshMinutes(minutes) => {
@@ -2124,24 +2291,44 @@ impl App {
             }
             AppCommand::SaveRules(rules) => {
                 return Ok(CommandOutcome::Background(background_save_rules(
-                    core, rules,
+                    core,
+                    rules,
+                    self.action_lock.clone(),
                 )));
             }
             AppCommand::ResetRules => {
-                return Ok(CommandOutcome::Background(background_reset_rules(core)));
+                return Ok(CommandOutcome::Background(background_reset_rules(
+                    core,
+                    self.action_lock.clone(),
+                )));
             }
             AppCommand::SetCoreKind(kind) => {
+                if self.core_change_blocked("切换核心类型") || self.core_locked("切换核心类型")
+                {
+                    return Ok(CommandOutcome::Done);
+                }
+                let _install_lock = match acquire_core_install_guard("切换核心类型") {
+                    Ok(lock) => lock,
+                    Err(message) => {
+                        self.push_toast(ToastLevel::Error, message);
+                        return Ok(CommandOutcome::Done);
+                    }
+                };
                 let result = {
                     let mut store = lock_store(&self.store);
                     store.set_core_kind(kind).map_err(|error| error.message)
                 };
+                drop(_install_lock);
                 match result {
                     Ok(()) => {
                         self.core.clear_delays();
                         self.invalidate_lan();
                         self.reset_core_runtime_state();
                         self.reload_core_stamp();
-                        let expected = paths::core_dir().join(kind.file_name());
+                        let expected = self
+                            .core
+                            .resolve_core_path()
+                            .unwrap_or_else(|_| paths::core_dir().join(kind.file_name()));
                         if expected.is_file() {
                             self.push_toast(
                                 ToastLevel::Success,
@@ -2164,6 +2351,21 @@ impl App {
                 }
             }
             AppCommand::SetProxyPort(port) => {
+                if let Err(error) = crate::service::ControlService::validate_proxy_port(
+                    port,
+                    Some(
+                        crate::web::launch::live_info()
+                            .map(|info| info.port)
+                            .unwrap_or_else(crate::paths::default_web_port),
+                    ),
+                    self.core.status().state,
+                ) {
+                    self.push_toast(ToastLevel::Error, error.message);
+                    return Ok(CommandOutcome::Done);
+                }
+                if self.core_locked("修改监听端口") {
+                    return Ok(CommandOutcome::Done);
+                }
                 let result = {
                     let mut store = lock_store(&self.store);
                     store.set_mixed_port(port).map_err(|error| error.message)
@@ -2208,19 +2410,15 @@ impl App {
                 }
             }
             AppCommand::CheckUpdates => {
-                let mut states: HashMap<InstallTarget, UpdateState> = HashMap::new();
-                for target in InstallTarget::ALL {
-                    if let InstallTarget::Core(_) = target {
-                        if self.target_installed(target) {
-                            states.insert(target, UpdateState::Checking);
-                        }
-                    }
-                }
-                self.update_state = states;
+                self.begin_update_check();
                 self.push_toast(ToastLevel::Info, "正在检查最新版本…".to_string());
-                return Ok(CommandOutcome::Background(background_check_updates()));
+                return Ok(CommandOutcome::Background(background_check_updates(core)));
             }
             AppCommand::InstallCore(target) => {
+                if let Some(reason) = self.install_blocked_reason(target) {
+                    self.push_toast(ToastLevel::Error, reason);
+                    return Ok(CommandOutcome::Done);
+                }
                 if self.install_task.is_some() {
                     self.push_toast(ToastLevel::Error, "已有下载任务进行中".to_string());
                     return Ok(CommandOutcome::Done);
@@ -2235,35 +2433,45 @@ impl App {
                 self.push_toast(ToastLevel::Info, format!("开始下载：{}", target.label()));
             }
             AppCommand::ProbeMirrors => {
-                let mirrors = self.mirrors();
-                self.mirror_probe.clear();
-                for prefix in &mirrors {
-                    self.mirror_probe
-                        .insert(prefix.clone(), MirrorProbeState::Probing);
-                }
-                self.mirror_probe
-                    .insert(String::new(), MirrorProbeState::Probing);
+                let mirrors = self.begin_mirror_probe();
                 self.push_toast(ToastLevel::Info, "正在探测 CDN 镜像延迟…".to_string());
                 return Ok(CommandOutcome::Background(background_probe_mirrors(
                     mirrors,
                 )));
             }
-            AppCommand::SetCoreDir(value) => match paths::save_core_dir(&value) {
-                Ok(()) => {
-                    self.reset_core_runtime_state();
-                    self.reload_config_env_stamp();
-                    self.reload_core_stamp();
-                    self.invalidate_lan();
-                    let dir = paths::core_dir();
-                    let kind = self.current_core_kind();
-                    let expected = dir.join(kind.file_name());
-                    if expected.is_file() {
-                        self.push_toast(
-                            ToastLevel::Success,
-                            format!("核心目录已设置：{}", dir.display()),
-                        );
-                    } else {
-                        self.push_toast(
+            AppCommand::SetCoreDir(value) => {
+                if self.core_change_blocked("修改核心目录") || self.core_locked("修改核心目录")
+                {
+                    return Ok(CommandOutcome::Done);
+                }
+                let _install_lock = match acquire_core_install_guard("修改核心目录") {
+                    Ok(lock) => lock,
+                    Err(message) => {
+                        self.push_toast(ToastLevel::Error, message);
+                        return Ok(CommandOutcome::Done);
+                    }
+                };
+                let save_result = paths::save_core_dir(&value);
+                drop(_install_lock);
+                match save_result {
+                    Ok(()) => {
+                        self.reset_core_runtime_state();
+                        self.reload_config_env_stamp();
+                        self.reload_core_stamp();
+                        self.invalidate_lan();
+                        let dir = paths::core_dir();
+                        let kind = self.current_core_kind();
+                        let expected = self
+                            .core
+                            .resolve_core_path()
+                            .unwrap_or_else(|_| dir.join(kind.file_name()));
+                        if expected.is_file() {
+                            self.push_toast(
+                                ToastLevel::Success,
+                                format!("核心目录已设置：{}", dir.display()),
+                            );
+                        } else {
+                            self.push_toast(
                             ToastLevel::Info,
                             format!(
                                 "核心目录已设置：{}；未找到核心文件 {}，请自行下载后放入核心目录，或执行 vpn-cc core install {}",
@@ -2272,16 +2480,61 @@ impl App {
                                 kind.label()
                             ),
                         );
+                        }
                     }
+                    Err(error) => self.push_toast(ToastLevel::Error, error.message),
                 }
-                Err(error) => self.push_toast(ToastLevel::Error, error.message),
-            },
+            }
         }
         self.refresh_local();
         self.sync_texts();
         self.sync_store_stamp();
         Ok(CommandOutcome::Done)
     }
+}
+
+fn acquire_core_install_guard(action: &str) -> Result<crate::install::InstallLock, String> {
+    crate::install::acquire_core_install_lock()
+        .map_err(|error| core_install_lock_message(action, &error))
+}
+
+fn core_install_lock_message(action: &str, error: &crate::error::AppError) -> String {
+    if error.code == 409 {
+        format!("核心正在安装或更新，请等待下载任务完成后再{action}")
+    } else {
+        error.message.clone()
+    }
+}
+
+fn core_change_blocked_message(
+    local_installing: bool,
+    external_installing: bool,
+    action: &str,
+) -> Option<String> {
+    (local_installing || external_installing)
+        .then(|| format!("核心正在安装或更新，请等待下载任务完成后再{action}"))
+}
+
+fn runtime_state_changed(
+    old_state: CoreState,
+    old_pid: Option<u32>,
+    new_state: CoreState,
+    new_pid: Option<u32>,
+) -> bool {
+    old_state != new_state || old_pid != new_pid
+}
+
+fn active_install_blocked(
+    active_kind: CoreKind,
+    target: InstallTarget,
+    state: CoreState,
+    busy: bool,
+) -> Option<String> {
+    let InstallTarget::Core(kind) = target else {
+        return None;
+    };
+    (active_kind == kind && (state != CoreState::Stopped || busy))
+        .then(|| "请先停止当前核心，再安装、更新或重装该核心".to_string())
 }
 
 fn background_result(
@@ -2314,15 +2567,11 @@ fn background_result_saved(
     result
 }
 
-fn rule_mode_geo_hint(store: &Arc<Mutex<Store>>) -> Option<String> {
-    let is_rule = {
-        let guard = lock_store(store);
-        guard.settings().proxy_mode == ProxyMode::Rule
-    };
-    if !is_rule {
+fn rule_mode_geo_hint(core: &MihomoCore) -> Option<String> {
+    if core.status().proxy_mode != ProxyMode::Rule {
         return None;
     }
-    crate::core::geo::install_hint(&crate::paths::runtime_dir())
+    crate::core::geo::install_hint_for(&crate::paths::runtime_dir(), core.core_kind())
 }
 
 pub fn background_bootstrap(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> BackgroundFuture {
@@ -2403,15 +2652,19 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
     })
 }
 
-pub fn background_check_updates() -> BackgroundFuture {
+pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
     Box::pin(async move {
         let mut versions: Vec<(InstallTarget, Option<String>)> = Vec::new();
         for target in InstallTarget::ALL {
             match target {
                 InstallTarget::Core(kind) => {
-                    let executable = paths::core_candidates(kind)
-                        .into_iter()
-                        .find(|path| path.is_file());
+                    let executable = if kind == core.core_kind() {
+                        core.resolve_core_path().ok()
+                    } else {
+                        paths::core_candidates(kind)
+                            .into_iter()
+                            .find(|path| path.is_file())
+                    };
                     let version = match executable {
                         Some(executable) => crate::core::probe_version(kind, &executable).await,
                         None => None,
@@ -2437,25 +2690,44 @@ pub fn background_check_updates() -> BackgroundFuture {
     })
 }
 
-pub fn background_geo(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> BackgroundFuture {
+fn geo_restart_needed(mode: ProxyMode, state: CoreState) -> bool {
+    mode == ProxyMode::Rule && state == CoreState::Running
+}
+
+async fn restart_after_geo_download(
+    core: &Arc<MihomoCore>,
+    action_lock: &tokio::sync::Mutex<()>,
+) -> Option<String> {
+    let _guard = action_lock.lock().await;
+    let status = core.status();
+    if !geo_restart_needed(status.proxy_mode, status.state) {
+        return None;
+    }
+    Some(match core.restart().await {
+        Ok(()) => "，核心已重启，GEOSITE / GEOIP 规则生效".to_string(),
+        Err(error) => format!("，重启核心失败：{}", error.message),
+    })
+}
+
+pub fn background_geo(
+    core: Arc<MihomoCore>,
+    _store: Arc<Mutex<Store>>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
     Box::pin(async move {
         let runtime_dir = crate::paths::runtime_dir();
         match crate::core::geo::ensure_downloaded(&runtime_dir, core.clone()).await {
-            Ok(downloaded) => {
-                let rule = {
-                    let guard = lock_store(&store);
-                    guard.settings().proxy_mode == ProxyMode::Rule
-                };
+            Ok(_) => {
                 let mut message = "Geo 数据已就绪".to_string();
-                if downloaded && rule && core.status().state == CoreState::Running {
-                    match core.restart().await {
-                        Ok(()) => message.push_str("，核心已重启，GEOSITE / GEOIP 规则生效"),
-                        Err(error) => {
-                            message.push_str(&format!("，重启核心失败：{}", error.message))
-                        }
-                    }
+                if let Some(note) = restart_after_geo_download(&core, &action_lock).await {
+                    message.push_str(&note);
                 }
-                background_result(ToastLevel::Success, message, true)
+                let level = if message.contains("失败") {
+                    ToastLevel::Error
+                } else {
+                    ToastLevel::Success
+                };
+                background_result(level, message, true)
             }
             Err(error) => background_result(
                 ToastLevel::Error,
@@ -2469,39 +2741,117 @@ pub fn background_geo(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> Backgr
     })
 }
 
-fn background_start(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> BackgroundFuture {
+fn background_start(
+    core: Arc<MihomoCore>,
+    _store: Arc<Mutex<Store>>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
     Box::pin(async move {
         let runtime_dir = crate::paths::runtime_dir();
-        let geo_missing = !crate::core::geo::is_ready(&runtime_dir);
-        match core.start().await {
+        let geo_missing = !crate::core::geo::is_ready_for(&runtime_dir, core.core_kind());
+        let _install_guard = match acquire_core_install_guard("启动核心") {
+            Ok(guard) => guard,
+            Err(message) => return background_result(ToastLevel::Error, message, false),
+        };
+        let start_result = {
+            let _guard = action_lock.lock().await;
+            core.start().await
+        };
+        drop(_install_guard);
+        match start_result {
             Ok(()) => {
                 let address = core.status().proxy_address;
                 let mut message = format!("本地代理已启动：{address}");
                 if geo_missing {
-                    crate::core::geo::spawn_prepare(&runtime_dir, core.clone());
-                    message.push_str("；Geo 数据缺失，已在后台开始下载");
+                    match crate::core::geo::ensure_downloaded(&runtime_dir, core.clone()).await {
+                        Ok(_) => {
+                            message.push_str("；Geo 数据已就绪");
+                            if let Some(note) =
+                                restart_after_geo_download(&core, &action_lock).await
+                            {
+                                message.push_str(&note);
+                            }
+                        }
+                        Err(error) => message.push_str(&format!(
+                            "；Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
+                            error.message
+                        )),
+                    }
                 }
-                if let Some(hint) = rule_mode_geo_hint(&store) {
+                if let Some(hint) = rule_mode_geo_hint(&core) {
                     message.push('；');
                     message.push_str(&hint);
                 }
-                background_result(ToastLevel::Success, message, true)
+                let level = if message.contains("下载失败") || message.contains("重启核心失败")
+                {
+                    ToastLevel::Error
+                } else {
+                    ToastLevel::Success
+                };
+                background_result(level, message, true)
             }
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
     })
 }
 
-fn background_stop(core: Arc<MihomoCore>, daemon: bool) -> BackgroundFuture {
+fn background_stop(
+    core: Arc<MihomoCore>,
+    daemon: bool,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
     Box::pin(async move {
-        let message = if daemon {
-            "后台服务已停止，系统代理已还原为原设置"
-        } else {
-            "核心已停止，系统代理已还原为原设置"
+        let stop_result = {
+            let _guard = action_lock.lock().await;
+            core.stop().await
         };
-        match core.stop().await {
-            Ok(()) => background_result(ToastLevel::Success, message, true),
-            Err(error) => background_result(ToastLevel::Error, error.message, false),
+        match stop_result {
+            Ok(()) => {
+                let status = core.status();
+                let proxy_failed = status.system_proxy.enabled
+                    || status.last_error.contains("系统代理还原失败")
+                    || status.last_error.contains("系统代理未能确认已还原");
+                if proxy_failed {
+                    let detail = if status.last_error.is_empty() {
+                        "系统代理未能确认已还原，请手动检查系统代理设置".to_string()
+                    } else {
+                        status.last_error
+                    };
+                    background_result(
+                        ToastLevel::Error,
+                        format!("核心已停止，但系统代理还原失败：{detail}"),
+                        true,
+                    )
+                } else {
+                    let message = if daemon {
+                        "后台服务已停止，系统代理已还原为原设置"
+                    } else {
+                        "核心已停止，系统代理已还原为原设置"
+                    };
+                    background_result(ToastLevel::Success, message, true)
+                }
+            }
+            Err(error) => {
+                let status = core.status();
+                if status.state == CoreState::Stopped {
+                    let proxy_failed = status.system_proxy.enabled
+                        || status.last_error.contains("系统代理还原失败")
+                        || status.last_error.contains("系统代理未能确认已还原");
+                    let message = if proxy_failed {
+                        let detail = if status.last_error.is_empty() {
+                            "系统代理未能确认已还原，请手动检查系统代理设置".to_string()
+                        } else {
+                            status.last_error
+                        };
+                        format!("核心已停止，但系统代理还原失败：{detail}")
+                    } else {
+                        format!("核心已停止，但停止过程失败：{}", error.message)
+                    };
+                    background_result(ToastLevel::Error, message, true)
+                } else {
+                    background_result(ToastLevel::Error, error.message, true)
+                }
+            }
         }
     })
 }
@@ -2510,8 +2860,13 @@ fn background_refresh() -> BackgroundFuture {
     Box::pin(async move { background_result(ToastLevel::Info, "状态已刷新", true) })
 }
 
-fn background_select_node(core: Arc<MihomoCore>, name: String) -> BackgroundFuture {
+fn background_select_node(
+    core: Arc<MihomoCore>,
+    name: String,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
     Box::pin(async move {
+        let _guard = action_lock.lock().await;
         match core.select_node(&name, true).await {
             Ok(()) => {
                 background_result_saved(ToastLevel::Success, format!("已切换节点：{name}"), true)
@@ -2530,7 +2885,7 @@ fn background_test_node(core: Arc<MihomoCore>, name: String) -> BackgroundFuture
                     (Some(delay), true) => format!("{}：{} ms", result.name, delay),
                     _ => format!("{}：超时", result.name),
                 },
-                false,
+                true,
             ),
             Err(error) => background_result(
                 ToastLevel::Error,
@@ -2560,12 +2915,14 @@ fn background_test_all(core: Arc<MihomoCore>) -> BackgroundFuture {
 fn background_set_mode(
     core: Arc<MihomoCore>,
     mode: ProxyMode,
-    store: Arc<Mutex<Store>>,
+    _store: Arc<Mutex<Store>>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundFuture {
     Box::pin(async move {
+        let _guard = action_lock.lock().await;
         match core.set_mode(mode).await {
             Ok(mode) => {
-                let message = match rule_mode_geo_hint(&store) {
+                let message = match rule_mode_geo_hint(&core) {
                     Some(hint) if mode == ProxyMode::Rule => {
                         format!("代理模式已切换为 {}；{hint}", mode.label())
                     }
@@ -2578,8 +2935,13 @@ fn background_set_mode(
     })
 }
 
-fn background_save_rules(core: Arc<MihomoCore>, rules: Vec<String>) -> BackgroundFuture {
+fn background_save_rules(
+    core: Arc<MihomoCore>,
+    rules: Vec<String>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
     Box::pin(async move {
+        let _guard = action_lock.lock().await;
         match core.set_rules(&rules).await {
             Ok(saved) => {
                 let mut result = background_result_saved(
@@ -2595,8 +2957,12 @@ fn background_save_rules(core: Arc<MihomoCore>, rules: Vec<String>) -> Backgroun
     })
 }
 
-fn background_reset_rules(core: Arc<MihomoCore>) -> BackgroundFuture {
+fn background_reset_rules(
+    core: Arc<MihomoCore>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
     Box::pin(async move {
+        let _guard = action_lock.lock().await;
         match core.reset_rules().await {
             Ok(saved) => {
                 let mut result = background_result_saved(
@@ -2616,16 +2982,22 @@ fn background_import(
     core: Arc<MihomoCore>,
     store: Arc<Mutex<Store>>,
     url: String,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundFuture {
-    Box::pin(async move { apply_subscription(core, store, url, SubscriptionAction::Import).await })
+    Box::pin(async move {
+        apply_subscription(core, store, url, SubscriptionAction::Import, action_lock).await
+    })
 }
 
 fn background_refresh_subscription(
     core: Arc<MihomoCore>,
     store: Arc<Mutex<Store>>,
     url: String,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundFuture {
-    Box::pin(async move { apply_subscription(core, store, url, SubscriptionAction::Refresh).await })
+    Box::pin(async move {
+        apply_subscription(core, store, url, SubscriptionAction::Refresh, action_lock).await
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2655,9 +3027,10 @@ async fn apply_subscription(
     store: Arc<Mutex<Store>>,
     url: String,
     action: SubscriptionAction,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundResult {
     let proxy_port = if core.is_running() {
-        Some(lock_store(&store).settings().mixed_port)
+        Some(core.status().mixed_port)
     } else {
         None
     };
@@ -2665,20 +3038,26 @@ async fn apply_subscription(
         Ok(result) => result,
         Err(error) => return background_result(ToastLevel::Error, error.message, false),
     };
-    let saved = {
-        let mut guard = lock_store(&store);
-        guard
-            .set_subscription(&url, &result)
-            .map_err(|error| error.message)
+    let restart_error = {
+        let _guard = action_lock.lock().await;
+        let saved = {
+            let mut guard = lock_store(&store);
+            guard
+                .set_subscription(&url, &result)
+                .map_err(|error| error.message)
+        };
+        if let Err(message) = saved {
+            return background_result(ToastLevel::Error, message, false);
+        }
+        core.restart().await.err()
     };
-    if let Err(message) = saved {
-        return background_result(ToastLevel::Error, message, false);
-    }
-    let restart_error = core.restart().await.err();
-    let geo_missing = !crate::core::geo::is_ready(&crate::paths::runtime_dir());
-    if geo_missing {
-        crate::core::geo::spawn_prepare(&crate::paths::runtime_dir(), core.clone());
-    }
+    let geo_missing =
+        !crate::core::geo::is_ready_for(&crate::paths::runtime_dir(), core.core_kind());
+    let geo_result = if geo_missing {
+        Some(background_geo(core.clone(), store, action_lock).await)
+    } else {
+        None
+    };
     let mut message = format!(
         "{}：{} {} 个节点，跳过 {} 个",
         action.title(),
@@ -2687,16 +3066,35 @@ async fn apply_subscription(
         result.skipped.len()
     );
     if geo_missing {
-        message.push_str("；Geo 数据缺失，已在后台开始下载（规则代理下载完成后自动重启核心）");
+        message.push_str(
+            "；Geo 数据缺失，已在后台开始下载（规则代理下载完成后按当前状态尝试重启核心）",
+        );
     }
-    match restart_error {
-        Some(error) => background_result_saved(
+    let (_, mut result) = match restart_error {
+        Some(error) => (
             ToastLevel::Error,
-            format!("{message}；重启核心失败：{}", error.message),
-            true,
+            background_result_saved(
+                ToastLevel::Error,
+                format!("{message}；订阅已保存，但重启核心失败：{}", error.message),
+                true,
+            ),
         ),
-        None => background_result_saved(ToastLevel::Success, message, true),
+        None => (
+            ToastLevel::Success,
+            background_result_saved(ToastLevel::Success, message, true),
+        ),
+    };
+    if let Some(geo_result) = geo_result {
+        if !geo_result.message.is_empty() {
+            result.message.push('；');
+            result.message.push_str(&geo_result.message);
+        }
+        if geo_result.level == ToastLevel::Error {
+            result.level = ToastLevel::Error;
+        }
+        result.refresh |= geo_result.refresh;
     }
+    result
 }
 
 fn push_sample(samples: &mut VecDeque<u64>, value: u64) {
@@ -2709,6 +3107,168 @@ fn push_sample(samples: &mut VecDeque<u64>, value: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_install_lock_conflicts_are_reported_clearly() {
+        assert_eq!(
+            core_install_lock_message(
+                "修改核心目录",
+                &crate::error::AppError::conflict("锁已被占用")
+            ),
+            "核心正在安装或更新，请等待下载任务完成后再修改核心目录"
+        );
+        assert_eq!(
+            core_install_lock_message(
+                "修改核心目录",
+                &crate::error::AppError::internal("锁文件写入失败")
+            ),
+            "锁文件写入失败"
+        );
+    }
+
+    #[test]
+    fn core_changes_are_blocked_by_local_or_external_installs() {
+        assert!(core_change_blocked_message(true, false, "切换核心类型").is_some());
+        assert!(core_change_blocked_message(false, true, "修改核心目录").is_some());
+        assert!(core_change_blocked_message(false, false, "修改核心目录").is_none());
+    }
+
+    #[test]
+    fn external_runtime_state_changes_are_detected() {
+        assert!(runtime_state_changed(
+            CoreState::Stopped,
+            None,
+            CoreState::Running,
+            Some(42)
+        ));
+        assert!(runtime_state_changed(
+            CoreState::Running,
+            Some(42),
+            CoreState::Running,
+            Some(43)
+        ));
+        assert!(!runtime_state_changed(
+            CoreState::Running,
+            Some(42),
+            CoreState::Running,
+            Some(42)
+        ));
+    }
+
+    #[test]
+    fn geo_restart_rechecks_current_core_state() {
+        assert!(geo_restart_needed(ProxyMode::Rule, CoreState::Running));
+        assert!(!geo_restart_needed(ProxyMode::Rule, CoreState::Stopped));
+        assert!(!geo_restart_needed(ProxyMode::Global, CoreState::Running));
+    }
+
+    #[test]
+    fn active_core_install_requires_stopped_core() {
+        let target = InstallTarget::Core(CoreKind::Mihomo);
+        assert!(
+            active_install_blocked(CoreKind::Mihomo, target, CoreState::Running, false).is_some()
+        );
+        assert!(
+            active_install_blocked(CoreKind::Mihomo, target, CoreState::Stopped, true).is_some()
+        );
+        assert!(
+            active_install_blocked(CoreKind::Mihomo, target, CoreState::Stopped, false).is_none()
+        );
+        assert!(
+            active_install_blocked(CoreKind::Xray, target, CoreState::Running, false).is_none()
+        );
+        assert!(active_install_blocked(
+            CoreKind::Mihomo,
+            InstallTarget::Geo,
+            CoreState::Running,
+            false
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn status_event_clears_runtime_activity_when_not_running() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-app-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let store = Arc::new(Mutex::new(Store::in_directory(&dir).expect("加载设置")));
+        let core = MihomoCore::new(
+            store.clone(),
+            crate::core::CoreOptions {
+                core_path: None,
+                controller_port: 19091,
+            },
+        );
+        let mut app = App::new(core, store);
+        let stopped = app.core.status();
+        let mut running = stopped.clone();
+        running.state = CoreState::Running;
+        running.running = true;
+        running.pid = Some(4321);
+        app.status = running;
+        app.apply_conns(Connections {
+            connections: vec![crate::core::ConnectionRow {
+                id: "1".to_string(),
+                network: "tcp".to_string(),
+                host: "example.com".to_string(),
+                port: "443".to_string(),
+                process: "curl".to_string(),
+                chains: vec!["proxy".to_string()],
+                upload: 1,
+                download: 2,
+                start: "now".to_string(),
+                active: true,
+            }],
+            upload_total: 3,
+            download_total: 4,
+            bytes_known: true,
+            connection_history: false,
+        });
+        app.conn_selected = 1;
+        app.current_up = 10;
+        app.current_down = 20;
+        app.traffic_up.push_back(10);
+        app.traffic_down.push_back(20);
+
+        app.apply_event(CoreEvent::Status(stopped.clone()));
+        assert!(app.conns.connections.is_empty());
+        assert_eq!(app.conn_selected, 0);
+        assert_eq!(app.current_up, 0);
+        assert_eq!(app.current_down, 0);
+        assert!(app.traffic_up.is_empty());
+        assert!(app.traffic_down.is_empty());
+
+        app.apply_conns(Connections {
+            connections: vec![crate::core::ConnectionRow {
+                id: "2".to_string(),
+                network: "tcp".to_string(),
+                host: "late.example.com".to_string(),
+                port: "443".to_string(),
+                process: "curl".to_string(),
+                chains: vec!["proxy".to_string()],
+                upload: 5,
+                download: 6,
+                start: "later".to_string(),
+                active: true,
+            }],
+            upload_total: 5,
+            download_total: 6,
+            bytes_known: true,
+            connection_history: false,
+        });
+        app.apply_event(CoreEvent::Traffic { up: 7, down: 8 });
+        assert!(app.conns.connections.is_empty());
+        assert_eq!(app.current_up, 0);
+        assert_eq!(app.current_down, 0);
+        assert!(app.traffic_up.is_empty());
+        assert!(app.traffic_down.is_empty());
+
+        assert!(!app.sync_external_status(stopped));
+        assert!(app.conns.connections.is_empty());
+        assert!(app.traffic_up.is_empty());
+        assert!(app.traffic_down.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn env_snapshot_tracks_priority_changes_and_deletion() {

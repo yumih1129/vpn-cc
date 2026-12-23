@@ -6,13 +6,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{broadcast, mpsc, OwnedMutexGuard};
+use tokio::sync::{broadcast, mpsc, Notify, OwnedMutexGuard};
 
 use crate::config::{DnsOptions, ProxyMode, PublicNode, SkippedNode};
 use crate::core::geo;
-use crate::core::{
-    Connections, CoreEvent, CoreKind, CoreStatus, LogEntry, MihomoCore,
-};
+use crate::core::{Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore};
 use crate::daemon;
 use crate::error::{AppError, AppResult};
 use crate::install::{self, MirrorMode};
@@ -53,6 +51,7 @@ pub struct GeoDto {
     pub ready: bool,
     pub geosite: bool,
     pub mmdb: bool,
+    pub geoip: bool,
     pub files: Vec<GeoFileDto>,
     pub hint: Option<String>,
 }
@@ -156,6 +155,7 @@ pub struct ConfigSnapshot {
     pub mirror_mode_label: String,
     pub rules: Vec<String>,
     pub skipped: Vec<SkippedNode>,
+    pub geo: GeoDto,
 }
 
 #[derive(Clone, Serialize)]
@@ -185,6 +185,7 @@ pub struct WebDto {
     pub pid: u32,
     pub port: u16,
     pub url: String,
+    pub log_path: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -277,7 +278,179 @@ struct TrafficState {
 struct JobState {
     job: Job,
     cancel: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     pid: Arc<AtomicU32>,
+    process_start: Option<String>,
+    done: Arc<Notify>,
+}
+
+const RELOAD_RETRY_ATTEMPTS: usize = 3;
+
+pub(crate) async fn reload_and_restart(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+) -> AppResult<()> {
+    let mut last_conflict = None;
+    let was_running = core.is_running();
+    for attempt in 0..RELOAD_RETRY_ATTEMPTS {
+        lock_store(store).reload()?;
+        match core.restart().await {
+            Ok(()) if was_running && !core.is_running() => {
+                return Err(AppError::conflict("重载失败：核心当前未运行"));
+            }
+            Ok(()) => return Ok(()),
+            Err(error) if error.code == 409 && attempt + 1 < RELOAD_RETRY_ATTEMPTS => {
+                last_conflict = Some(error);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+    Err(last_conflict.unwrap_or_else(|| AppError::conflict("重载冲突，请稍后重试")))
+}
+
+pub(crate) fn terminate_download_tree_verified(pid: u32, expected_start: Option<&str>) {
+    crate::system_proxy::terminate_process_tree_if_matches(pid, expected_start);
+}
+
+pub(crate) fn configure_download_command(command: &mut tokio::process::Command) {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct DownloadJobHandle(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
+#[cfg(windows)]
+impl Drop for DownloadJobHandle {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        unsafe {
+            CloseHandle(self.0.as_raw_handle());
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn assign_download_job(child: &tokio::process::Child) -> Option<DownloadJobHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimitInformation {
+        basic_limit_information: BasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(
+            security_attributes: *const std::ffi::c_void,
+            name: *const u16,
+        ) -> *mut std::ffi::c_void;
+        fn SetInformationJobObject(
+            job: *mut std::ffi::c_void,
+            class: i32,
+            information: *const std::ffi::c_void,
+            length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            job: *mut std::ffi::c_void,
+            process: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let info = ExtendedLimitInformation {
+            basic_limit_information: BasicLimitInformation {
+                per_process_user_time_limit: 0,
+                per_job_user_time_limit: 0,
+                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                minimum_working_set_size: 0,
+                maximum_working_set_size: 0,
+                active_process_limit: 0,
+                affinity: 0,
+                priority_class: 0,
+                scheduling_class: 0,
+            },
+            io_info: IoCounters {
+                read_operation_count: 0,
+                write_operation_count: 0,
+                other_operation_count: 0,
+                read_transfer_count: 0,
+                write_transfer_count: 0,
+                other_transfer_count: 0,
+            },
+            process_memory_limit: 0,
+            job_memory_limit: 0,
+            peak_process_memory_used: 0,
+            peak_job_memory_used: 0,
+        };
+        let configured = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            (&info as *const ExtendedLimitInformation).cast(),
+            std::mem::size_of::<ExtendedLimitInformation>() as u32,
+        );
+        let assigned = configured != 0
+            && AssignProcessToJobObject(job, child.as_raw_handle() as *mut std::ffi::c_void) != 0;
+        if !assigned {
+            unsafe {
+                CloseHandle(job);
+            }
+            return None;
+        }
+        Some(DownloadJobHandle(OwnedHandle::from_raw_handle(job)))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -344,6 +517,12 @@ pub struct ConfigPatch {
     pub mirror_mode: Option<String>,
 }
 
+struct EnvState {
+    stamp: Option<[u8; 32]>,
+    core_dir: Option<String>,
+    mihomo_path: Option<String>,
+}
+
 pub struct ControlService {
     pub core: Arc<MihomoCore>,
     pub store: Arc<Mutex<Store>>,
@@ -352,13 +531,19 @@ pub struct ControlService {
     traffic: Mutex<TrafficState>,
     platform: Mutex<PlatformDto>,
     lan: Mutex<LanDto>,
-    core_versions: Mutex<HashMap<CoreKind, Option<String>>>,
+    core_versions: Mutex<HashMap<(CoreKind, std::path::PathBuf), Option<String>>>,
+    core_generation: AtomicU64,
     last_logs_sig: Mutex<String>,
     last_config_sig: Mutex<String>,
     node_test_lock: Arc<tokio::sync::Mutex<()>>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
     web_port: Option<u16>,
     job_seq: AtomicU64,
+    geo_prepare_started: AtomicBool,
+    env_files: Vec<std::path::PathBuf>,
+    env_state: Mutex<EnvState>,
+    env_core_dir_explicit: bool,
+    env_mihomo_path_explicit: bool,
 }
 
 impl ControlService {
@@ -368,7 +553,25 @@ impl ControlService {
         web_port: Option<u16>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
-        Arc::new(Self {
+        let env_files = paths::env_file_paths();
+        let (env_stamp, env_core_dir, env_mihomo_path) = match paths::snapshot_env_files(&env_files)
+        {
+            Some((stamp, core_dir, mihomo_path)) => (Some(stamp), core_dir, mihomo_path),
+            None => (None, None, None),
+        };
+        let env_core_dir_explicit = std::env::var("CORE_DIR")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .is_some()
+            && !paths::env_file_key_loaded("CORE_DIR");
+        let env_mihomo_path_explicit = std::env::var("MIHOMO_PATH")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .is_some()
+            && !paths::env_file_key_loaded("MIHOMO_PATH");
+        let service = Arc::new(Self {
             core,
             store,
             events,
@@ -377,13 +580,30 @@ impl ControlService {
             platform: Mutex::new(PlatformDto::default()),
             lan: Mutex::new(LanDto::default()),
             core_versions: Mutex::new(HashMap::new()),
+            core_generation: AtomicU64::new(0),
             last_logs_sig: Mutex::new(String::new()),
             last_config_sig: Mutex::new(String::new()),
             node_test_lock: Arc::new(tokio::sync::Mutex::new(())),
             action_lock: Arc::new(tokio::sync::Mutex::new(())),
             web_port,
             job_seq: AtomicU64::new(0),
-        })
+            geo_prepare_started: AtomicBool::new(false),
+            env_files,
+            env_state: Mutex::new(EnvState {
+                stamp: env_stamp,
+                core_dir: env_core_dir,
+                mihomo_path: env_mihomo_path,
+            }),
+            env_core_dir_explicit,
+            env_mihomo_path_explicit,
+        });
+        service
+    }
+
+    pub fn prepare_geo(self: &Arc<Self>) {
+        if !geo::is_ready_for(&paths::runtime_dir(), self.core.core_kind()) {
+            self.spawn_geo_prepare();
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<ServiceEvent> {
@@ -405,10 +625,95 @@ impl ControlService {
         }));
     }
 
+    pub fn sync_store_from_disk(&self) -> (bool, Option<String>) {
+        if self.core.is_transitioning() {
+            return (false, None);
+        }
+        let mut store = lock_store(&self.store);
+        if !store.needs_reload() {
+            return (false, None);
+        }
+        let warning = match store.reload() {
+            Ok(()) => store.take_warning(),
+            Err(error) => Some(format!("重新读取设置失败：{}", error.message)),
+        };
+        (true, warning)
+    }
+
+    pub fn sync_env_from_disk(&self) -> bool {
+        let Some(_action_guard) = self.action_lock.clone().try_lock_owned().ok() else {
+            return false;
+        };
+        if !env_reload_allowed(self.core.status().state, self.core.is_transitioning()) {
+            return false;
+        }
+        let Some((stamp, core_dir, mihomo_path)) = paths::snapshot_env_files(&self.env_files)
+        else {
+            return false;
+        };
+        let mut state = self
+            .env_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.stamp == Some(stamp) {
+            return false;
+        }
+        state.stamp = Some(stamp);
+        let mut changed = false;
+        if core_dir != state.core_dir {
+            if !self.env_core_dir_explicit {
+                paths::set_runtime_core_dir(core_dir.as_deref().unwrap_or(""));
+                changed = true;
+            }
+            state.core_dir = core_dir;
+        }
+        if mihomo_path != state.mihomo_path {
+            if !self.env_mihomo_path_explicit {
+                paths::set_runtime_mihomo_path(mihomo_path.as_deref());
+                changed = true;
+            }
+            state.mihomo_path = mihomo_path;
+        }
+        drop(state);
+        if changed {
+            self.invalidate_core_identity();
+        }
+        changed
+    }
+
+    fn invalidate_core_identity(&self) {
+        self.core_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut versions) = self.core_versions.lock() {
+            versions.clear();
+        }
+    }
+
+    fn core_path_for_kind(&self, kind: CoreKind) -> Option<std::path::PathBuf> {
+        if kind == self.core.core_kind() {
+            if let Ok(path) = self.core.resolve_core_path() {
+                return Some(path);
+            }
+        }
+        Self::installed_core_path(kind)
+    }
+
+    fn reload_store_if_changed(&self) {
+        let (_, warning) = self.sync_store_from_disk();
+        if let Some(warning) = warning {
+            self.announce("warning", &warning);
+        }
+        let _ = self.sync_env_from_disk();
+    }
+
     fn try_action_guard(&self) -> AppResult<OwnedMutexGuard<()>> {
-        self.action_lock.clone().try_lock_owned().map_err(|_| {
-            AppError::conflict("已有配置或订阅操作正在进行中，请稍后重试")
-        })
+        if self.core.is_transitioning() {
+            return Err(AppError::conflict("核心正在启动或停止，请稍后重试"));
+        }
+        self.reload_store_if_changed();
+        self.action_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| AppError::conflict("已有配置或订阅操作正在进行中，请稍后重试"))
     }
 
     fn emit_runtime_stopped(&self) {
@@ -418,19 +723,17 @@ impl ControlService {
     }
 
     pub async fn refresh_lan(&self) {
-        let (port, program) = {
-            let store = lock_store(&self.store);
-            let settings = store.settings();
-            (
-                settings.mixed_port,
-                Some(paths::core_dir().join(settings.core_type.file_name())),
-            )
-        };
-        let snapshot = tokio::task::spawn_blocking(move || {
-            crate::lan::detect(port, program.as_deref())
-        })
-        .await
-        .unwrap_or_default();
+        self.reload_store_if_changed();
+        let status = self.core.status();
+        let program = self
+            .core
+            .resolve_core_path()
+            .unwrap_or_else(|_| paths::core_dir().join(self.core.core_kind().file_name()));
+        let port = status.mixed_port;
+        let snapshot =
+            tokio::task::spawn_blocking(move || crate::lan::detect(port, Some(program.as_path())))
+                .await
+                .unwrap_or_default();
         {
             let mut guard = self
                 .lan
@@ -473,6 +776,31 @@ impl ControlService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         jobs.iter().map(|state| state.job.clone()).collect()
+    }
+
+    fn running_job_for(&self, target: &str) -> bool {
+        let jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        jobs.iter()
+            .any(|state| state.job.status == "running" && state.job.target == target)
+    }
+
+    fn ensure_core_config_change_allowed(&self) -> AppResult<install::InstallLock> {
+        let local_installing = {
+            let jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            jobs.iter().any(|state| {
+                state.job.status == "running" && !state.job.target.eq_ignore_ascii_case("geo")
+            })
+        };
+        if let Some(message) = core_config_change_blocked_message(local_installing, false) {
+            return Err(AppError::conflict(message));
+        }
+        install::acquire_core_install_lock().map_err(core_install_lock_error)
     }
 
     fn traffic_snapshot(&self) -> TrafficSnapshot {
@@ -524,20 +852,55 @@ impl ControlService {
             })
     }
 
+    fn geo_snapshot(&self) -> GeoDto {
+        let runtime_dir = paths::runtime_dir();
+        let status = geo::status(&runtime_dir);
+        let files = geo::FILES
+            .iter()
+            .map(|file| {
+                let path = runtime_dir.join(file);
+                let ready = match *file {
+                    geo::GEOSITE_FILE => status.geosite,
+                    geo::MMDB_FILE => status.mmdb,
+                    geo::GEOIP_FILE => status.geoip,
+                    _ => path.is_file(),
+                };
+                GeoFileDto {
+                    name: (*file).to_string(),
+                    ready,
+                    bytes: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
+                }
+            })
+            .collect();
+        GeoDto {
+            dir: runtime_dir.display().to_string(),
+            ready: crate::core::geo::is_ready_for(&runtime_dir, self.core.core_kind()),
+            geosite: status.geosite,
+            mmdb: status.mmdb,
+            geoip: status.geoip,
+            files,
+            hint: geo::install_hint_for(&runtime_dir, self.core.core_kind()),
+        }
+    }
+
     pub fn config_snapshot(&self) -> ConfigSnapshot {
+        self.reload_store_if_changed();
+        let core_status = self.core.status();
+        let kind = self.core.core_kind();
+        let geo = self.geo_snapshot();
         let store = lock_store(&self.store);
         let settings = store.settings();
         ConfigSnapshot {
             subscription_url: settings.subscription_url.clone(),
             updated_at: settings.updated_at.clone(),
-            mixed_port: settings.mixed_port,
-            proxy_mode: settings.proxy_mode.as_str().to_string(),
-            proxy_mode_label: settings.proxy_mode.label().to_string(),
+            mixed_port: core_status.mixed_port,
+            proxy_mode: core_status.proxy_mode.as_str().to_string(),
+            proxy_mode_label: core_status.proxy_mode.label().to_string(),
             refresh_minutes: settings.refresh_minutes,
             refresh_minute_options: crate::store::REFRESH_MINUTE_OPTIONS.to_vec(),
             xray_conn_minutes: settings.xray_conn_minutes,
-            core_type: settings.core_type.label().to_string(),
-            core_type_label: settings.core_type.display_name().to_string(),
+            core_type: kind.label().to_string(),
+            core_type_label: kind.display_name().to_string(),
             core_dir: paths::core_dir().display().to_string(),
             core_dir_raw: paths::core_dir_raw(),
             block_ads: settings.block_ads,
@@ -549,6 +912,7 @@ impl ControlService {
             mirror_mode_label: settings.mirror_mode.label().to_string(),
             rules: settings.rules.clone(),
             skipped: settings.skipped.clone(),
+            geo,
         }
     }
 
@@ -563,15 +927,15 @@ impl ControlService {
             .iter()
             .map(|kind| {
                 let kind = *kind;
-                let path = Self::installed_core_path(kind);
+                let path = self.core_path_for_kind(kind);
+                let version_key = path.as_ref().map(|path| (kind, path.clone()));
                 let latest = install::latest_version(kind).to_string();
-                let version = versions
-                    .get(&kind)
-                    .cloned()
-                    .flatten()
+                let version = (kind == active_kind && status.running && !status.version.is_empty())
+                    .then(|| status.version.clone())
                     .or_else(|| {
-                        (kind == active_kind && !status.version.is_empty())
-                            .then(|| status.version.clone())
+                        version_key
+                            .as_ref()
+                            .and_then(|key| versions.get(key).cloned().flatten())
                     });
                 let update_available = version
                     .as_deref()
@@ -599,6 +963,7 @@ impl ControlService {
     }
 
     pub fn status_snapshot(&self) -> StatusSnapshot {
+        self.reload_store_if_changed();
         let core_status = self.core.status();
         let kind = self.core.core_kind();
         let core_dir = paths::core_dir();
@@ -617,29 +982,13 @@ impl ControlService {
                 skipped: settings.skipped.clone(),
             }
         };
-        let runtime_dir = paths::runtime_dir();
-        let geo_status = geo::status(&runtime_dir);
-        let geo_files = geo::FILES
-            .iter()
-            .map(|file| {
-                let path = runtime_dir.join(file);
-                let ready = match *file {
-                    geo::GEOSITE_FILE => geo_status.geosite,
-                    geo::MMDB_FILE => geo_status.mmdb,
-                    _ => path.is_file(),
-                };
-                GeoFileDto {
-                    name: (*file).to_string(),
-                    ready,
-                    bytes: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
-                }
-            })
-            .collect();
-        let daemon = daemon::live_info(&paths::daemon_path()).map(|info| DaemonDto {
-            pid: info.pid,
-            log_path: info.log_path,
-        });
-        let run_mode = if daemon.is_some() && self.core.hosted_by_daemon() {
+        let daemon = daemon::live_info(&paths::daemon_path())
+            .filter(|_| self.core.hosted_by_daemon())
+            .map(|info| DaemonDto {
+                pid: info.pid,
+                log_path: info.log_path,
+            });
+        let run_mode = if daemon.is_some() {
             "daemon"
         } else if core_status.running {
             "foreground"
@@ -663,14 +1012,7 @@ impl ControlService {
             core_dir: core_dir.display().to_string(),
             core_found: core_path.is_file(),
             core_path: core_path.display().to_string(),
-            geo: GeoDto {
-                dir: runtime_dir.display().to_string(),
-                ready: geo_status.ready(),
-                geosite: geo_status.geosite,
-                mmdb: geo_status.mmdb,
-                files: geo_files,
-                hint: geo::install_hint(&runtime_dir),
-            },
+            geo: self.geo_snapshot(),
             subscription,
             run_mode: run_mode.to_string(),
             daemon,
@@ -678,6 +1020,7 @@ impl ControlService {
                 pid: std::process::id(),
                 port,
                 url: format!("http://127.0.0.1:{port}/"),
+                log_path: paths::web_log_path().display().to_string(),
             }),
             lan,
             platform,
@@ -688,6 +1031,9 @@ impl ControlService {
 
     pub async fn snapshot(&self) -> DashboardSnapshot {
         let status = self.status_snapshot();
+        if !status.core.running {
+            self.reset_traffic();
+        }
         let config = self.config_snapshot();
         let nodes = self.core.list_nodes().await;
         let connections = if self.core.is_running() {
@@ -712,15 +1058,16 @@ impl ControlService {
     }
 
     pub async fn refresh_core_versions(&self) -> Vec<CoreInfo> {
-        let mut versions: HashMap<CoreKind, Option<String>> = HashMap::new();
+        let generation = self.core_generation.load(Ordering::SeqCst);
+        let mut versions: HashMap<(CoreKind, std::path::PathBuf), Option<String>> = HashMap::new();
         for kind in CoreKind::ALL {
-            let version = match Self::installed_core_path(kind) {
-                Some(path) => crate::core::probe_version(kind, &path).await,
-                None => None,
+            let Some(path) = self.core_path_for_kind(kind) else {
+                continue;
             };
-            versions.insert(kind, version);
+            let version = crate::core::probe_version(kind, &path).await;
+            versions.insert((kind, path), version);
         }
-        {
+        if generation == self.core_generation.load(Ordering::SeqCst) {
             let mut guard = self
                 .core_versions
                 .lock()
@@ -739,9 +1086,15 @@ impl ControlService {
             loop {
                 match receiver.recv().await {
                     Ok(CoreEvent::Status(_)) => {
+                        if !service.core.is_running() {
+                            service.emit_runtime_stopped();
+                        }
                         service.send(ServiceEvent::Status(Box::new(service.status_snapshot())));
                     }
                     Ok(CoreEvent::Traffic { up, down }) => {
+                        if !service.core.is_running() {
+                            continue;
+                        }
                         service.push_traffic(up, down);
                         service.send(ServiceEvent::Traffic(service.traffic_snapshot()));
                     }
@@ -772,6 +1125,17 @@ impl ControlService {
                     }
                 }
                 was_running = running;
+                let (store_reloaded, store_warning) = service.sync_store_from_disk();
+                if let Some(warning) = store_warning {
+                    service.announce("warning", &warning);
+                }
+                let env_reloaded = service.sync_env_from_disk();
+                if (store_reloaded || env_reloaded) && service.receiver_count() > 0 {
+                    service.send(ServiceEvent::Cores(service.core_infos()));
+                }
+                if env_reloaded && service.receiver_count() > 0 {
+                    service.refresh_lan().await;
+                }
                 if service.receiver_count() == 0 {
                     continue;
                 }
@@ -821,7 +1185,9 @@ impl ControlService {
 
                 if running {
                     let connections = service.core.get_connections().await;
-                    service.send(ServiceEvent::Connections(connections));
+                    if service.core.is_running() {
+                        service.send(ServiceEvent::Connections(connections));
+                    }
                 }
 
                 nodes_tick = nodes_tick.wrapping_add(1);
@@ -888,28 +1254,122 @@ impl ControlService {
                             let nodes = core.list_nodes().await;
                             runner.send(ServiceEvent::Nodes(nodes));
                         });
+                        let minutes = {
+                            let store = lock_store(&service.store);
+                            store.settings().refresh_minutes.max(1) as u64
+                        };
+                        due = Some(tokio::time::Instant::now() + Duration::from_secs(minutes * 60));
                     }
-                    let minutes = {
-                        let store = lock_store(&service.store);
-                        store.settings().refresh_minutes.max(1) as u64
-                    };
-                    due = Some(tokio::time::Instant::now() + Duration::from_secs(minutes * 60));
                 }
             }
         });
     }
 
-    pub async fn start_core(&self) -> AppResult<Value> {
+    pub async fn handle_external_reload(&self) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
-        let runtime = paths::runtime_dir();
-        let geo_missing = !geo::is_ready(&runtime);
-        self.core.start().await?;
-        if geo_missing {
-            geo::spawn_prepare(&runtime, self.core.clone());
+        let was_running = self.core.is_running();
+        reload_and_restart(&self.core, &self.store).await?;
+        self.emit_state();
+        self.emit_nodes().await;
+        let message = if was_running {
+            "配置已从外部更新并重载核心"
+        } else {
+            "配置已从外部更新；核心当前未运行"
+        };
+        self.announce("success", message);
+        Ok(json!({ "ok": true, "message": message }))
+    }
+
+    fn spawn_geo_prepare(self: &Arc<Self>) {
+        if self
+            .geo_prepare_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
         }
-        let mut message = format!("本地代理已启动：{}", self.status_snapshot().core.proxy_address);
+        let service = self.clone();
+        let runtime = paths::runtime_dir();
+        tokio::spawn(async move {
+            match geo::ensure_downloaded(&runtime, service.core.clone()).await {
+                Ok(_) => {
+                    if let Some(warning) = service.restart_after_geo().await {
+                        service.announce("warning", &warning);
+                    }
+                    service.geo_prepare_started.store(false, Ordering::SeqCst);
+                }
+                Err(error) => {
+                    service.geo_prepare_started.store(false, Ordering::SeqCst);
+                    service.announce(
+                        "warning",
+                        &format!(
+                            "Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
+                            error.message
+                        ),
+                    );
+                }
+            }
+        });
+    }
+
+    async fn restart_after_geo(&self) -> Option<String> {
+        let _guard = match self.try_action_guard() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Some(if error.code == 409 {
+                    "Geo 数据已就绪，但核心或配置操作正在进行，未自动重启；稍后请手动重启核心"
+                        .to_string()
+                } else {
+                    format!("Geo 数据已就绪，但无法重载设置：{}", error.message)
+                });
+            }
+        };
+        let status = self.core.status();
+        if !geo_restart_needed(status.proxy_mode, status.state) {
+            return None;
+        }
+        match self.core.restart().await {
+            Ok(()) => {
+                self.announce("success", "Geo 数据已就绪，核心已重启，规则生效");
+                None
+            }
+            Err(error) => Some(format!(
+                "Geo 数据已就绪，但重启核心失败：{}；请稍后手动重启核心",
+                error.message
+            )),
+        }
+    }
+
+    pub async fn start_core(self: &Arc<Self>) -> AppResult<Value> {
+        let _guard = self.try_action_guard()?;
+        let kind = self.core.core_kind();
+        if self.running_job_for(kind.label()) {
+            return Err(AppError::conflict(
+                "当前核心正在安装或更新，请等待下载任务完成后再启动",
+            ));
+        }
+        let runtime = paths::runtime_dir();
+        let geo_missing = !geo::is_ready_for(&runtime, kind);
+        let install_guard = install::acquire_core_install_lock().map_err(|error| {
+            if error.code == 409 {
+                AppError::conflict("核心正在安装或更新，请等待下载任务完成后再启动")
+            } else {
+                error
+            }
+        })?;
+        self.core.start().await?;
+        drop(install_guard);
+        drop(_guard);
         if geo_missing {
-            message.push_str("；Geo 数据缺失，已在后台开始下载");
+            self.spawn_geo_prepare();
+        }
+        let mut message = format!(
+            "本地代理已启动：{}",
+            self.status_snapshot().core.proxy_address
+        );
+        if geo_missing {
+            message
+                .push_str("；Geo 数据缺失，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
         }
         self.emit_state();
         self.emit_nodes().await;
@@ -920,20 +1380,75 @@ impl ControlService {
     pub async fn stop_core(&self) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
         let daemon_hosted = self.core.hosted_by_daemon();
-        self.core.stop().await?;
-        self.emit_runtime_stopped();
+        let stop_result = self.core.stop().await;
+        let status = self.core.status();
+        if status.state == crate::core::CoreState::Stopped {
+            self.emit_runtime_stopped();
+        }
         self.emit_state();
         self.emit_nodes().await;
-        let message = if daemon_hosted {
-            "后台服务已停止，系统代理已还原为原设置"
+        if let Err(error) = stop_result {
+            if status.state != crate::core::CoreState::Stopped {
+                return Err(error);
+            }
+            let proxy_restored =
+                !proxy_restore_failed(&status.last_error, status.system_proxy.enabled);
+            let message = if proxy_restored {
+                format!("核心已停止，但停止过程失败：{}", error.message)
+            } else {
+                let detail = if status.last_error.is_empty() {
+                    error.message.clone()
+                } else {
+                    status.last_error.clone()
+                };
+                format!("核心已停止，但系统代理还原失败：{detail}")
+            };
+            self.announce("warning", &message);
+            return Ok(json!({
+                "ok": false,
+                "state": "stopped",
+                "proxyRestored": proxy_restored,
+                "warning": error.message,
+                "message": message,
+                "status": self.status_snapshot(),
+            }));
+        }
+        let last_error = self.core.status().last_error;
+        let proxy_restored =
+            !proxy_restore_failed(&last_error, self.core.status().system_proxy.enabled);
+        let message = if !proxy_restored {
+            let detail = if last_error.is_empty() {
+                "系统代理未能确认已还原，请手动检查系统代理设置".to_string()
+            } else {
+                last_error.clone()
+            };
+            format!("核心已停止，但系统代理还原失败：{detail}")
+        } else if daemon_hosted {
+            "后台服务已停止，系统代理已还原为原设置".to_string()
         } else {
-            "核心已停止，系统代理已还原为原设置"
+            "核心已停止，系统代理已还原为原设置".to_string()
         };
-        self.announce("success", message);
-        Ok(json!({ "ok": true, "message": message, "status": self.status_snapshot() }))
+        let warning = (!proxy_restored).then(|| {
+            if last_error.is_empty() {
+                "系统代理未能确认已还原，请手动检查系统代理设置".to_string()
+            } else {
+                last_error
+            }
+        });
+        let level = if proxy_restored { "success" } else { "warning" };
+        self.announce(level, &message);
+        Ok(json!({
+            "ok": proxy_restored,
+            "state": "stopped",
+            "proxyRestored": proxy_restored,
+            "warning": warning,
+            "message": message,
+            "status": self.status_snapshot(),
+        }))
     }
 
     pub async fn select_node(&self, name: &str) -> AppResult<Value> {
+        let _guard = self.try_action_guard()?;
         let name = name.trim();
         if name.is_empty() {
             return Err(AppError::bad_request("节点名称不能为空"));
@@ -947,6 +1462,7 @@ impl ControlService {
     }
 
     pub async fn test_node(&self, name: &str) -> AppResult<Value> {
+        self.reload_store_if_changed();
         let _guard = self.node_test_lock.lock().await;
         let result = self.core.test_node(name).await?;
         let nodes = self.emit_nodes().await;
@@ -959,6 +1475,7 @@ impl ControlService {
     }
 
     pub async fn test_all(&self) -> AppResult<Value> {
+        self.reload_store_if_changed();
         let _guard = self.node_test_lock.lock().await;
         let results = self.core.test_all().await?;
         let alive = results.iter().filter(|result| result.alive).count();
@@ -976,10 +1493,10 @@ impl ControlService {
         }))
     }
 
-    async fn apply_subscription(&self, url: String, refresh: bool) -> AppResult<Value> {
+    async fn apply_subscription(self: &Arc<Self>, url: String, refresh: bool) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
         let proxy_port = if self.core.is_running() {
-            Some(lock_store(&self.store).settings().mixed_port)
+            Some(self.core.status().mixed_port)
         } else {
             None
         };
@@ -989,18 +1506,24 @@ impl ControlService {
             store.set_subscription(&url, &result)?;
         }
         let restart_error = self.core.restart().await.err();
-        let geo_missing = !geo::is_ready(&paths::runtime_dir());
+        let geo_missing = !geo::is_ready_for(&paths::runtime_dir(), self.core.core_kind());
+        drop(_guard);
         if geo_missing {
-            geo::spawn_prepare(&paths::runtime_dir(), self.core.clone());
+            self.spawn_geo_prepare();
         }
-        let title = if refresh { "订阅已刷新" } else { "订阅已导入" };
+        let title = if refresh {
+            "订阅已刷新"
+        } else {
+            "订阅已导入"
+        };
         let mut message = format!(
             "{title}：更新 {} 个节点，跳过 {} 个",
             result.proxies.len(),
             result.skipped.len()
         );
         if geo_missing {
-            message.push_str("；Geo 数据缺失，已在后台开始下载");
+            message
+                .push_str("；Geo 数据缺失，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
         }
         let warning = restart_error.map(|error| {
             let detail = format!("订阅已保存，但重启核心失败：{}", error.message);
@@ -1009,7 +1532,14 @@ impl ControlService {
         });
         self.emit_state();
         self.emit_nodes().await;
-        self.announce(if warning.is_some() { "warning" } else { "success" }, &message);
+        self.announce(
+            if warning.is_some() {
+                "warning"
+            } else {
+                "success"
+            },
+            &message,
+        );
         Ok(json!({
             "ok": true,
             "message": message,
@@ -1020,7 +1550,7 @@ impl ControlService {
         }))
     }
 
-    pub async fn import_subscription(&self, url: &str) -> AppResult<Value> {
+    pub async fn import_subscription(self: &Arc<Self>, url: &str) -> AppResult<Value> {
         let url = url.trim();
         if url.is_empty() {
             return Err(AppError::bad_request("订阅地址不能为空"));
@@ -1028,7 +1558,8 @@ impl ControlService {
         self.apply_subscription(url.to_string(), false).await
     }
 
-    pub async fn refresh_subscription(&self) -> AppResult<Value> {
+    pub async fn refresh_subscription(self: &Arc<Self>) -> AppResult<Value> {
+        self.reload_store_if_changed();
         let saved = {
             let store = lock_store(&self.store);
             store.settings().subscription_url.clone()
@@ -1039,13 +1570,12 @@ impl ControlService {
         self.apply_subscription(saved, true).await
     }
 
-    pub async fn set_mode(&self, raw: &str) -> AppResult<Value> {
-        let mode = ProxyMode::parse(raw)?;
-        let _guard = self.try_action_guard()?;
+    async fn apply_mode(&self, mode: ProxyMode) -> AppResult<Value> {
         self.core.set_mode(mode).await?;
         let mut message = format!("代理模式已切换为 {}", mode.label());
         if mode == ProxyMode::Rule {
-            if let Some(hint) = geo::install_hint(&paths::runtime_dir()) {
+            if let Some(hint) = geo::install_hint_for(&paths::runtime_dir(), self.core.core_kind())
+            {
                 message.push_str(&format!("；{hint}"));
             }
         }
@@ -1057,6 +1587,12 @@ impl ControlService {
             "label": mode.label(),
             "message": message,
         }))
+    }
+
+    pub async fn set_mode(&self, raw: &str) -> AppResult<Value> {
+        let mode = ProxyMode::parse(raw)?;
+        let _guard = self.try_action_guard()?;
+        self.apply_mode(mode).await
     }
 
     pub async fn set_rules(&self, rules: Vec<String>) -> AppResult<Value> {
@@ -1084,12 +1620,18 @@ impl ControlService {
         if self.core.status().state != crate::core::CoreState::Stopped {
             return Err(AppError::conflict("请先停止核心，再切换核心类型"));
         }
+        let _install_lock = self.ensure_core_config_change_allowed()?;
         {
             let mut store = lock_store(&self.store);
             store.set_core_kind(kind)?;
         }
+        drop(_install_lock);
         self.core.clear_delays();
-        let expected = paths::core_dir().join(kind.file_name());
+        self.invalidate_core_identity();
+        let expected = self
+            .core
+            .resolve_core_path()
+            .unwrap_or_else(|_| paths::core_dir().join(kind.file_name()));
         let found = expected.is_file();
         let message = if found {
             format!("已切换核心类型：{}", kind.label())
@@ -1112,18 +1654,20 @@ impl ControlService {
         }))
     }
 
-    pub fn set_core_dir(&self, raw: &str) -> AppResult<Value> {
-        let _guard = self.try_action_guard()?;
+    fn apply_core_dir(&self, raw: &str) -> AppResult<Value> {
         if self.core.status().state != crate::core::CoreState::Stopped {
             return Err(AppError::conflict("请先停止核心，再修改核心目录"));
         }
+        let _install_lock = self.ensure_core_config_change_allowed()?;
         paths::save_core_dir(raw)?;
-        if let Ok(mut versions) = self.core_versions.lock() {
-            versions.clear();
-        }
+        drop(_install_lock);
+        self.invalidate_core_identity();
         let dir = paths::core_dir();
         let kind = self.core.core_kind();
-        let expected = dir.join(kind.file_name());
+        let expected = self
+            .core
+            .resolve_core_path()
+            .unwrap_or_else(|_| dir.join(kind.file_name()));
         let found = expected.is_file();
         let message = if found {
             format!("核心目录已设置：{}", dir.display())
@@ -1145,11 +1689,63 @@ impl ControlService {
         }))
     }
 
+    pub fn set_core_dir(&self, raw: &str) -> AppResult<Value> {
+        let _guard = self.try_action_guard()?;
+        self.apply_core_dir(raw)
+    }
+
     pub async fn patch_config(&self, patch: ConfigPatch) -> AppResult<Value> {
+        let _guard = self.try_action_guard()?;
+        if let Some(mode) = patch.proxy_mode.as_deref() {
+            ProxyMode::parse(mode)?;
+        }
+        if let Some(port) = patch.mixed_port {
+            Self::validate_proxy_port(port, self.web_port, self.core.status().state)?;
+        }
+        if let Some(minutes) = patch.refresh_minutes {
+            if !crate::store::REFRESH_MINUTE_OPTIONS.contains(&minutes) {
+                return Err(AppError::conflict("刷新周期仅支持 15 / 30 / 60 分钟"));
+            }
+        }
+        if let Some(minutes) = patch.xray_conn_minutes {
+            if minutes == 0 || minutes > crate::store::MAX_XRAY_CONN_MINUTES {
+                return Err(AppError::conflict(format!(
+                    "Xray 连接保留时间仅支持 1–{} 分钟",
+                    crate::store::MAX_XRAY_CONN_MINUTES
+                )));
+            }
+        }
+        if let Some(raw) = patch.core_dir.as_deref() {
+            if self.core.status().state != crate::core::CoreState::Stopped {
+                return Err(AppError::conflict("请先停止核心，再修改核心目录"));
+            }
+            if raw.contains('\n') || raw.contains('\r') {
+                return Err(AppError::bad_request("核心目录不能包含换行符"));
+            }
+        }
+        if let Some(mode) = patch.mirror_mode.as_deref() {
+            MirrorMode::from_code(mode)
+                .ok_or_else(|| AppError::conflict("CDN 模式仅支持：mixed / direct / mirror"))?;
+        }
+        if let Some(dns) = patch.dns.as_ref() {
+            crate::config::check_dns_for(self.core.core_kind(), dns)?;
+            if dns.enabled {
+                crate::config::normalize_dns_servers(&dns.domestic)?;
+                crate::config::normalize_dns_servers(&dns.foreign)?;
+            } else {
+                if !dns.domestic.iter().all(|item| item.trim().is_empty()) {
+                    crate::config::normalize_dns_servers(&dns.domestic)?;
+                }
+                if !dns.foreign.iter().all(|item| item.trim().is_empty()) {
+                    crate::config::normalize_dns_servers(&dns.foreign)?;
+                }
+            }
+        }
         let refresh_lan = patch.lan_share.is_some();
         let mut messages = Vec::new();
         if let Some(mode) = patch.proxy_mode.as_deref() {
-            let value = self.set_mode(mode).await?;
+            let mode = ProxyMode::parse(mode)?;
+            let value = self.apply_mode(mode).await?;
             if let Some(message) = value.get("message").and_then(Value::as_str) {
                 messages.push(message.to_string());
             }
@@ -1173,7 +1769,7 @@ impl ControlService {
             }
         }
         if let Some(raw) = patch.core_dir.as_deref() {
-            let value = self.set_core_dir(raw)?;
+            let value = self.apply_core_dir(raw)?;
             if let Some(message) = value.get("message").and_then(Value::as_str) {
                 messages.push(message.to_string());
             }
@@ -1208,6 +1804,7 @@ impl ControlService {
                 messages.push(message.to_string());
             }
         }
+        drop(_guard);
         if refresh_lan {
             self.refresh_lan().await;
         }
@@ -1215,7 +1812,31 @@ impl ControlService {
         Ok(json!({ "ok": true, "messages": messages, "config": self.config_snapshot() }))
     }
 
+    pub fn validate_proxy_port(
+        port: u16,
+        web_port: Option<u16>,
+        state: CoreState,
+    ) -> AppResult<()> {
+        crate::config::validate_port(port as u32, "监听端口")?;
+        if state != CoreState::Stopped {
+            return Err(AppError::conflict("请先停止核心，再修改监听端口"));
+        }
+        if Some(port) == web_port {
+            return Err(AppError::conflict(format!(
+                "监听端口 {port} 与 Web 端口相同，请使用其他端口"
+            )));
+        }
+        if port == paths::default_controller_port() {
+            return Err(AppError::conflict(format!(
+                "监听端口 {port} 与核心控制端口相同，请使用其他端口"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn set_mixed_port(&self, port: u16) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        Self::validate_proxy_port(port, self.web_port, self.core.status().state)?;
         {
             let mut store = lock_store(&self.store);
             store.set_mixed_port(port)?;
@@ -1227,6 +1848,7 @@ impl ControlService {
     }
 
     pub fn set_refresh_minutes(&self, minutes: u32) -> AppResult<Value> {
+        self.reload_store_if_changed();
         {
             let mut store = lock_store(&self.store);
             store.set_refresh_minutes(minutes)?;
@@ -1241,6 +1863,7 @@ impl ControlService {
     }
 
     pub fn set_xray_conn_minutes(&self, minutes: u32) -> AppResult<Value> {
+        self.reload_store_if_changed();
         {
             let mut store = lock_store(&self.store);
             store.set_xray_conn_minutes(minutes)?;
@@ -1252,6 +1875,7 @@ impl ControlService {
     }
 
     pub fn set_lan_share(&self, enabled: bool) -> AppResult<Value> {
+        self.reload_store_if_changed();
         {
             let mut store = lock_store(&self.store);
             store.set_lan_share(enabled)?;
@@ -1267,6 +1891,7 @@ impl ControlService {
     }
 
     pub fn set_block_ads(&self, enabled: bool) -> AppResult<Value> {
+        self.reload_store_if_changed();
         {
             let mut store = lock_store(&self.store);
             store.set_block_ads(enabled)?;
@@ -1282,6 +1907,7 @@ impl ControlService {
     }
 
     pub fn set_ipv6(&self, enabled: bool) -> AppResult<Value> {
+        self.reload_store_if_changed();
         {
             let mut store = lock_store(&self.store);
             store.set_ipv6(enabled)?;
@@ -1297,6 +1923,7 @@ impl ControlService {
     }
 
     pub fn set_dns(&self, dns: DnsOptions) -> AppResult<Value> {
+        self.reload_store_if_changed();
         crate::config::check_dns_for(self.core.core_kind(), &dns)?;
         let normalized = {
             let mut store = lock_store(&self.store);
@@ -1323,13 +1950,11 @@ impl ControlService {
     }
 
     pub fn add_mirror(&self, url: &str) -> AppResult<Value> {
-        let mut mirrors = {
-            let store = lock_store(&self.store);
-            store.settings().mirrors.clone()
-        };
-        mirrors.push(url.trim().to_string());
+        self.reload_store_if_changed();
         let saved = {
             let mut store = lock_store(&self.store);
+            let mut mirrors = store.settings().mirrors.clone();
+            mirrors.push(url.trim().to_string());
             store.set_mirrors(&mirrors)?
         };
         let message = format!("已追加 CDN 镜像，当前共 {} 条", saved.len());
@@ -1339,19 +1964,16 @@ impl ControlService {
     }
 
     pub fn remove_mirror(&self, target: &str) -> AppResult<Value> {
-        let mut mirrors = {
-            let store = lock_store(&self.store);
-            store.settings().mirrors.clone()
-        };
-        let Some(index) = Self::resolve_mirror_index(&mirrors, target) else {
-            return Err(AppError::conflict(format!(
-                "未找到 CDN 镜像：{target}"
-            )));
-        };
-        let removed = mirrors.remove(index);
-        let saved = {
+        self.reload_store_if_changed();
+        let (removed, saved) = {
             let mut store = lock_store(&self.store);
-            store.set_mirrors(&mirrors)?
+            let mut mirrors = store.settings().mirrors.clone();
+            let Some(index) = Self::resolve_mirror_index(&mirrors, target) else {
+                return Err(AppError::conflict(format!("未找到 CDN 镜像：{target}")));
+            };
+            let removed = mirrors.remove(index);
+            let saved = store.set_mirrors(&mirrors)?;
+            (removed, saved)
         };
         let message = format!("已删除 CDN 镜像：{removed}");
         self.emit_state();
@@ -1360,9 +1982,9 @@ impl ControlService {
     }
 
     pub fn set_mirror_mode(&self, raw: &str) -> AppResult<Value> {
-        let mode = MirrorMode::from_code(raw).ok_or_else(|| {
-            AppError::conflict("CDN 模式仅支持：mixed / direct / mirror")
-        })?;
+        self.reload_store_if_changed();
+        let mode = MirrorMode::from_code(raw)
+            .ok_or_else(|| AppError::conflict("CDN 模式仅支持：mixed / direct / mirror"))?;
         {
             let mut store = lock_store(&self.store);
             store.set_mirror_mode(mode)?;
@@ -1379,6 +2001,7 @@ impl ControlService {
     }
 
     pub async fn probe_mirrors(&self) -> AppResult<Value> {
+        self.reload_store_if_changed();
         let mirrors = {
             let store = lock_store(&self.store);
             store.settings().mirrors.clone()
@@ -1404,9 +2027,59 @@ impl ControlService {
     }
 
     pub async fn check_updates(&self) -> AppResult<Value> {
-        let cores = self.refresh_core_versions().await;
-        self.announce("success", "版本检查完成");
-        Ok(json!({ "ok": true, "cores": cores, "message": "版本检查完成" }))
+        let generation = self.core_generation.load(Ordering::SeqCst);
+        let mut versions: HashMap<(CoreKind, std::path::PathBuf), Option<String>> = HashMap::new();
+        let mut errors: Vec<String> = Vec::new();
+        for kind in CoreKind::ALL {
+            let path = self.core_path_for_kind(kind);
+            let version = match path.as_ref() {
+                Some(path) => match crate::core::probe_version(kind, path).await {
+                    Some(version) => Some(version),
+                    None => {
+                        errors.push(format!("{} 版本探测失败", kind.display_name()));
+                        None
+                    }
+                },
+                None => None,
+            };
+            if let Some(path) = path {
+                versions.insert((kind, path), version);
+            }
+        }
+        if generation == self.core_generation.load(Ordering::SeqCst) {
+            let mut guard = self
+                .core_versions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = versions;
+        }
+        let cores = self.core_infos();
+        self.send(ServiceEvent::Cores(cores.clone()));
+        let message = if errors.is_empty() {
+            "本地核心版本检查完成".to_string()
+        } else {
+            format!("本地核心版本检查部分失败：{}", errors.join("；"))
+        };
+        let error = if errors.is_empty() {
+            serde_json::Value::Null
+        } else {
+            json!({ "message": message })
+        };
+        self.announce(
+            if errors.is_empty() {
+                "success"
+            } else {
+                "warning"
+            },
+            &message,
+        );
+        Ok(json!({
+            "ok": errors.is_empty(),
+            "error": error,
+            "cores": cores,
+            "errors": errors,
+            "message": message
+        }))
     }
 
     async fn run_download_job(
@@ -1418,23 +2091,27 @@ impl ControlService {
         mirror_env: String,
         mirror_mode: String,
         cancel: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
         pid_handle: Arc<AtomicU32>,
+        install_lock: Option<install::InstallLock>,
     ) {
         let mut command = tokio::process::Command::new(exe);
         command
             .args(&args)
+            .env("CORE_DIR", paths::effective_core_dir_env())
+            .env(
+                "MIHOMO_PATH",
+                paths::effective_mihomo_path_env().unwrap_or_default(),
+            )
             .env("CORE_MIRROR", &mirror_env)
             .env("CORE_MIRROR_MODE", &mirror_mode)
-            .env("VPN_CC_PROGRESS", "1")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            .env("VPN_CC_PROGRESS", "1");
+        if let Some(lock) = install_lock.as_ref() {
+            for (key, value) in lock.child_env() {
+                command.env(key, value);
+            }
         }
+        configure_download_command(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -1450,9 +2127,32 @@ impl ControlService {
             }
         };
         let pid = child.id().unwrap_or(0);
+        let process_start = daemon::process_start_key(pid);
+        #[cfg(windows)]
+        let download_job = assign_download_job(&child);
+        #[cfg(windows)]
+        if download_job.is_none() {
+            let reason = "无法创建 Windows 下载进程组，已终止下载进程".to_string();
+            terminate_download_tree_verified(pid, process_start.as_deref());
+            self.finish_job(
+                &id,
+                "error",
+                format!("{} 下载失败", target.label()),
+                Some(reason.clone()),
+            );
+            self.announce("error", &format!("{} 下载失败：{reason}", target.label()));
+            return;
+        }
+        #[cfg(windows)]
+        let _download_job = download_job;
         pid_handle.store(pid, Ordering::SeqCst);
-        if cancel.load(Ordering::SeqCst) && pid != 0 {
-            crate::system_proxy::terminate_process(pid);
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(state) = jobs.iter_mut().find(|state| state.job.id == id) {
+                state.process_start = process_start.clone();
+            }
+        }
+        if cancel.load(Ordering::SeqCst) {
+            terminate_download_tree_verified(pid, process_start.as_deref());
         }
         let (sender, mut receiver) = mpsc::unbounded_channel::<String>();
         let mut pumps = Vec::new();
@@ -1465,72 +2165,92 @@ impl ControlService {
         drop(sender);
         let mut last_line = String::new();
         let mut last_progress: (Option<u8>, Option<String>, String) = (None, None, String::new());
-        while let Some(text) = receiver.recv().await {
-            let (percent, speed, segment) = parse_progress_chunk(&text);
-            if !segment.is_empty() {
-                last_line = segment.clone();
-            }
-            let changed = percent != last_progress.0
-                || speed != last_progress.1
-                || (!segment.is_empty() && segment != last_progress.2);
-            if changed {
-                last_progress = (percent, speed.clone(), segment.clone());
-                self.update_job_progress(
-                    &id,
-                    percent,
-                    speed,
-                    if segment.is_empty() {
-                        None
-                    } else {
-                        Some(segment)
-                    },
-                );
+        let mut status_result: Option<std::io::Result<std::process::ExitStatus>> = None;
+        {
+            let wait = child.wait();
+            tokio::pin!(wait);
+            let mut channel_open = true;
+            while status_result.is_none() {
+                tokio::select! {
+                    message = receiver.recv(), if channel_open => {
+                        match message {
+                            Some(text) => {
+                                self.apply_progress_text(&id, &text, &mut last_line, &mut last_progress);
+                            }
+                            None => channel_open = false,
+                        }
+                    }
+                    result = &mut wait => {
+                        status_result = Some(result);
+                    }
+                }
             }
         }
-        let status = child.wait().await;
-        for pump in pumps {
-            let _ = pump.await;
-        }
+        exited.store(true, Ordering::SeqCst);
         pid_handle.store(0, Ordering::SeqCst);
-        let cancelled = cancel.load(Ordering::SeqCst);
+        #[cfg(windows)]
+        drop(_download_job);
+        #[cfg(not(windows))]
+        terminate_download_tree_verified(pid, process_start.as_deref());
+        let _ = tokio::time::timeout(Duration::from_millis(800), async {
+            while let Some(text) = receiver.recv().await {
+                self.apply_progress_text(&id, &text, &mut last_line, &mut last_progress);
+            }
+        })
+        .await;
+        for pump in pumps {
+            pump.abort();
+        }
+        let status = match status_result {
+            Some(result) => result,
+            None => child.wait().await,
+        };
         let label = target.label();
-        if cancelled {
-            self.finish_job(&id, "cancelled", format!("已取消：{label}"), None);
-            self.announce("info", &format!("已取消下载：{label}"));
-        } else {
-            match status {
-                Ok(status) if status.success() => {
-                    let message = match target {
-                        DownloadTarget::Core(_) => format!("{label} 安装完成"),
-                        DownloadTarget::Geo => "Geo 数据下载完成".to_string(),
-                    };
-                    self.finish_job(&id, "done", message.clone(), None);
-                    self.announce("success", &message);
+        match status {
+            Ok(status) if status.success() => {
+                let message = match target {
+                    DownloadTarget::Core(_) => format!("{label} 安装完成"),
+                    DownloadTarget::Geo => "Geo 数据下载完成".to_string(),
+                };
+                if matches!(target, DownloadTarget::Geo) {
+                    if let Some(warning) = self.restart_after_geo().await {
+                        self.announce("warning", &warning);
+                    }
                 }
-                Ok(status) => {
-                    let detail = if last_line.is_empty() {
-                        format!("子命令退出码 {}", status.code().unwrap_or(-1))
-                    } else {
-                        truncate_text(&last_line, 200)
-                    };
-                    self.finish_job(
-                        &id,
-                        "error",
-                        format!("{label} 下载失败"),
-                        Some(detail.clone()),
-                    );
-                    self.announce("error", &format!("{label} 下载失败：{detail}"));
-                }
-                Err(error) => {
-                    let detail = format!("等待下载进程失败：{error}");
-                    self.finish_job(
-                        &id,
-                        "error",
-                        format!("{label} 下载失败"),
-                        Some(detail.clone()),
-                    );
-                    self.announce("error", &format!("{label} 下载失败：{detail}"));
-                }
+                self.finish_job(&id, "done", message.clone(), None);
+                self.announce("success", &message);
+            }
+            _ if cancellation_wins(
+                status.as_ref().is_ok_and(|status| status.success()),
+                cancel.load(Ordering::SeqCst),
+            ) =>
+            {
+                self.finish_job(&id, "cancelled", format!("已取消：{label}"), None);
+                self.announce("info", &format!("已取消下载：{label}"));
+            }
+            Ok(status) => {
+                let detail = if last_line.is_empty() {
+                    format!("子命令退出码 {}", status.code().unwrap_or(-1))
+                } else {
+                    truncate_text(&last_line, 200)
+                };
+                self.finish_job(
+                    &id,
+                    "error",
+                    format!("{label} 下载失败"),
+                    Some(detail.clone()),
+                );
+                self.announce("error", &format!("{label} 下载失败：{detail}"));
+            }
+            Err(error) => {
+                let detail = format!("等待下载进程失败：{error}");
+                self.finish_job(
+                    &id,
+                    "error",
+                    format!("{label} 下载失败"),
+                    Some(detail.clone()),
+                );
+                self.announce("error", &format!("{label} 下载失败：{detail}"));
             }
         }
         self.emit_state();
@@ -1538,6 +2258,35 @@ impl ControlService {
             self.refresh_core_versions().await;
         }
         self.emit_nodes().await;
+    }
+
+    fn apply_progress_text(
+        &self,
+        id: &str,
+        text: &str,
+        last_line: &mut String,
+        last_progress: &mut (Option<u8>, Option<String>, String),
+    ) {
+        let (percent, speed, segment) = parse_progress_chunk(text);
+        if !segment.is_empty() {
+            *last_line = segment.clone();
+        }
+        let changed = percent != last_progress.0
+            || speed != last_progress.1
+            || (!segment.is_empty() && segment != last_progress.2);
+        if changed {
+            *last_progress = (percent, speed.clone(), segment.clone());
+            self.update_job_progress(
+                id,
+                percent,
+                speed,
+                if segment.is_empty() {
+                    None
+                } else {
+                    Some(segment)
+                },
+            );
+        }
     }
 
     fn update_job_progress(
@@ -1552,57 +2301,101 @@ impl ControlService {
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            jobs.iter_mut().find(|state| state.job.id == id).and_then(|state| {
-                if state.job.status != "running" {
-                    return None;
-                }
-                if percent.is_some() {
-                    state.job.percent = percent;
-                }
-                if speed.is_some() {
-                    state.job.speed = speed;
-                }
-                if let Some(message) = message {
-                    state.job.message = truncate_text(&message, 200);
-                }
-                Some(state.job.clone())
-            })
+            jobs.iter_mut()
+                .find(|state| state.job.id == id)
+                .and_then(|state| {
+                    if state.job.status != "running" {
+                        return None;
+                    }
+                    if percent.is_some() {
+                        state.job.percent = percent;
+                    }
+                    if speed.is_some() {
+                        state.job.speed = speed;
+                    }
+                    if let Some(message) = message {
+                        state.job.message = truncate_text(&message, 200);
+                    }
+                    Some(state.job.clone())
+                })
         };
         if let Some(job) = updated {
             self.send(ServiceEvent::Job(job));
         }
     }
 
-    fn finish_job(
-        &self,
-        id: &str,
-        status: &str,
-        message: String,
-        error: Option<String>,
-    ) {
+    fn finish_job(&self, id: &str, status: &str, message: String, error: Option<String>) {
         let updated = {
             let mut jobs = self
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            jobs.iter_mut().find(|state| state.job.id == id).map(|state| {
-                state.job.status = status.to_string();
-                state.job.message = message;
-                state.job.error = error;
-                state.job.finished_at = Some(crate::store::now_iso());
-                if status == "error" {
-                    state.job.speed = None;
-                }
-                state.job.clone()
-            })
+            jobs.iter_mut()
+                .find(|state| state.job.id == id)
+                .map(|state| {
+                    state.job.status = status.to_string();
+                    state.job.message = message;
+                    state.job.error = error;
+                    state.job.finished_at = Some(crate::store::now_iso());
+                    if status == "error" {
+                        state.job.speed = None;
+                    }
+                    state.job.clone()
+                })
         };
         if let Some(job) = updated {
             self.send(ServiceEvent::Job(job));
         }
     }
 
+    pub async fn cancel_and_wait_download_jobs(&self) {
+        let pending: Vec<(String, u32, Option<String>, Arc<Notify>)> = {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            jobs.iter_mut()
+                .filter(|state| state.job.status == "running")
+                .map(|state| {
+                    state.cancel.store(true, Ordering::SeqCst);
+                    (
+                        state.job.id.clone(),
+                        state.pid.load(Ordering::SeqCst),
+                        state.process_start.clone(),
+                        state.done.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (_, pid, process_start, _) in &pending {
+            if *pid != 0 {
+                terminate_download_tree_verified(*pid, process_start.as_deref());
+            }
+        }
+        for (id, _, _, done) in pending {
+            let notified = done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let running = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|state| state.job.id == id && state.job.status == "running");
+            if !running {
+                continue;
+            }
+            if tokio::time::timeout(Duration::from_secs(6), notified)
+                .await
+                .is_err()
+            {
+                eprintln!("[vpn-cc] 等待下载任务 {id} 退出超时");
+            }
+        }
+    }
+
     pub fn cancel_job(&self, id: &str) -> AppResult<Job> {
-        let (job, cancel, pid) = {
+        let (job, cancel, pid, process_start) = {
             let mut jobs = self
                 .jobs
                 .lock()
@@ -1614,20 +2407,68 @@ impl ControlService {
             if state.job.status != "running" {
                 return Err(AppError::conflict("任务已结束，无法取消"));
             }
+            if state.exited.load(Ordering::SeqCst) {
+                return Err(AppError::conflict("下载进程已结束，任务正在结案"));
+            }
             state.cancel.store(true, Ordering::SeqCst);
             (
                 state.job.clone(),
                 state.cancel.clone(),
                 state.pid.load(Ordering::SeqCst),
+                state.process_start.clone(),
             )
         };
         if pid != 0 {
-            crate::system_proxy::terminate_process(pid);
+            if let Some(expected) = process_start {
+                terminate_download_tree_verified(pid, Some(&expected));
+            }
         }
         let _ = cancel;
         self.announce("info", &format!("正在取消下载：{}", job.label));
         Ok(job)
     }
+}
+
+fn core_install_job_lock_error(error: AppError) -> AppError {
+    if error.code == 409 {
+        AppError::conflict("核心正在安装或更新，请等待当前安装任务完成")
+    } else {
+        error
+    }
+}
+
+fn core_install_lock_error(error: AppError) -> AppError {
+    if error.code == 409 {
+        AppError::conflict("核心正在安装或更新，请等待下载任务完成后再修改核心类型或目录")
+    } else {
+        error
+    }
+}
+
+fn core_config_change_blocked_message(
+    local_installing: bool,
+    external_installing: bool,
+) -> Option<&'static str> {
+    (local_installing || external_installing)
+        .then(|| "核心正在安装或更新，请等待下载任务完成后再修改核心类型或目录")
+}
+
+fn cancellation_wins(success: bool, cancelled: bool) -> bool {
+    !success && cancelled
+}
+
+fn env_reload_allowed(state: crate::core::CoreState, transitioning: bool) -> bool {
+    !transitioning && state == crate::core::CoreState::Stopped
+}
+
+fn proxy_restore_failed(last_error: &str, proxy_enabled: bool) -> bool {
+    proxy_enabled
+        || last_error.contains("系统代理还原失败")
+        || last_error.contains("系统代理未能确认已还原")
+}
+
+fn geo_restart_needed(mode: ProxyMode, state: crate::core::CoreState) -> bool {
+    mode == ProxyMode::Rule && state == crate::core::CoreState::Running
 }
 
 fn truncate_text(text: &str, limit: usize) -> String {
@@ -1695,31 +2536,36 @@ fn parse_progress_chunk(text: &str) -> (Option<u8>, Option<String>, String) {
 }
 
 impl ControlService {
-    pub fn start_download_job(
-        self: &Arc<Self>,
-        target: &str,
-        force: bool,
-    ) -> AppResult<Job> {
+    pub fn start_download_job(self: &Arc<Self>, target: &str, force: bool) -> AppResult<Job> {
+        let _guard = self.try_action_guard()?;
         let download_target = DownloadTarget::parse(target)?;
         if let DownloadTarget::Core(kind) = download_target {
             if self.core.core_kind() == kind {
                 let status = self.core.status();
-                if status.running || status.busy || status.state != crate::core::CoreState::Stopped {
+                if status.running || status.busy || status.state != crate::core::CoreState::Stopped
+                {
                     return Err(AppError::conflict(
                         "请先停止当前核心，再安装、更新或重装该核心",
                     ));
                 }
             }
         }
-        {
+        let local_job_running = {
             let jobs = self
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if jobs.iter().any(|state| state.job.status == "running") {
-                return Err(AppError::conflict("已有下载任务进行中"));
-            }
+            jobs.iter().any(|state| state.job.status == "running")
+        };
+        if local_job_running {
+            return Err(AppError::conflict("已有下载任务进行中"));
         }
+        let install_lock = match download_target {
+            DownloadTarget::Core(_) => {
+                Some(install::acquire_core_install_lock().map_err(core_install_job_lock_error)?)
+            }
+            DownloadTarget::Geo => None,
+        };
         let exe = std::env::current_exe()
             .map_err(|error| AppError::internal(format!("无法解析当前可执行文件：{error}")))?;
         let args = download_target.args(force);
@@ -1751,12 +2597,17 @@ impl ControlService {
             finished_at: None,
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let pid = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(Notify::new());
         {
             let mut jobs = self
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if jobs.iter().any(|state| state.job.status == "running") {
+                return Err(AppError::conflict("已有下载任务进行中"));
+            }
             if jobs.len() >= 20 {
                 if let Some(index) = jobs.iter().position(|state| state.job.status != "running") {
                     jobs.remove(index);
@@ -1765,11 +2616,15 @@ impl ControlService {
             jobs.push(JobState {
                 job: job.clone(),
                 cancel: cancel.clone(),
+                exited: exited.clone(),
                 pid: pid.clone(),
+                process_start: None,
+                done: done.clone(),
             });
         }
         self.send(ServiceEvent::Job(job.clone()));
         let service = self.clone();
+        let job_done = done.clone();
         tokio::spawn(async move {
             service
                 .run_download_job(
@@ -1780,9 +2635,12 @@ impl ControlService {
                     mirror_env,
                     mirror_mode,
                     cancel,
+                    exited,
                     pid,
+                    install_lock,
                 )
                 .await;
+            job_done.notify_one();
         });
         Ok(job)
     }
@@ -1791,6 +2649,114 @@ impl ControlService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_port_validation_rejects_reserved_and_duplicate_ports() {
+        assert!(
+            ControlService::validate_proxy_port(18080, Some(18081), CoreState::Stopped).is_ok()
+        );
+        let error = ControlService::validate_proxy_port(18081, Some(18081), CoreState::Stopped)
+            .expect_err("Web 端口冲突");
+        assert_eq!(error.code, 409);
+        assert!(error.message.contains("Web 端口"));
+        let error = ControlService::validate_proxy_port(
+            paths::default_controller_port(),
+            Some(18081),
+            CoreState::Stopped,
+        )
+        .expect_err("控制端口冲突");
+        assert_eq!(error.code, 409);
+        assert!(error.message.contains("控制端口"));
+        assert!(
+            ControlService::validate_proxy_port(18080, Some(18081), CoreState::Running).is_err()
+        );
+        assert!(ControlService::validate_proxy_port(0, Some(18081), CoreState::Stopped).is_err());
+    }
+
+    #[test]
+    fn core_install_job_lock_conflicts_are_actionable() {
+        let error = core_install_job_lock_error(AppError::conflict("锁已被占用"));
+        assert_eq!(error.code, 409);
+        assert!(error.message.contains("等待当前安装任务完成"));
+
+        let error = core_install_job_lock_error(AppError::internal("锁文件写入失败"));
+        assert_eq!(error.code, 500);
+        assert_eq!(error.message, "锁文件写入失败");
+    }
+
+    #[test]
+    fn core_install_lock_errors_keep_conflict_semantics() {
+        let error = core_install_lock_error(AppError::conflict("锁已被占用"));
+        assert_eq!(error.code, 409);
+        assert!(error.message.contains("正在安装或更新"));
+
+        let error = core_install_lock_error(AppError::internal("锁文件写入失败"));
+        assert_eq!(error.code, 500);
+        assert_eq!(error.message, "锁文件写入失败");
+    }
+
+    #[test]
+    fn core_config_changes_are_blocked_by_local_or_external_installs() {
+        assert!(core_config_change_blocked_message(true, false).is_some());
+        assert!(core_config_change_blocked_message(false, true).is_some());
+        assert!(core_config_change_blocked_message(false, false).is_none());
+    }
+
+    #[test]
+    fn env_reload_requires_stopped_non_transitioning_core() {
+        use crate::core::CoreState;
+
+        assert!(env_reload_allowed(CoreState::Stopped, false));
+        assert!(!env_reload_allowed(CoreState::Running, false));
+        assert!(!env_reload_allowed(CoreState::Starting, false));
+        assert!(!env_reload_allowed(CoreState::Stopping, false));
+        assert!(!env_reload_allowed(CoreState::Stopped, true));
+    }
+
+    #[test]
+    fn successful_download_is_not_overridden_by_late_cancel() {
+        assert!(!cancellation_wins(true, true));
+        assert!(cancellation_wins(false, true));
+        assert!(!cancellation_wins(false, false));
+    }
+
+    #[test]
+    fn proxy_restore_failure_is_distinct_from_stopped_core() {
+        assert!(proxy_restore_failed("系统代理还原失败：拒绝访问", false));
+        assert!(proxy_restore_failed("", true));
+        assert!(!proxy_restore_failed("核心已停止", false));
+    }
+
+    #[test]
+    fn geo_dto_exposes_geoip_status_and_file() {
+        let dto = GeoDto {
+            dir: "/runtime".to_string(),
+            ready: false,
+            geosite: true,
+            mmdb: true,
+            geoip: false,
+            files: vec![GeoFileDto {
+                name: geo::GEOIP_FILE.to_string(),
+                ready: false,
+                bytes: 0,
+            }],
+            hint: Some("缺少 geoip.dat".to_string()),
+        };
+        let value = serde_json::to_value(dto).expect("序列化 Geo 状态");
+        assert_eq!(value["geoip"], false);
+        assert_eq!(value["files"][0]["name"], geo::GEOIP_FILE);
+        assert_eq!(value["files"][0]["ready"], false);
+    }
+
+    #[test]
+    fn geo_auto_restart_requires_running_rule_core() {
+        use crate::core::CoreState;
+
+        assert!(geo_restart_needed(ProxyMode::Rule, CoreState::Running));
+        assert!(!geo_restart_needed(ProxyMode::Rule, CoreState::Stopped));
+        assert!(!geo_restart_needed(ProxyMode::Global, CoreState::Running));
+        assert!(!geo_restart_needed(ProxyMode::Rule, CoreState::Starting));
+    }
 
     #[test]
     fn parses_download_progress_chunks() {

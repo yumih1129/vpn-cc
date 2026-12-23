@@ -683,10 +683,12 @@ fn renders_connections_columns_and_process_width() {
             upload: 1000,
             download: 2000,
             start: "2026-12-19T02:07:42".to_string(),
+            active: true,
         }],
         upload_total: 1000,
         download_total: 2000,
         bytes_known: true,
+        connection_history: false,
     };
     app.view = View::Connections;
     let terminal = render_sized(&mut app, 200, 32);
@@ -3276,5 +3278,92 @@ fn lan_share_block_layout_and_toggle() {
         !toast_message.contains("监听"),
         "关闭提示不应包含监听地址：{toast_message}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn action_lock_rejection_does_not_advance_background_generation() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-action-generation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("创建测试运行时");
+    let lock = app.action_lock.clone();
+    let guard = runtime.block_on(lock.lock());
+    let generation = app.background_generation();
+    assert!(matches!(
+        app.execute(AppCommand::SetRefreshMinutes(60)),
+        Ok(vpn_cc::app::CommandOutcome::Done)
+    ));
+    assert_eq!(app.background_generation(), generation);
+    drop(guard);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn start_core_is_rejected_while_current_core_install_is_running() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-start-install-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let kind = core.core_kind();
+    let mut app = App::new(core, store);
+    app.install_task = Some(vpn_cc::app::InstallTask {
+        target: vpn_cc::app::InstallTarget::Core(kind),
+        percent: Some(42),
+        speed: Some("1.0 MB/s".to_string()),
+    });
+    assert!(matches!(
+        app.execute(AppCommand::StartCore),
+        Ok(vpn_cc::app::CommandOutcome::Done)
+    ));
+    assert!(app.toast.as_ref().is_some_and(
+        |toast| toast.level == ToastLevel::Error && toast.message.contains("安装或更新")
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tui_proxy_port_rejects_web_and_controller_ports() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-tui-port-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    for port in [paths::default_web_port(), paths::default_controller_port()] {
+        assert!(matches!(
+            app.execute(AppCommand::SetProxyPort(port)),
+            Ok(vpn_cc::app::CommandOutcome::Done)
+        ));
+        assert!(app.toast.as_ref().is_some_and(|toast| {
+            toast.level == ToastLevel::Error
+                && (toast.message.contains("Web 端口") || toast.message.contains("控制端口"))
+        }));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

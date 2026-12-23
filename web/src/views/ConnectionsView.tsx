@@ -16,20 +16,26 @@ import type { ViewProps } from './types'
 export function ConnectionsView({ data, refresh }: ViewProps) {
   const { connections, status } = data
   const rows = connections.connections
+  const history =
+    connections.connectionHistory === true ||
+    (status.core.running && status.kind === 'xray' && !connections.bytesKnown)
+  const connectionLabel = history ? '访问日志记录' : '活动连接'
   return (
     <div className="space-y-6">
       <div className="grid gap-5 sm:grid-cols-3">
         <Card>
           <CardHeader className="pb-2">
             <CardDescription className="flex items-center gap-2">
-              <Cable className="h-4 w-4" /> 活动连接
+              <Cable className="h-4 w-4" /> {connectionLabel}
             </CardDescription>
             <CardTitle className="text-2xl">{rows.length}</CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
-            {status.core.running
-              ? '每秒自动刷新'
-              : '核心未运行，当前无活动连接'}
+            {history
+              ? 'Xray 访问日志历史，不代表当前仍活跃的连接'
+              : status.core.running
+                ? '每秒自动刷新'
+                : '核心未运行，当前无活动连接'}
           </CardContent>
         </Card>
         <Card>
@@ -42,7 +48,11 @@ export function ConnectionsView({ data, refresh }: ViewProps) {
             </CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
-            {connections.bytesKnown ? '来自核心统计数据' : '当前核心不提供单连接流量'}
+            {history
+              ? '访问日志中的历史流量，不是单连接实时统计'
+              : connections.bytesKnown
+                ? '来自核心统计数据'
+                : '当前核心不提供单连接流量'}
           </CardContent>
         </Card>
         <Card>
@@ -53,7 +63,7 @@ export function ConnectionsView({ data, refresh }: ViewProps) {
             <CardTitle className="text-2xl">{formatBytes(connections.uploadTotal)}</CardTitle>
           </CardHeader>
           <CardContent className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>实时推送自核心事件流</span>
+            <span>{history ? '来自 Xray 访问日志历史' : '实时推送自核心事件流'}</span>
             <Button variant="ghost" size="sm" onClick={() => void refresh()}>
               <RefreshCw className="h-3.5 w-3.5" /> 刷新
             </Button>
@@ -63,8 +73,10 @@ export function ConnectionsView({ data, refresh }: ViewProps) {
 
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">连接监控</CardTitle>
-          <CardDescription>目标、进程、代理链路与流量</CardDescription>
+          <CardTitle className="text-base">{history ? '访问日志历史' : '连接监控'}</CardTitle>
+          <CardDescription>
+            {history ? 'Xray 日志中的历史访问记录，不代表连接仍活跃' : '目标、进程、代理链路与流量'}
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
@@ -84,7 +96,11 @@ export function ConnectionsView({ data, refresh }: ViewProps) {
                 {rows.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={7} className="h-32 text-center text-muted-foreground">
-                      {status.core.running ? '当前无活动连接' : '核心未运行，启动核心后显示活动连接'}
+                      {history
+                        ? '当前没有 Xray 访问日志记录'
+                        : status.core.running
+                          ? '当前无活动连接'
+                          : '核心未运行，启动核心后显示活动连接'}
                     </TableCell>
                   </TableRow>
                 ) : (

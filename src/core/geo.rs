@@ -1,18 +1,18 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Mutex;
 
-use crate::config::ProxyMode;
+use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
 use crate::install::{mirror_label, mirror_prefixes, usable_lines, DownloadProgress};
-use crate::store::lock_store;
 
-use super::{CoreState, MihomoCore};
+use super::MihomoCore;
 
 pub const GEOSITE_FILE: &str = "GeoSite.dat";
 pub const MMDB_FILE: &str = "Country.mmdb";
@@ -36,13 +36,205 @@ const MIN_GEO_BYTES: u64 = 1024 * 1024;
 const MAX_GEO_BYTES: u64 = 100 * 1024 * 1024;
 const MMDB_TAIL_SCAN: u64 = 512 * 1024;
 const MMDB_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
+const GEO_LOCK_STALE_AGE: Duration = Duration::from_secs(30);
+const PROCESS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const OFFICIAL_DIGEST_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_DIGEST_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 static PREPARE_LOCK: Mutex<()> = Mutex::const_new(());
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ReadyKey {
+    path: PathBuf,
+    bytes: u64,
+    modified: SystemTime,
+    digest: String,
+    inode: u64,
+    changed: i64,
+    changed_nanos: i64,
+}
+
+static READY_VERIFIED: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<ReadyKey, ()>>,
+> = std::sync::OnceLock::new();
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct GeoLockOwner {
+    pid: u32,
+    #[serde(rename = "processStart")]
+    process_start: Option<String>,
+}
+
+enum GeoLockHolder {
+    Json(GeoLockOwner),
+    LegacyPid(u32),
+    Invalid,
+}
+
+fn parse_geo_lock_holder(raw: &str) -> GeoLockHolder {
+    let text = raw.trim();
+    if text.starts_with('{') {
+        match serde_json::from_str::<GeoLockOwner>(text) {
+            Ok(owner) if owner.pid > 0 => GeoLockHolder::Json(owner),
+            _ => GeoLockHolder::Invalid,
+        }
+    } else {
+        match text.parse::<u32>() {
+            Ok(pid) if pid > 0 => GeoLockHolder::LegacyPid(pid),
+            _ => GeoLockHolder::Invalid,
+        }
+    }
+}
+
+struct GeoFileLock {
+    path: PathBuf,
+    owner: GeoLockOwner,
+}
+
+impl Drop for GeoFileLock {
+    fn drop(&mut self) {
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return;
+        };
+        if matches!(parse_geo_lock_holder(&raw), GeoLockHolder::Json(owner) if owner == self.owner)
+        {
+            crate::store::remove_file_if_matches(&self.path, &raw);
+        }
+    }
+}
+
+async fn acquire_geo_lock_timeout(
+    runtime_dir: &Path,
+    timeout: Duration,
+) -> AppResult<Option<GeoFileLock>> {
+    fs::create_dir_all(runtime_dir)?;
+    let path = runtime_dir.join("geo.lock");
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(100);
+    let mut last_process_check: Option<(u32, Instant, Option<String>, bool)> = None;
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let owner = GeoLockOwner {
+                    pid: std::process::id(),
+                    process_start: crate::daemon::process_start_key(std::process::id()),
+                };
+                let content = serde_json::to_vec(&owner)
+                    .map_err(|error| AppError::internal(format!("Geo 锁序列化失败：{error}")))?;
+                if let Err(error) = file.write_all(&content).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                return Ok(Some(GeoFileLock { path, owner }));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let raw = fs::read_to_string(&path).unwrap_or_default();
+                let age = fs::metadata(&path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|time| time.elapsed().ok())
+                    .unwrap_or(Duration::ZERO);
+                let stale = match parse_geo_lock_holder(&raw) {
+                    GeoLockHolder::Json(owner) => {
+                        match owner
+                            .process_start
+                            .as_deref()
+                            .filter(|value| !value.is_empty())
+                        {
+                            None => {
+                                let alive = if owner.pid == std::process::id() {
+                                    age <= GEO_LOCK_STALE_AGE
+                                } else {
+                                    crate::daemon::is_managed_process(owner.pid)
+                                        && crate::daemon::legacy_lock_identity_matches(
+                                            &path, owner.pid,
+                                        )
+                                };
+                                !alive
+                            }
+                            Some(expected) => {
+                                let (actual, alive) = if owner.pid == std::process::id() {
+                                    (crate::daemon::process_start_key(owner.pid), true)
+                                } else if last_process_check.as_ref().is_some_and(
+                                    |(cached, at, _, alive)| {
+                                        *cached == owner.pid
+                                            && at.elapsed() < PROCESS_CHECK_INTERVAL
+                                            && *alive
+                                    },
+                                ) {
+                                    let (_, _, actual, alive) =
+                                        last_process_check.as_ref().expect("缓存的进程检查");
+                                    (actual.clone(), *alive)
+                                } else {
+                                    let actual = crate::daemon::process_start_key(owner.pid);
+                                    let alive = crate::daemon::is_managed_process(owner.pid);
+                                    last_process_check =
+                                        Some((owner.pid, Instant::now(), actual.clone(), alive));
+                                    (actual, alive)
+                                };
+                                match actual {
+                                    Some(actual) if actual == expected => !alive,
+                                    Some(_) => true,
+                                    None => {
+                                        let legacy_alive = owner.pid == std::process::id()
+                                            || (alive
+                                                && crate::daemon::legacy_lock_identity_matches(
+                                                    &path, owner.pid,
+                                                ));
+                                        !legacy_alive
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GeoLockHolder::LegacyPid(pid) => {
+                        let alive = if pid == std::process::id() {
+                            age <= GEO_LOCK_STALE_AGE
+                        } else if last_process_check.as_ref().is_some_and(
+                            |(cached, at, _, alive)| {
+                                *cached == pid && at.elapsed() < PROCESS_CHECK_INTERVAL && *alive
+                            },
+                        ) {
+                            true
+                        } else {
+                            let alive = crate::daemon::is_managed_process(pid)
+                                && crate::daemon::legacy_lock_identity_matches(&path, pid);
+                            last_process_check = Some((pid, Instant::now(), None, alive));
+                            alive
+                        };
+                        !alive
+                    }
+                    GeoLockHolder::Invalid => age > GEO_LOCK_STALE_AGE,
+                };
+                if stale && crate::store::retire_stale_lock(&path, &raw) {
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+async fn acquire_geo_lock(runtime_dir: &Path) -> AppResult<GeoFileLock> {
+    acquire_geo_lock_timeout(runtime_dir, Duration::from_secs(1900))
+        .await?
+        .ok_or_else(|| AppError::conflict("其他进程正在下载 Geo 数据，请稍后重试"))
+}
 
 pub struct GeoStatus {
     pub geosite: bool,
     pub mmdb: bool,
+    pub geoip: bool,
 }
 
 impl GeoStatus {
@@ -58,11 +250,26 @@ impl GeoStatus {
         if !self.mmdb {
             missing.push(MMDB_FILE);
         }
+        if !self.geoip {
+            missing.push(GEOIP_FILE);
+        }
         missing
     }
 }
 
-pub const FILES: [&str; 2] = [GEOSITE_FILE, MMDB_FILE];
+pub const FILES: [&str; 3] = [GEOSITE_FILE, MMDB_FILE, GEOIP_FILE];
+pub const DEFAULT_FILES: [&str; 3] = FILES;
+pub const MIHOMO_FILES: [&str; 2] = [GEOSITE_FILE, MMDB_FILE];
+pub const SINGBOX_FILES: [&str; 2] = [GEOSITE_FILE, GEOIP_FILE];
+pub const XRAY_FILES: [&str; 2] = [GEOSITE_FILE, GEOIP_FILE];
+
+pub fn files_for(kind: CoreKind) -> &'static [&'static str] {
+    match kind {
+        CoreKind::Mihomo => &MIHOMO_FILES,
+        CoreKind::Xray => &XRAY_FILES,
+        CoreKind::SingBox => &SINGBOX_FILES,
+    }
+}
 
 fn file_path(runtime_dir: &Path, file: &str) -> PathBuf {
     runtime_dir.join(file)
@@ -77,43 +284,158 @@ fn temp_path(runtime_dir: &Path, file: &str) -> PathBuf {
     runtime_dir.join(format!("{file}.{}.{seq}.download", std::process::id()))
 }
 
-fn file_ready(runtime_dir: &Path, file: &str) -> bool {
+pub(crate) fn read_verified_geo(runtime_dir: &Path, file: &str) -> Option<Vec<u8>> {
+    read_verified_geo_impl(runtime_dir, file, true)
+}
+
+fn read_verified_geo_impl(runtime_dir: &Path, file: &str, collect: bool) -> Option<Vec<u8>> {
     let path = file_path(runtime_dir, file);
-    let Ok(meta) = fs::metadata(&path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
+    let mut handle = fs::File::open(&path).ok()?;
+    let meta = handle.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_GEO_BYTES {
+        return None;
     }
-    if let Ok(marker) = fs::read_to_string(ready_path(runtime_dir, file)) {
-        if marker
-            .lines()
-            .find_map(|line| line.strip_prefix("bytes="))
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            == Some(meta.len())
-        {
-            return true;
+    let marker = fs::read_to_string(ready_path(runtime_dir, file)).ok()?;
+    let bytes = marker
+        .lines()
+        .find_map(|line| line.strip_prefix("bytes="))
+        .and_then(|value| value.trim().parse::<u64>().ok())?;
+    let digest = marker
+        .lines()
+        .find_map(|line| line.strip_prefix("sha256="))
+        .map(str::trim)
+        .filter(|value| value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit()))?;
+    if bytes != meta.len() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    #[cfg(unix)]
+    let (inode, changed, changed_nanos) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let (inode, changed, changed_nanos) = {
+        let created = meta
+            .created()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+        (
+            0,
+            created.map_or(-1, |time| time.as_secs() as i64),
+            created.map_or(-1, |time| time.subsec_nanos() as i64),
+        )
+    };
+    let key = ReadyKey {
+        path: path.clone(),
+        bytes,
+        modified,
+        digest: digest.to_string(),
+        inode,
+        changed,
+        changed_nanos,
+    };
+    let cache =
+        READY_VERIFIED.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cached = cache.lock().is_ok_and(|guard| guard.contains_key(&key));
+    if cached && !collect {
+        return Some(Vec::new());
+    }
+    if !collect {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = handle.read(&mut buffer).ok()?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        let actual = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        if !actual.eq_ignore_ascii_case(digest) {
+            return None;
+        }
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, ());
+        }
+        return Some(Vec::new());
+    }
+    let mut data = Vec::with_capacity(usize::try_from(bytes).unwrap_or(0));
+    handle.read_to_end(&mut data).ok()?;
+    if !cached {
+        use sha2::{Digest, Sha256};
+        let actual = Sha256::digest(&data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        if !actual.eq_ignore_ascii_case(digest) {
+            return None;
+        }
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, ());
         }
     }
-    if meta.len() < MIN_GEO_BYTES {
-        return false;
-    }
-    validate_geo(file, &path).is_ok()
+    Some(data)
+}
+
+fn file_ready(runtime_dir: &Path, file: &str) -> bool {
+    read_verified_geo_impl(runtime_dir, file, false).is_some()
 }
 
 pub fn status(runtime_dir: &Path) -> GeoStatus {
     GeoStatus {
         geosite: file_ready(runtime_dir, GEOSITE_FILE),
         mmdb: file_ready(runtime_dir, MMDB_FILE),
+        geoip: file_ready(runtime_dir, GEOIP_FILE),
     }
 }
 
 pub fn is_ready(runtime_dir: &Path) -> bool {
-    status(runtime_dir).ready()
+    is_ready_for(runtime_dir, CoreKind::Mihomo)
+}
+
+pub fn is_ready_for(runtime_dir: &Path, kind: CoreKind) -> bool {
+    let status = status(runtime_dir);
+    match kind {
+        CoreKind::Mihomo => status.geosite && status.mmdb,
+        CoreKind::Xray | CoreKind::SingBox => status.geosite && status.geoip,
+    }
 }
 
 pub fn install_hint(runtime_dir: &Path) -> Option<String> {
-    let missing = status(runtime_dir).missing();
+    install_hint_for(runtime_dir, CoreKind::Mihomo)
+}
+
+pub fn install_hint_for(runtime_dir: &Path, kind: CoreKind) -> Option<String> {
+    let status = status(runtime_dir);
+    let mut missing = Vec::new();
+    if !status.geosite {
+        missing.push(GEOSITE_FILE);
+    }
+    match kind {
+        CoreKind::Mihomo => {
+            if !status.mmdb {
+                missing.push(MMDB_FILE);
+            }
+        }
+        CoreKind::Xray | CoreKind::SingBox => {
+            if !status.geoip {
+                missing.push(GEOIP_FILE);
+            }
+        }
+    }
     if missing.is_empty() {
         return None;
     }
@@ -123,18 +445,18 @@ pub fn install_hint(runtime_dir: &Path) -> Option<String> {
     ))
 }
 
-fn candidates(file: &str) -> Vec<(String, String)> {
+fn candidates(file: &str, release_base: &str) -> Vec<(String, String)> {
     let remote = file.to_ascii_lowercase();
     let direct = (
         "GitHub 直连".to_string(),
-        format!("{GEO_RELEASE_BASE}/{remote}"),
+        format!("{release_base}/{remote}"),
     );
     let mirrors: Vec<(String, String)> = mirror_prefixes()
         .into_iter()
         .map(|prefix| {
             (
                 mirror_label(&prefix),
-                format!("{prefix}{GEO_RELEASE_BASE}/{remote}"),
+                format!("{prefix}{release_base}/{remote}"),
             )
         })
         .collect();
@@ -172,11 +494,23 @@ fn candidates(file: &str) -> Vec<(String, String)> {
 
 fn build_client() -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
-        .no_proxy()
+        .redirect(download_redirect_policy())
         .connect_timeout(Duration::from_secs(15))
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
         .map_err(|error| AppError::internal(format!("无法创建下载客户端：{error}")))
+}
+
+fn download_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("重定向次数过多")
+        } else if attempt.url().scheme() != "https" {
+            attempt.error("仅允许 HTTPS 重定向")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 async fn fetch_to_temp<F: FnMut(u64, Option<u64>)>(
@@ -279,26 +613,234 @@ fn validate_geo(file: &str, path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn finish_file(runtime_dir: &Path, file: &str, temp: &Path, bytes: u64) -> AppResult<()> {
-    crate::store::replace_file(temp, &file_path(runtime_dir, file))?;
+fn write_ready_marker(runtime_dir: &Path, file: &str, bytes: u64, digest: &str) -> AppResult<()> {
     crate::store::atomic_write_text(
         &ready_path(runtime_dir, file),
-        &format!("bytes={bytes}\n"),
+        &format!("bytes={bytes}\nsha256={digest}\n"),
         true,
     )?;
     Ok(())
+}
+
+fn finish_file(
+    runtime_dir: &Path,
+    file: &str,
+    temp: &Path,
+    bytes: u64,
+    digest: &str,
+    write_marker: bool,
+) -> AppResult<()> {
+    let target = file_path(runtime_dir, file);
+    crate::store::replace_file(temp, &target)?;
+    if let Ok(mut guard) = READY_VERIFIED
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        guard.retain(|key, _| key.path != target);
+    }
+    if write_marker {
+        write_ready_marker(runtime_dir, file, bytes, digest)?;
+    }
+    Ok(())
+}
+
+fn write_marker_for_release(runtime_dir: &Path, file: &str, release: &GeoRelease) -> AppResult<()> {
+    let digest = release
+        .digests
+        .get(file)
+        .ok_or_else(|| AppError::internal(format!("Geo 发布会话缺少 {file} 的摘要")))?;
+    let bytes = fs::metadata(file_path(runtime_dir, file))?.len();
+    write_ready_marker(runtime_dir, file, bytes, digest)
+}
+
+async fn fetch_geo_release(client: &reqwest::Client) -> AppResult<serde_json::Value> {
+    let url = "https://api.github.com/repos/MetaCubeX/meta-rules-dat/releases/latest";
+    tokio::time::timeout(OFFICIAL_DIGEST_TIMEOUT, async {
+        let mut response = client
+            .get(url)
+            .header("User-Agent", "vpn-cc")
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|error| AppError::bad_gateway(format!("获取 Geo 数据摘要失败：{error}")))?;
+        if !response.status().is_success() {
+            return Err(AppError::bad_gateway(format!(
+                "获取 Geo 数据摘要失败：HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_DIGEST_RESPONSE_BYTES)
+        {
+            return Err(AppError::bad_gateway("Geo 数据摘要超过大小上限"));
+        }
+        let mut body = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(STALL_TIMEOUT, response.chunk())
+                .await
+                .map_err(|_| AppError::bad_gateway("读取 Geo 数据摘要超时"))?
+                .map_err(|error| {
+                    AppError::bad_gateway(format!("读取 Geo 数据摘要失败：{error}"))
+                })?;
+            let Some(chunk) = chunk else {
+                break;
+            };
+            if body.len() as u64 + chunk.len() as u64 > MAX_DIGEST_RESPONSE_BYTES {
+                return Err(AppError::bad_gateway("Geo 数据摘要超过大小上限"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body)
+            .map_err(|error| AppError::bad_gateway(format!("解析 Geo 数据摘要失败：{error}")))
+    })
+    .await
+    .map_err(|_| AppError::bad_gateway("获取 Geo 数据摘要超时"))?
+}
+
+fn valid_digest(raw: &str) -> Option<String> {
+    let digest = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
+    (digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .then(|| digest.to_ascii_lowercase())
+}
+
+fn release_asset_digest(value: &serde_json::Value, file: &str) -> Option<String> {
+    let target = file.to_ascii_lowercase();
+    value
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|asset| {
+            asset
+                .get("name")
+                .and_then(|name| name.as_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(&target))
+        })
+        .and_then(|asset| asset.get("digest"))
+        .and_then(|digest| digest.as_str())
+        .and_then(valid_digest)
+}
+
+struct GeoRelease {
+    base: String,
+    digests: HashMap<String, String>,
+}
+
+async fn load_geo_release(client: &reqwest::Client, files: &[&str]) -> AppResult<GeoRelease> {
+    let mut digests = HashMap::new();
+    let mut missing = Vec::new();
+    for file in files {
+        let env_key = format!(
+            "VPN_CC_GEO_SHA256_{}",
+            file.to_ascii_uppercase().replace(['.', '-'], "_")
+        );
+        match std::env::var(&env_key) {
+            Ok(raw) => {
+                let Some(digest) = valid_digest(&raw) else {
+                    return Err(AppError::bad_request(format!(
+                        "环境变量 {env_key} 必须是 64 位十六进制 SHA-256 摘要"
+                    )));
+                };
+                digests.insert((*file).to_string(), digest);
+            }
+            Err(_) => missing.push(*file),
+        }
+    }
+    let mut base = GEO_RELEASE_BASE.to_string();
+    if !missing.is_empty() {
+        let value = fetch_geo_release(client).await.map_err(|error| {
+            AppError::bad_gateway(format!(
+                "{}；可配置 VPN_CC_GEO_SHA256_<FILE> 固定可信摘要，镜像仅用于下载数据",
+                error.message
+            ))
+        })?;
+        if let Some(tag) = value.get("tag_name").and_then(|tag| tag.as_str()) {
+            if !tag.trim().is_empty() {
+                base = format!(
+                    "https://github.com/MetaCubeX/meta-rules-dat/releases/download/{}",
+                    tag.trim()
+                );
+            }
+        }
+        for file in missing {
+            let env_key = format!(
+                "VPN_CC_GEO_SHA256_{}",
+                file.to_ascii_uppercase().replace(['.', '-'], "_")
+            );
+            let digest = release_asset_digest(&value, file).ok_or_else(|| {
+                AppError::bad_gateway(format!(
+                    "官方发布中缺少 {file} 的 SHA-256 摘要；可配置 {env_key} 固定可信摘要"
+                ))
+            })?;
+            digests.insert(file.to_string(), digest);
+        }
+    }
+    Ok(GeoRelease { base, digests })
+}
+
+fn verify_geo_digest(path: &Path, expected: &str) -> AppResult<()> {
+    verify_geo_digest_handle(&mut fs::File::open(path)?, expected)
+}
+
+fn verify_geo_digest_handle(file: &mut fs::File, expected: &str) -> AppResult<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let actual = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(AppError::bad_gateway(format!(
+            "Geo 数据 SHA-256 校验失败：期望 {expected}，实际 {actual}"
+        )))
+    }
+}
+
+fn verify_geo_digest_stable(path: &Path, expected: &str) -> AppResult<u64> {
+    let mut file = fs::File::open(path)?;
+    let before = file.metadata()?;
+    verify_geo_digest_handle(&mut file, expected)?;
+    let after = fs::metadata(path)?;
+    let unchanged = before.len() == after.len() && before.modified().ok() == after.modified().ok();
+    #[cfg(unix)]
+    let unchanged = {
+        use std::os::unix::fs::MetadataExt;
+        unchanged && before.dev() == after.dev() && before.ino() == after.ino()
+    };
+    if !unchanged {
+        return Err(AppError::bad_gateway(
+            "Geo 文件在校验期间发生变化，请重试".to_string(),
+        ));
+    }
+    Ok(before.len())
 }
 
 async fn download_to_runtime(
     client: &reqwest::Client,
     file: &str,
     runtime_dir: &Path,
+    release: &GeoRelease,
+    allow_reuse: bool,
     quiet: bool,
+    write_marker: bool,
     mut on_tick: impl FnMut(u64, Option<u64>),
 ) -> AppResult<u64> {
     let temp = temp_path(runtime_dir, file);
+    let target = file_path(runtime_dir, file);
     let manual = format!(
-        "也可手动下载 {} 放入 {} 并重命名为 {file} 后重试",
+        "也可手动下载 {} 放入 {} 并重命名为 {file} 后重试；可通过 VPN_CC_GEO_SHA256_<FILE> 固定官方摘要",
         file.to_ascii_lowercase(),
         runtime_dir.display()
     );
@@ -306,12 +848,42 @@ async fn download_to_runtime(
         crate::install::MirrorMode::Mixed => crate::install::LineOrder::Fastest,
         _ => crate::install::LineOrder::Given,
     };
-    let lines = usable_lines(client, "geo", candidates(file), &manual, quiet, order).await?;
+    let expected_digest = release
+        .digests
+        .get(file)
+        .cloned()
+        .ok_or_else(|| AppError::internal(format!("Geo 发布会话缺少 {file} 的摘要")))?;
+    if allow_reuse && target.is_file() {
+        match verify_geo_digest_stable(&target, &expected_digest) {
+            Ok(bytes) => {
+                if write_marker {
+                    write_ready_marker(runtime_dir, file, bytes, &expected_digest)?;
+                }
+                return Ok(bytes);
+            }
+            Err(error) => {
+                if !quiet {
+                    println!("[geo] 现有文件摘要校验失败，将重新下载：{}", error.message);
+                }
+            }
+        }
+    }
+    let lines = usable_lines(
+        client,
+        "geo",
+        candidates(file, &release.base),
+        &manual,
+        quiet,
+        order,
+    )
+    .await?;
     let mut last_error: Option<AppError> = None;
     let mut bytes: Option<u64> = None;
     for (name, url) in &lines {
         match fetch_to_temp(client, url, &temp, &mut on_tick).await {
-            Ok(size) => match validate_geo(file, &temp) {
+            Ok(size) => match validate_geo(file, &temp)
+                .and_then(|()| verify_geo_digest(&temp, &expected_digest))
+            {
                 Ok(()) => {
                     bytes = Some(size);
                     break;
@@ -338,10 +910,17 @@ async fn download_to_runtime(
         None => {
             return Err(last_error.unwrap_or_else(|| {
                 AppError::bad_gateway(format!("Geo 数据下载失败：{file} 没有可用的下载地址"))
-            }))
+            }));
         }
     };
-    finish_file(runtime_dir, file, &temp, bytes)?;
+    finish_file(
+        runtime_dir,
+        file,
+        &temp,
+        bytes,
+        &expected_digest,
+        write_marker,
+    )?;
     Ok(bytes)
 }
 
@@ -349,38 +928,51 @@ async fn download_background(
     client: &reqwest::Client,
     file: &str,
     runtime_dir: &Path,
+    release: &GeoRelease,
     core: &MihomoCore,
+    write_marker: bool,
 ) -> AppResult<u64> {
     core.add_log(&format!("开始下载 Geo 数据：{file}"), "info");
     let started = Instant::now();
     let mut last_log = Instant::now();
-    let bytes = download_to_runtime(client, file, runtime_dir, true, |written, total| {
-        if last_log.elapsed() < LOG_INTERVAL {
-            return;
-        }
-        last_log = Instant::now();
-        let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001) / 1024.0;
-        let progress = match total {
-            Some(total) if total > 0 => format!("{:.0}%", written as f64 / total as f64 * 100.0),
-            _ => "进度未知".to_string(),
-        };
-        let size = match total {
-            Some(total) if total > 0 => format!(
-                "{:.1} MB / {:.1} MB",
-                written as f64 / 1048576.0,
-                total as f64 / 1048576.0
-            ),
-            _ => format!("{:.1} MB", written as f64 / 1048576.0),
-        };
-        core.add_log(
-            &format!("Geo 数据下载中：{file} {progress}（{size}，{speed:.0} KB/s）"),
-            "info",
-        );
-    })
+    let bytes = download_to_runtime(
+        client,
+        file,
+        runtime_dir,
+        release,
+        true,
+        true,
+        write_marker,
+        |written, total| {
+            if last_log.elapsed() < LOG_INTERVAL {
+                return;
+            }
+            last_log = Instant::now();
+            let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001) / 1024.0;
+            let progress = match total {
+                Some(total) if total > 0 => {
+                    format!("{:.0}%", written as f64 / total as f64 * 100.0)
+                }
+                _ => "进度未知".to_string(),
+            };
+            let size = match total {
+                Some(total) if total > 0 => format!(
+                    "{:.1} MB / {:.1} MB",
+                    written as f64 / 1048576.0,
+                    total as f64 / 1048576.0
+                ),
+                _ => format!("{:.1} MB", written as f64 / 1048576.0),
+            };
+            core.add_log(
+                &format!("Geo 数据下载中：{file} {progress}（{size}，{speed:.0} KB/s）"),
+                "info",
+            );
+        },
+    )
     .await?;
     core.add_log(
         &format!(
-            "Geo 数据下载完成：{file}（{:.1} MB，校验通过）",
+            "Geo 数据已就绪：{file}（{:.1} MB，校验通过）",
             bytes as f64 / 1048576.0
         ),
         "info",
@@ -389,47 +981,33 @@ async fn download_background(
 }
 
 pub async fn ensure_downloaded(runtime_dir: &Path, core: Arc<MihomoCore>) -> AppResult<bool> {
-    if is_ready(runtime_dir) {
+    let kind = core.core_kind();
+    if is_ready_for(runtime_dir, kind) {
         return Ok(false);
     }
     let _guard = PREPARE_LOCK.lock().await;
-    if is_ready(runtime_dir) {
+    let _file_lock = acquire_geo_lock(runtime_dir).await?;
+    if is_ready_for(runtime_dir, kind) {
         return Ok(false);
     }
-    prepare(runtime_dir, &core).await?;
+    prepare(runtime_dir, kind, &core).await?;
     Ok(true)
 }
 
 pub fn spawn_prepare(runtime_dir: &Path, core: Arc<MihomoCore>) {
-    if is_ready(runtime_dir) {
+    let kind = core.core_kind();
+    if is_ready_for(runtime_dir, kind) {
         return;
     }
     let dir = runtime_dir.to_path_buf();
     tokio::spawn(async move {
         match ensure_downloaded(&dir, core.clone()).await {
             Ok(true) => {
-                let rule = {
-                    let store = core.store();
-                    let guard = lock_store(&store);
-                    guard.settings().proxy_mode == ProxyMode::Rule
-                };
-                if rule && core.status().state == CoreState::Running {
-                    match core.restart().await {
-                        Ok(()) => core.add_log(
-                            "Geo 数据已就绪（GeoSite.dat / Country.mmdb），核心已重启，GEOSITE / GEOIP 规则生效",
-                            "info",
-                        ),
-                        Err(error) => core.add_log(
-                            &format!("Geo 数据已就绪，重启核心失败：{}", error.message),
-                            "warn",
-                        ),
-                    }
-                } else {
-                    core.add_log(
-                        "Geo 数据已就绪（GeoSite.dat / Country.mmdb），规则代理下 GEOSITE / GEOIP 规则已生效",
-                        "info",
-                    );
-                }
+                let files = files_for(kind).join(" / ");
+                core.add_log(
+                    &format!("Geo 数据已就绪（{files}）；重启核心后 GEOSITE / GEOIP 规则生效"),
+                    "info",
+                );
             }
             Ok(false) => {}
             Err(error) => core.add_log(&format!("Geo 数据下载失败：{}", error.message), "warn"),
@@ -437,13 +1015,75 @@ pub fn spawn_prepare(runtime_dir: &Path, core: Arc<MihomoCore>) {
     });
 }
 
-async fn prepare(runtime_dir: &Path, core: &MihomoCore) -> AppResult<()> {
+fn ready_matches_release(runtime_dir: &Path, file: &str, release: &GeoRelease) -> bool {
+    let Some(expected) = release.digests.get(file) else {
+        return false;
+    };
+    let Some(bytes) = read_verified_geo(runtime_dir, file) else {
+        return false;
+    };
+    use sha2::{Digest, Sha256};
+    let actual = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    actual.eq_ignore_ascii_case(expected)
+}
+
+fn clear_ready_marker(runtime_dir: &Path, file: &str) -> AppResult<()> {
+    match fs::remove_file(ready_path(runtime_dir, file)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn prepare(runtime_dir: &Path, kind: CoreKind, core: &MihomoCore) -> AppResult<()> {
     let client = build_client()?;
-    for file in FILES {
-        if file_ready(runtime_dir, file) {
+    let files = files_for(kind);
+    let release = load_geo_release(&client, files).await?;
+    let mut pending: Vec<&'static str> = Vec::new();
+    for file in files {
+        if file_ready(runtime_dir, file) && ready_matches_release(runtime_dir, file, &release) {
             continue;
         }
-        download_background(&client, file, runtime_dir, core).await?;
+        if file_ready(runtime_dir, file) {
+            core.add_log(
+                &format!("{file} 与本次 Geo 发布摘要不一致，将重新下载以保持数据同源"),
+                "warn",
+            );
+        }
+        pending.push(*file);
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    for file in pending.iter().copied() {
+        clear_ready_marker(runtime_dir, file)?;
+    }
+    for file in pending.iter().copied() {
+        if let Err(error) =
+            download_background(&client, file, runtime_dir, &release, core, false).await
+        {
+            core.add_log(
+                "Geo 数据更新失败，受影响文件保持未就绪以避免混用不同发布版本",
+                "warn",
+            );
+            return Err(error);
+        }
+    }
+    let mut commit_error = None;
+    for file in pending.iter().copied() {
+        if let Err(error) = write_marker_for_release(runtime_dir, file, &release) {
+            commit_error = Some(error);
+            break;
+        }
+    }
+    if let Some(error) = commit_error {
+        for file in pending.iter().copied() {
+            let _ = fs::remove_file(ready_path(runtime_dir, file));
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -460,25 +1100,50 @@ pub async fn install(
             PREPARE_LOCK.lock().await
         }
     };
+    let _file_lock = acquire_geo_lock(runtime_dir).await?;
     let client = build_client()?;
-    let mut installed: Vec<(&'static str, u64)> = Vec::new();
+    let release = load_geo_release(&client, files).await?;
+    let mut pending: Vec<&'static str> = Vec::new();
     for file in files {
-        if file_ready(runtime_dir, file) && !force {
+        if !force
+            && file_ready(runtime_dir, file)
+            && ready_matches_release(runtime_dir, file, &release)
+        {
             println!(
                 "[geo] Geo 数据已就绪：{}；如需重装请使用 --force",
                 file_path(runtime_dir, file).display()
             );
             continue;
         }
-        println!("[geo] 正在下载 Geo 数据：{file}");
-        let started = Instant::now();
+        if !force && file_ready(runtime_dir, file) {
+            println!("[geo] {file} 与本次发布摘要不一致，将重新下载以保持数据同源");
+        }
+        pending.push(*file);
+    }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    for file in pending.iter().copied() {
+        clear_ready_marker(runtime_dir, file)?;
+    }
+    let mut installed: Vec<(&'static str, u64)> = Vec::new();
+    for file in pending.iter().copied() {
+        println!("[geo] 正在安装 Geo 数据：{file}");
         let mut progress = DownloadProgress::new("geo", file, None);
-        let downloaded =
-            download_to_runtime(&client, file, runtime_dir, false, |written, total| {
+        let downloaded = download_to_runtime(
+            &client,
+            file,
+            runtime_dir,
+            &release,
+            !force,
+            false,
+            false,
+            |written, total| {
                 progress.set_total(total);
                 progress.update(written);
-            })
-            .await;
+            },
+        )
+        .await;
         let bytes = match downloaded {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -487,11 +1152,9 @@ pub async fn install(
             }
         };
         progress.finish(bytes);
-        let elapsed = started.elapsed().as_secs_f64().max(0.001);
         println!(
-            "[geo] 下载完成：{file}，{:.2} MB，用时 {elapsed:.1}s，平均速率 {:.0} KB/s，校验通过",
+            "[geo] 安装完成：{file}，{:.2} MB，校验通过",
             bytes as f64 / 1048576.0,
-            bytes as f64 / elapsed / 1024.0
         );
         println!(
             "[geo] 已安装：{}（{:.1} MB）",
@@ -499,6 +1162,19 @@ pub async fn install(
             bytes as f64 / 1048576.0
         );
         installed.push((file, bytes));
+    }
+    let mut commit_error = None;
+    for file in pending.iter().copied() {
+        if let Err(error) = write_marker_for_release(runtime_dir, file, &release) {
+            commit_error = Some(error);
+            break;
+        }
+    }
+    if let Some(error) = commit_error {
+        for file in pending.iter().copied() {
+            let _ = fs::remove_file(ready_path(runtime_dir, file));
+        }
+        return Err(error);
     }
     Ok(installed)
 }
@@ -508,33 +1184,425 @@ pub fn xray_assets_dir(runtime_dir: &Path) -> PathBuf {
 }
 
 pub fn xray_assets_ready(runtime_dir: &Path) -> bool {
-    file_ready(runtime_dir, GEOSITE_FILE) && file_ready(runtime_dir, GEOIP_FILE)
+    let (geosite, geoip) = xray_source_ready(runtime_dir);
+    geosite && geoip
+}
+
+pub fn xray_source_ready(runtime_dir: &Path) -> (bool, bool) {
+    (
+        file_ready(runtime_dir, GEOSITE_FILE),
+        file_ready(runtime_dir, GEOIP_FILE),
+    )
+}
+
+pub fn prepare_xray_assets_from_ready(
+    runtime_dir: &Path,
+) -> AppResult<Option<(PathBuf, bool, bool)>> {
+    let (geosite_ready, geoip_ready) = xray_source_ready(runtime_dir);
+    if !geosite_ready && !geoip_ready {
+        return Ok(None);
+    }
+    let dir = xray_assets_dir(runtime_dir);
+    fs::create_dir_all(&dir)?;
+    let geosite_target = dir.join("geosite.dat");
+    let geoip_target = dir.join("geoip.dat");
+    let _ = fs::remove_file(&geosite_target);
+    let _ = fs::remove_file(&geoip_target);
+    let result = (|| -> AppResult<()> {
+        if geosite_ready {
+            copy_asset(&file_path(runtime_dir, GEOSITE_FILE), &geosite_target)?;
+        }
+        if geoip_ready {
+            copy_asset(&file_path(runtime_dir, GEOIP_FILE), &geoip_target)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&geosite_target);
+        let _ = fs::remove_file(&geoip_target);
+        return Err(error);
+    }
+    Ok(Some((dir, geosite_ready, geoip_ready)))
 }
 
 pub async fn prepare_xray_assets(runtime_dir: &Path, core: &MihomoCore) -> AppResult<PathBuf> {
     let dir = xray_assets_dir(runtime_dir);
     fs::create_dir_all(&dir)?;
     let _guard = PREPARE_LOCK.lock().await;
+    let mut file_lock = acquire_geo_lock_timeout(runtime_dir, Duration::from_secs(2)).await?;
+    let geosite_target = dir.join("geosite.dat");
+    let geoip_target = dir.join("geoip.dat");
+    if file_lock.is_none() && xray_assets_up_to_date(runtime_dir, &dir) {
+        return Ok(dir);
+    }
+    if file_lock.is_none() {
+        file_lock = Some(acquire_geo_lock(runtime_dir).await?);
+    }
+    let _file_lock = file_lock;
     let client = build_client()?;
-    if !file_ready(runtime_dir, GEOSITE_FILE) {
-        download_background(&client, GEOSITE_FILE, runtime_dir, core).await?;
+    let mut geosite_ready = file_ready(runtime_dir, GEOSITE_FILE);
+    let mut geoip_ready = file_ready(runtime_dir, GEOIP_FILE);
+    if !geosite_ready || !geoip_ready {
+        let release = load_geo_release(&client, &[GEOSITE_FILE, GEOIP_FILE]).await?;
+        let mut pending: Vec<&'static str> = Vec::new();
+        if !geosite_ready || !ready_matches_release(runtime_dir, GEOSITE_FILE, &release) {
+            pending.push(GEOSITE_FILE);
+        }
+        if !geoip_ready || !ready_matches_release(runtime_dir, GEOIP_FILE, &release) {
+            pending.push(GEOIP_FILE);
+        }
+        for file in pending.iter().copied() {
+            clear_ready_marker(runtime_dir, file)?;
+        }
+        for file in pending.iter().copied() {
+            if let Err(error) =
+                download_background(&client, file, runtime_dir, &release, core, false).await
+            {
+                return Err(error);
+            }
+        }
+        let mut commit_error = None;
+        for file in pending.iter().copied() {
+            if let Err(error) = write_marker_for_release(runtime_dir, file, &release) {
+                commit_error = Some(error);
+                break;
+            }
+        }
+        if let Some(error) = commit_error {
+            for file in pending.iter().copied() {
+                let _ = fs::remove_file(ready_path(runtime_dir, file));
+            }
+            return Err(error);
+        }
+        geosite_ready = true;
+        geoip_ready = true;
     }
-    copy_asset(
-        &file_path(runtime_dir, GEOSITE_FILE),
-        &dir.join("geosite.dat"),
-    )?;
-    if !file_ready(runtime_dir, GEOIP_FILE) {
-        download_background(&client, GEOIP_FILE, runtime_dir, core).await?;
+    if geosite_ready && geoip_ready {
+        if xray_assets_up_to_date(runtime_dir, &dir) {
+            return Ok(dir);
+        }
+        let _ = fs::remove_file(&geosite_target);
+        let _ = fs::remove_file(&geoip_target);
+        let result = (|| -> AppResult<()> {
+            copy_asset(&file_path(runtime_dir, GEOSITE_FILE), &geosite_target)?;
+            copy_asset(&file_path(runtime_dir, GEOIP_FILE), &geoip_target)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&geosite_target);
+            let _ = fs::remove_file(&geoip_target);
+            return Err(error);
+        }
     }
-    copy_asset(&file_path(runtime_dir, GEOIP_FILE), &dir.join("geoip.dat"))?;
     Ok(dir)
 }
 
-fn copy_asset(source: &Path, target: &Path) -> AppResult<()> {
-    let source_len = fs::metadata(source)?.len();
-    let target_len = fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
-    if source_len != target_len {
-        fs::copy(source, target)?;
+fn file_digest(path: &Path) -> AppResult<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
     }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn xray_assets_up_to_date(runtime_dir: &Path, dir: &Path) -> bool {
+    file_ready(runtime_dir, GEOSITE_FILE)
+        && file_ready(runtime_dir, GEOIP_FILE)
+        && asset_up_to_date(
+            &file_path(runtime_dir, GEOSITE_FILE),
+            &dir.join("geosite.dat"),
+        )
+        && asset_up_to_date(&file_path(runtime_dir, GEOIP_FILE), &dir.join("geoip.dat"))
+}
+
+fn asset_up_to_date(source: &Path, target: &Path) -> bool {
+    if !source.is_file() || !target.is_file() {
+        return false;
+    }
+    match (file_digest(source), file_digest(target)) {
+        (Ok(source_digest), Ok(target_digest)) => source_digest == target_digest,
+        _ => false,
+    }
+}
+
+fn copy_asset(source: &Path, target: &Path) -> AppResult<()> {
+    if asset_up_to_date(source, target) {
+        return Ok(());
+    }
+    if let (Some(parent), Some(name)) = (
+        source.parent(),
+        source.file_name().and_then(|name| name.to_str()),
+    ) {
+        if let Some(bytes) = read_verified_geo(parent, name) {
+            if fs::read(target).is_ok_and(|current| current == bytes) {
+                return Ok(());
+            }
+            return crate::store::atomic_write_bytes(target, &bytes, true);
+        }
+    }
+    crate::store::atomic_copy_file(source, target, true)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn manual_file_with_matching_digest_is_reused() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("vpn-cc-geo-manual-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = "manual-test.dat";
+        let bytes = b"manually-placed-geo-data";
+        let digest = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        fs::write(dir.join(file), bytes).unwrap();
+        let client = build_client().unwrap();
+        let mut digests = HashMap::new();
+        digests.insert(file.to_string(), digest.clone());
+        let release = GeoRelease {
+            base: "https://invalid.example/release".to_string(),
+            digests,
+        };
+        let size = download_to_runtime(&client, file, &dir, &release, true, true, true, |_, _| {
+            panic!("复用有效手动文件时不应下载");
+        })
+        .await
+        .expect("复用有效手动文件");
+        assert_eq!(size, bytes.len() as u64);
+        assert!(file_ready(&dir, file));
+        assert_eq!(fs::read(dir.join(file)).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ready_file_must_match_the_requested_release() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("vpn-cc-geo-release-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = "release-test.dat";
+        let bytes = b"release-test-data";
+        let digest = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        fs::write(dir.join(file), bytes).unwrap();
+        write_ready_marker(&dir, file, bytes.len() as u64, &digest).unwrap();
+        let mut digests = HashMap::new();
+        digests.insert(file.to_string(), digest);
+        let mut release = GeoRelease {
+            base: "https://invalid.example/release".to_string(),
+            digests,
+        };
+        assert!(ready_matches_release(&dir, file, &release));
+        release.digests.insert(file.to_string(), "0".repeat(64));
+        assert!(!ready_matches_release(&dir, file, &release));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_parsing_requires_complete_sha256() {
+        let value = serde_json::json!({
+            "assets": [{"name": "geoip.dat", "digest": format!("sha256:{}", "a".repeat(64))}]
+        });
+        assert_eq!(
+            release_asset_digest(&value, GEOIP_FILE),
+            Some("a".repeat(64))
+        );
+        assert_eq!(release_asset_digest(&value, GEOSITE_FILE), None);
+        assert_eq!(valid_digest("sha256:xyz"), None);
+        assert_eq!(valid_digest(&"AB".repeat(32)), Some("ab".repeat(32)));
+    }
+
+    #[test]
+    fn xray_fast_path_requires_source_ready_markers() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("vpn-cc-ready-fast-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let assets = xray_assets_dir(&dir);
+        fs::create_dir_all(&assets).unwrap();
+        for (source, target) in [(GEOSITE_FILE, "geosite.dat"), (GEOIP_FILE, "geoip.dat")] {
+            let bytes = source.as_bytes();
+            let digest = Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            fs::write(dir.join(source), bytes).unwrap();
+            fs::write(assets.join(target), bytes).unwrap();
+            fs::write(
+                ready_path(&dir, source),
+                format!("bytes={}\nsha256={digest}\n", bytes.len()),
+            )
+            .unwrap();
+        }
+        assert!(xray_assets_up_to_date(&dir, &assets));
+        fs::remove_file(ready_path(&dir, GEOIP_FILE)).unwrap();
+        assert!(!xray_assets_up_to_date(&dir, &assets));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_json_old_lock_is_not_taken_over() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-json-active-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geo.lock");
+        let owner = GeoLockOwner {
+            pid: std::process::id(),
+            process_start: crate::daemon::process_start_key(std::process::id()),
+        };
+        assert!(owner.process_start.is_some());
+        let raw = serde_json::to_string(&owner).unwrap();
+        fs::write(&path, &raw).unwrap();
+        let old = std::time::SystemTime::now() - GEO_LOCK_STALE_AGE * 2;
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let lock = acquire_geo_lock_timeout(&dir, Duration::from_millis(100))
+            .await
+            .expect("检查活跃 JSON 锁");
+        assert!(lock.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fresh_current_pid_numeric_lock_remains_active() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-legacy-active-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geo.lock");
+        let raw = std::process::id().to_string();
+        fs::write(&path, &raw).unwrap();
+        let lock = acquire_geo_lock_timeout(&dir, Duration::from_millis(100))
+            .await
+            .expect("检查新数字锁");
+        assert!(lock.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn json_lock_release_matches_owner() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-json-release-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geo.lock");
+        let lock = acquire_geo_lock_timeout(&dir, Duration::from_millis(100))
+            .await
+            .expect("获取 JSON 锁")
+            .expect("锁可用");
+        let raw = fs::read_to_string(&path).unwrap();
+        let GeoLockHolder::Json(owner) = parse_geo_lock_holder(&raw) else {
+            panic!("新锁应为 JSON owner");
+        };
+        assert_eq!(owner.pid, std::process::id());
+        assert!(owner.process_start.is_some());
+        drop(lock);
+        assert!(!path.exists());
+
+        let lock = acquire_geo_lock_timeout(&dir, Duration::from_millis(100))
+            .await
+            .expect("再次获取 JSON 锁")
+            .expect("锁可用");
+        let foreign = GeoLockOwner {
+            pid: owner.pid,
+            process_start: Some("other-process-instance".to_string()),
+        };
+        fs::write(&path, serde_json::to_string(&foreign).unwrap()).unwrap();
+        drop(lock);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            serde_json::to_string(&foreign).unwrap()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dead_json_owner_without_start_is_retired_immediately() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-json-dead-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geo.lock");
+        let owner = GeoLockOwner {
+            pid: u32::MAX,
+            process_start: Some("dead-process".to_string()),
+        };
+        fs::write(&path, serde_json::to_string(&owner).unwrap()).unwrap();
+        let lock = acquire_geo_lock_timeout(&dir, Duration::from_millis(100))
+            .await
+            .expect("检查已死亡 Owner")
+            .expect("新锁应可获取");
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reused_pid_json_lock_is_retired() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-json-reused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geo.lock");
+        let old_owner = GeoLockOwner {
+            pid: std::process::id(),
+            process_start: Some("previous-process-instance".to_string()),
+        };
+        fs::write(&path, serde_json::to_string(&old_owner).unwrap()).unwrap();
+        let lock = acquire_geo_lock_timeout(&dir, Duration::from_millis(100))
+            .await
+            .expect("回收 PID 复用锁");
+        assert!(lock.is_some());
+        drop(lock);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_numeric_pid_lock_is_retired() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("geo.lock");
+        fs::write(&path, "4294967295").unwrap();
+        let old = std::time::SystemTime::now() - GEO_LOCK_STALE_AGE * 2;
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let lock = acquire_geo_lock_timeout(&dir, Duration::from_millis(100))
+            .await
+            .expect("获取过期锁");
+        assert!(lock.is_some());
+        let raw = fs::read_to_string(&path).unwrap();
+        let GeoLockHolder::Json(owner) = parse_geo_lock_holder(&raw) else {
+            panic!("回收后应写入 JSON 锁");
+        };
+        assert_eq!(owner.pid, std::process::id());
+        assert!(owner.process_start.is_some());
+        drop(lock);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

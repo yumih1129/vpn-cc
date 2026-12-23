@@ -59,6 +59,7 @@ export interface GeoInfo {
   ready: boolean
   geosite: boolean
   mmdb: boolean
+  geoip?: boolean
   files: GeoFile[]
   hint: string | null
 }
@@ -99,6 +100,7 @@ export interface WebInfo {
   pid: number
   port: number
   url: string
+  logPath: string
 }
 
 export interface StatusSnapshot {
@@ -147,6 +149,7 @@ export interface ConfigSnapshot {
   mirrorModeLabel: string
   rules: string[]
   skipped: SkippedNode[]
+  geo: GeoInfo
 }
 
 export interface ConnectionRow {
@@ -159,6 +162,7 @@ export interface ConnectionRow {
   upload: number
   download: number
   start: string
+  active?: boolean
 }
 
 export interface Connections {
@@ -166,6 +170,7 @@ export interface Connections {
   uploadTotal: number
   downloadTotal: number
   bytesKnown: boolean
+  connectionHistory?: boolean
 }
 
 export interface LogEntry {

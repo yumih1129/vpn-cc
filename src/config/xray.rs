@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use crate::config::mihomo::restrict_dir;
-use crate::config::{default_rules, validate_port, Proxy, ProxyMode};
+use crate::config::{
+    alpn_values, default_rules, normalize_rules_for_nodes, split_rule_fields, validate_dns_options,
+    validate_port, validate_rule_payload, validate_rules_for_core, NodeTags, Proxy, ProxyMode,
+};
 use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
 
@@ -32,12 +35,40 @@ pub fn unsupported_rule_kinds(rules: &[String]) -> Vec<(String, usize)> {
         .collect()
 }
 
+pub fn has_no_resolve_rules(rules: &[String]) -> bool {
+    rules
+        .iter()
+        .any(|rule| crate::config::rule_has_no_resolve(rule))
+}
+
+pub fn without_no_resolve(rules: &[String]) -> Vec<String> {
+    rules
+        .iter()
+        .map(|rule| {
+            let mut parts = crate::config::split_rule_fields(rule);
+            if parts
+                .last()
+                .is_some_and(|field| field.eq_ignore_ascii_case("no-resolve"))
+            {
+                parts.pop();
+            }
+            parts.join(",")
+        })
+        .collect()
+}
+
 fn opt_str(proxy: &Proxy, key: &str) -> Option<String> {
     proxy.options.get(key).and_then(|value| match value {
         Value::String(text) if !text.is_empty() => Some(text.clone()),
         Value::Number(number) => Some(number.to_string()),
         _ => None,
     })
+}
+
+fn opt_uuid(proxy: &Proxy) -> Option<String> {
+    let uuid = opt_str(proxy, "uuid")?;
+    let uuid = uuid.trim();
+    (!uuid.is_empty()).then(|| uuid.to_string())
 }
 
 fn opt_u64(proxy: &Proxy, key: &str) -> u64 {
@@ -56,30 +87,60 @@ fn opt_bool(proxy: &Proxy, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn ws_opts(proxy: &Proxy) -> (String, Option<String>) {
-    let opts = proxy
-        .options
-        .get("ws-opts")
-        .and_then(|value| value.as_object());
+fn ws_opts(proxy: &Proxy) -> AppResult<(String, Map<String, Value>)> {
+    let empty_opts = Map::new();
+    let opts = match proxy.options.get("ws-opts") {
+        None => &empty_opts,
+        Some(Value::Object(opts)) => opts,
+        Some(_) => return Err(AppError::bad_request("节点 ws-opts 必须是对象")),
+    };
     let path = opts
-        .and_then(|opts| opts.get("path"))
+        .get("path")
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty())
         .map(|value| value.to_string())
         .or_else(|| opt_str(proxy, "path"))
         .unwrap_or_else(|| "/".to_string());
-    let host = opts
-        .and_then(|opts| opts.get("headers"))
-        .and_then(|value| value.as_object())
-        .and_then(|headers| {
-            headers
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("host"))
-                .and_then(|(_, value)| value.as_str())
-                .map(|value| value.to_string())
-        })
-        .or_else(|| opt_str(proxy, "host"));
-    (path, host)
+    let mut headers = match opts.get("headers") {
+        None => Map::new(),
+        Some(Value::Object(headers)) => headers.clone(),
+        Some(_) => return Err(AppError::bad_request("节点 ws-opts.headers 必须是对象")),
+    };
+    for (key, value) in &headers {
+        if value
+            .as_str()
+            .is_none_or(|value| value.is_empty() || value.chars().any(char::is_control))
+            || key.is_empty()
+            || !key.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(
+                        ch,
+                        '!' | '#'
+                            | '$'
+                            | '%'
+                            | '&'
+                            | '\''
+                            | '*'
+                            | '+'
+                            | '-'
+                            | '.'
+                            | '^'
+                            | '_'
+                            | '`'
+                            | '|'
+                            | '~'
+                    )
+            })
+        {
+            return Err(AppError::bad_request("节点 WebSocket headers 无效"));
+        }
+    }
+    if let Some(host) = opt_str(proxy, "host") {
+        if !headers.keys().any(|key| key.eq_ignore_ascii_case("host")) {
+            headers.insert("Host".to_string(), json!(host));
+        }
+    }
+    Ok((path, headers))
 }
 
 fn h2_opts(proxy: &Proxy) -> (String, Option<String>) {
@@ -126,7 +187,7 @@ fn server_name(proxy: &Proxy) -> String {
         .unwrap_or_else(|| proxy.server.clone())
 }
 
-fn stream_settings(proxy: &Proxy) -> Value {
+fn stream_settings(proxy: &Proxy) -> Option<Value> {
     let mut stream = Map::new();
     let network = proxy.network();
     let xray_network = match network.as_str() {
@@ -152,7 +213,14 @@ fn stream_settings(proxy: &Proxy) -> Value {
             "fingerprint".to_string(),
             json!(opt_str(proxy, "client-fingerprint").unwrap_or_else(|| "chrome".to_string())),
         );
-        settings.insert("spiderX".to_string(), json!("/"));
+        settings.insert(
+            "spiderX".to_string(),
+            json!(reality
+                .get("spider-x")
+                .and_then(|value| value.as_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or("/")),
+        );
         stream.insert("realitySettings".to_string(), Value::Object(settings));
     } else if proxy.is_tls() || proxy.tls_by_protocol() {
         stream.insert("security".to_string(), json!("tls"));
@@ -164,15 +232,18 @@ fn stream_settings(proxy: &Proxy) -> Value {
         if let Some(fingerprint) = opt_str(proxy, "client-fingerprint") {
             settings.insert("fingerprint".to_string(), json!(fingerprint));
         }
+        if let Some(alpn) = proxy.options.get("alpn").and_then(alpn_values) {
+            settings.insert("alpn".to_string(), json!(alpn));
+        }
         stream.insert("tlsSettings".to_string(), Value::Object(settings));
     }
     match network.as_str() {
         "ws" => {
-            let (path, host) = ws_opts(proxy);
+            let (path, headers) = ws_opts(proxy).ok()?;
             let mut settings = Map::new();
             settings.insert("path".to_string(), json!(path));
-            if let Some(host) = host {
-                settings.insert("headers".to_string(), json!({ "Host": host }));
+            if !headers.is_empty() {
+                settings.insert("headers".to_string(), Value::Object(headers));
             }
             stream.insert("wsSettings".to_string(), Value::Object(settings));
         }
@@ -194,14 +265,23 @@ fn stream_settings(proxy: &Proxy) -> Value {
         }
         _ => {}
     }
-    Value::Object(stream)
+    Some(Value::Object(stream))
 }
 
-fn build_outbound(proxy: &Proxy) -> Option<Value> {
+fn build_outbound(proxy: &Proxy, tag: &str) -> Option<Value> {
     if proxy.network() == "httpupgrade" {
         return None;
     }
     let kind = proxy.kind.to_ascii_lowercase();
+    if matches!(kind.as_str(), "ss" | "shadowsocks") && proxy.options.contains_key("plugin") {
+        return None;
+    }
+    if proxy.options.contains_key("reality-opts") && proxy.options.contains_key("alpn") {
+        return None;
+    }
+    if proxy.options.contains_key("packet-encoding") {
+        return None;
+    }
     let address = proxy.server.clone();
     let port = proxy.port;
     let (protocol, settings) = match kind.as_str() {
@@ -223,7 +303,7 @@ fn build_outbound(proxy: &Proxy) -> Option<Value> {
                     "address": address,
                     "port": port,
                     "users": [{
-                        "id": opt_str(proxy, "uuid")?,
+                        "id": opt_uuid(proxy)?,
                         "alterId": opt_u64(proxy, "alterId"),
                         "security": opt_str(proxy, "cipher").unwrap_or_else(|| "auto".to_string())
                     }]
@@ -232,7 +312,7 @@ fn build_outbound(proxy: &Proxy) -> Option<Value> {
         ),
         "vless" => {
             let mut user = json!({
-                "id": opt_str(proxy, "uuid")?,
+                "id": opt_uuid(proxy)?,
                 "encryption": "none"
             });
             if let Some(flow) = opt_str(proxy, "flow") {
@@ -276,66 +356,73 @@ fn build_outbound(proxy: &Proxy) -> Option<Value> {
         _ => return None,
     };
     Some(json!({
-        "tag": proxy.name.clone(),
+        "tag": tag,
         "protocol": protocol,
         "settings": settings,
-        "streamSettings": stream_settings(proxy)
+        "streamSettings": stream_settings(proxy)?
     }))
 }
 
-fn target_tag(raw: &str, node_tags: &[String], selected: &str) -> Option<String> {
+fn target_tag(raw: &str, tags: &NodeTags, selected: &str) -> Option<String> {
     match raw.trim() {
         "DIRECT" => Some("DIRECT".to_string()),
         "REJECT" => Some("REJECT".to_string()),
         "PROXY" => Some(selected.to_string()),
-        other if node_tags.iter().any(|tag| tag == other) => Some(other.to_string()),
-        _ => None,
+        other => tags.resolve(other),
     }
 }
 
 fn build_routing(
     _runtime_dir: &Path,
     options: &XrayOptions,
-    node_tags: &[String],
+    tags: &NodeTags,
     selected: &str,
-) -> Vec<Value> {
+    source: &[String],
+) -> AppResult<Vec<Value>> {
     if options.proxy_mode == ProxyMode::Global {
-        return vec![json!({ "type": "field", "network": "tcp,udp", "outboundTag": selected })];
+        return Ok(vec![
+            json!({ "type": "field", "network": "tcp,udp", "outboundTag": selected }),
+        ]);
     }
-    let source = if options.rules.is_empty() {
-        default_rules()
-    } else {
-        options.rules.clone()
-    };
     let mut rules: Vec<Value> = Vec::new();
     let mut fallback = false;
     for line in source {
-        let parts: Vec<&str> = line.split(',').map(|part| part.trim()).collect();
+        let parts = split_rule_fields(line);
         let Some(kind) = parts.first().map(|kind| kind.to_uppercase()) else {
-            continue;
+            return Err(AppError::bad_request(format!("规则格式无效：{line}")));
         };
         if kind == "MATCH" {
-            if let Some(target) = parts
-                .get(1)
-                .and_then(|raw| target_tag(raw, node_tags, selected))
-            {
-                rules.push(json!({ "type": "field", "network": "tcp,udp", "outboundTag": target }));
-                fallback = true;
-            }
+            let Some(target) = parts.get(1).and_then(|raw| target_tag(raw, tags, selected)) else {
+                return Err(AppError::bad_request(format!("MATCH 规则出口无效：{line}")));
+            };
+            rules.push(json!({ "type": "field", "network": "tcp,udp", "outboundTag": target }));
+            fallback = true;
             continue;
         }
         if parts.len() < 3 {
-            continue;
+            return Err(AppError::bad_request(format!("规则缺少载荷或出口：{line}")));
         }
-        let (payload, target_raw) = if kind == "DST-PORT" && parts.len() > 3 {
-            (parts[1..parts.len() - 1].join(","), parts[parts.len() - 1])
+        let (payload, target) = if kind == "DST-PORT" {
+            let Some(target_index) = (2..parts.len())
+                .rev()
+                .find(|index| target_tag(parts[*index].as_str(), tags, selected).is_some())
+            else {
+                return Err(AppError::bad_request(format!("规则出口无效：{line}")));
+            };
+            let Some(target) = target_tag(parts[target_index].as_str(), tags, selected) else {
+                return Err(AppError::bad_request(format!("规则出口无效：{line}")));
+            };
+            (parts[1..target_index].join(","), target)
         } else {
-            (parts[1].to_string(), parts[2])
+            let Some(target) = target_tag(parts[2].as_str(), tags, selected) else {
+                return Err(AppError::bad_request(format!("规则出口无效：{line}")));
+            };
+            (parts[1].clone(), target)
         };
         let payload = payload.as_str();
-        let Some(target) = target_tag(target_raw, node_tags, selected) else {
-            continue;
-        };
+        if !validate_rule_payload(&kind, payload) {
+            return Err(AppError::bad_request(format!("规则载荷无效：{line}")));
+        }
         let rule = match kind.as_str() {
             "DOMAIN" => Some(json!({
                 "type": "field",
@@ -367,6 +454,7 @@ fn build_routing(
                 "ip": [format!("geoip:{}", payload.to_ascii_lowercase())],
                 "outboundTag": target
             })),
+            "GEOSITE" | "GEOIP" => None,
             "DST-PORT" => Some(json!({
                 "type": "field",
                 "port": payload,
@@ -377,7 +465,7 @@ fn build_routing(
                 "network": payload.to_ascii_lowercase(),
                 "outboundTag": target
             })),
-            _ => None,
+            _ => return Err(AppError::bad_request(format!("规则类型无法表达：{kind}"))),
         };
         if let Some(rule) = rule {
             rules.push(rule);
@@ -386,21 +474,25 @@ fn build_routing(
     if !fallback {
         rules.push(json!({ "type": "field", "network": "tcp,udp", "outboundTag": selected }));
     }
-    rules
+    Ok(rules)
 }
 
 fn xray_dns(options: &XrayOptions) -> Option<Value> {
     let dns = options.dns.sanitized();
-    if !dns.enabled || !options.geosite_ready || !options.geoip_ready {
+    if !dns.enabled {
         return None;
     }
     let mut servers: Vec<Value> = Vec::new();
     for raw in &dns.domestic {
-        servers.push(json!({
-            "address": raw,
-            "domains": ["geosite:cn"],
-            "expectIPs": ["geoip:cn"]
-        }));
+        let mut server = json!({ "address": raw });
+        if options.geosite_ready {
+            server["domains"] = json!(["geosite:cn"]);
+            server["skipFallback"] = json!(true);
+        }
+        if options.geoip_ready {
+            server["expectIPs"] = json!(["geoip:cn"]);
+        }
+        servers.push(server);
     }
     for raw in &dns.foreign {
         servers.push(json!({ "address": raw }));
@@ -415,7 +507,7 @@ fn xray_dns(options: &XrayOptions) -> Option<Value> {
 }
 
 pub fn supports_proxy(proxy: &Proxy) -> bool {
-    build_outbound(proxy).is_some()
+    build_outbound(proxy, "probe").is_some()
 }
 
 pub fn build_probe_config(proxies: &[Proxy], ports: &[u16]) -> AppResult<Value> {
@@ -427,8 +519,17 @@ pub fn build_probe_config(proxies: &[Proxy], ports: &[u16]) -> AppResult<Value> 
     let mut inbounds: Vec<Value> = Vec::with_capacity(proxies.len());
     let mut outbounds: Vec<Value> = Vec::with_capacity(proxies.len() + 2);
     let mut rules: Vec<Value> = Vec::with_capacity(proxies.len());
+    let tags = NodeTags::new(proxies)?;
+    let mut used_ports = std::collections::HashSet::new();
     for (index, (proxy, port)) in proxies.iter().zip(ports.iter()).enumerate() {
-        let Some(outbound) = build_outbound(proxy) else {
+        let port = validate_port(*port as u32, "测速端口")?;
+        if !used_ports.insert(port) {
+            return Err(AppError::bad_request("测速端口不能重复"));
+        }
+        let tag = tags
+            .tag_at(index)
+            .ok_or_else(|| AppError::internal("节点 tag 映射缺失"))?;
+        let Some(outbound) = build_outbound(proxy, tag) else {
             return Err(AppError::bad_request(format!(
                 "节点 {} 不受 xray 支持",
                 proxy.name
@@ -446,7 +547,7 @@ pub fn build_probe_config(proxies: &[Proxy], ports: &[u16]) -> AppResult<Value> 
         rules.push(json!({
             "type": "field",
             "inboundTag": [inbound_tag],
-            "outboundTag": proxy.name
+            "outboundTag": tag
         }));
     }
     outbounds.push(json!({ "tag": "DIRECT", "protocol": "freedom", "settings": {} }));
@@ -473,6 +574,7 @@ pub fn create_xray_config(
         return Err(AppError::bad_request("监听端口与控制端口不能相同"));
     }
     if let Some(socks_port) = options.socks_port {
+        let socks_port = validate_port(socks_port as u32, "SOCKS 端口")?;
         if socks_port == mixed_port {
             return Err(AppError::bad_request("监听端口与 SOCKS 端口不能相同"));
         }
@@ -480,22 +582,44 @@ pub fn create_xray_config(
             return Err(AppError::bad_request("SOCKS 端口与控制端口不能相同"));
         }
     }
+    validate_dns_options(&options.dns)?;
+    crate::config::check_dns_for(CoreKind::Xray, &options.dns)?;
     let mut outbounds: Vec<Value> = Vec::new();
-    let mut node_tags: Vec<String> = Vec::new();
-    for proxy in proxies {
-        if let Some(outbound) = build_outbound(proxy) {
-            node_tags.push(proxy.name.clone());
+    let supported: Vec<&Proxy> = proxies
+        .iter()
+        .filter(|proxy| supports_proxy(proxy))
+        .collect();
+    let tags = NodeTags::from_proxies(supported.iter().copied())?;
+    let source = if options.proxy_mode == ProxyMode::Rule {
+        let source = if options.rules.is_empty() {
+            without_no_resolve(&default_rules())
+        } else {
+            options.rules.clone()
+        };
+        let source = normalize_rules_for_nodes(&source, &tags)?;
+        if has_no_resolve_rules(&source) {
+            return Err(AppError::bad_request(
+                "Xray 不支持逐规则 no-resolve；请先移除该选项后再生成配置",
+            ));
+        }
+        validate_rules_for_core(CoreKind::Xray, &source)?;
+        source
+    } else {
+        Vec::new()
+    };
+    for (index, proxy) in supported.iter().enumerate() {
+        if let Some(outbound) = build_outbound(
+            proxy,
+            tags.tag_at(index)
+                .ok_or_else(|| AppError::internal("节点 tag 映射缺失"))?,
+        ) {
             outbounds.push(outbound);
         }
     }
     if outbounds.is_empty() {
         return Err(AppError::conflict("订阅节点协议均不受 xray 支持"));
     }
-    let selected = if node_tags.contains(&options.selected_node) {
-        options.selected_node.clone()
-    } else {
-        node_tags[0].clone()
-    };
+    let selected = tags.selected(&options.selected_node);
     outbounds.push(json!({ "tag": "DIRECT", "protocol": "freedom", "settings": {} }));
     outbounds.push(json!({ "tag": "REJECT", "protocol": "blackhole", "settings": {} }));
     let listen = if options.lan_share {
@@ -503,13 +627,14 @@ pub fn create_xray_config(
     } else {
         "127.0.0.1"
     };
-    let mut rules = build_routing(runtime_dir, options, &node_tags, &selected);
+    let api_tag = "api".to_string();
+    let mut rules = build_routing(runtime_dir, options, &tags, &selected, &source)?;
     rules.insert(
         0,
         json!({
             "type": "field",
-            "inboundTag": ["api"],
-            "outboundTag": "api"
+            "inboundTag": [api_tag.clone()],
+            "outboundTag": api_tag.clone()
         }),
     );
     let mut inbounds = vec![json!({
@@ -533,7 +658,7 @@ pub fn create_xray_config(
         }
     }
     inbounds.push(json!({
-        "tag": "api",
+        "tag": api_tag.clone(),
         "listen": "127.0.0.1",
         "port": controller_port,
         "protocol": "dokodemo-door",
@@ -541,7 +666,7 @@ pub fn create_xray_config(
     }));
     let mut root = json!({
         "log": { "loglevel": "warning" },
-        "api": { "tag": "api", "services": ["StatsService"] },
+        "api": { "tag": api_tag, "services": ["StatsService"] },
         "stats": {},
         "policy": {
             "system": {
@@ -739,6 +864,8 @@ mod tests {
     fn probe_config_rejects_mismatched_inputs() {
         let proxies = vec![proxy("A", "vless", &[("uuid", json!("id"))])];
         assert!(build_probe_config(&proxies, &[1, 2]).is_err());
+        assert!(build_probe_config(&proxies, &[0]).is_err());
+        assert!(build_probe_config(&[proxies[0].clone(), proxies[0].clone()], &[1, 1]).is_err());
         assert!(build_probe_config(&[], &[]).is_err());
     }
 }

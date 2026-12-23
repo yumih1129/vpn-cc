@@ -198,8 +198,7 @@ mod imp {
                 location.clone()
             };
             let current = is_link && target == exe;
-            let ours =
-                is_link && target.file_name().and_then(|name| name.to_str()) == Some(BIN_NAME);
+            let ours = current;
             entries.push(Entry {
                 exists: target.exists(),
                 kind: if is_link { "symlink" } else { "file" },
@@ -283,10 +282,22 @@ mod imp {
 
     pub fn remove(exe: &Path) -> AppResult<RemoveOutcome> {
         let mut removed = Vec::new();
+        let mut failures = Vec::new();
         for entry in candidate_entries(exe) {
-            if entry.ours && std::fs::remove_file(&entry.location).is_ok() {
-                removed.push(entry.location.display().to_string());
+            if !entry.current {
+                continue;
             }
+            match std::fs::remove_file(&entry.location) {
+                Ok(()) => removed.push(entry.location.display().to_string()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => failures.push(format!("{}：{error}", entry.location.display())),
+            }
+        }
+        if !failures.is_empty() {
+            return Err(AppError::internal(format!(
+                "无法取消注册的命令链接：{}",
+                failures.join("；")
+            )));
         }
         Ok(RemoveOutcome {
             method: "symlink",
@@ -303,6 +314,83 @@ mod imp {
     const KEY: &str = r"HKCU\Environment";
     const NAME: &str = "Path";
     const DEFAULT_KIND: &str = "REG_EXPAND_SZ";
+
+    #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+    struct PathOwnership {
+        #[serde(default)]
+        entries: Vec<OwnedPath>,
+    }
+
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    struct OwnedPath {
+        directory: String,
+        target: String,
+    }
+
+    fn same_path(left: &str, right: &str) -> bool {
+        normalize_dir(left).eq_ignore_ascii_case(&normalize_dir(right))
+    }
+
+    fn ownership_path() -> PathBuf {
+        paths::data_directory().join("cli-path.json")
+    }
+
+    fn read_ownership() -> AppResult<Option<PathOwnership>> {
+        let path = ownership_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|error| AppError::internal(format!("读取 PATH 所有权记录失败：{error}"))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(AppError::internal(format!(
+                "读取 PATH 所有权记录失败：{error}"
+            ))),
+        }
+    }
+
+    fn write_ownership(record: &PathOwnership) -> AppResult<()> {
+        crate::store::atomic_write_json(&ownership_path(), record)
+    }
+
+    fn owned_entries(record: &PathOwnership, exe: &Path) -> Vec<OwnedPath> {
+        let target = exe.display().to_string();
+        record
+            .entries
+            .iter()
+            .filter(|entry| same_path(&entry.target, &target))
+            .cloned()
+            .collect()
+    }
+
+    fn record_ownership(exe: &Path, directory: &str) -> AppResult<()> {
+        let mut record = read_ownership()?.unwrap_or_default();
+        let target = exe.display().to_string();
+        if !record.entries.iter().any(|entry| {
+            same_path(&entry.directory, directory) && same_path(&entry.target, &target)
+        }) {
+            record.entries.push(OwnedPath {
+                directory: directory.to_string(),
+                target,
+            });
+        }
+        write_ownership(&record)
+    }
+
+    fn clear_ownership(exe: &Path) -> AppResult<()> {
+        let Some(mut record) = read_ownership()? else {
+            return Ok(());
+        };
+        let target = exe.display().to_string();
+        record
+            .entries
+            .retain(|entry| !same_path(&entry.target, &target));
+        if record.entries.is_empty() {
+            let _ = std::fs::remove_file(ownership_path());
+            Ok(())
+        } else {
+            write_ownership(&record)
+        }
+    }
 
     fn exe_dir_text(exe: &Path) -> String {
         exe.parent()
@@ -360,6 +448,31 @@ mod imp {
         Ok(())
     }
 
+    fn rollback_path_write(
+        directory: &str,
+        original: Option<&(String, String)>,
+        updated: &str,
+    ) -> AppResult<()> {
+        let Some((kind, value)) = query_user_path()? else {
+            return Ok(());
+        };
+        if !same_path_value(&value, updated) {
+            return Err(AppError::conflict(
+                "PATH 已被其他进程修改，未自动回滚以避免删除并发写入的条目；请手动检查用户 PATH",
+            ));
+        }
+        let (_, removed) = path_without_dir(&value, directory);
+        if removed {
+            let restored = original.map(|(_, value)| value.as_str()).unwrap_or("");
+            write_user_path(kind, restored)?;
+        }
+        Ok(())
+    }
+
+    fn same_path_value(left: &str, right: &str) -> bool {
+        left.trim().eq_ignore_ascii_case(right.trim())
+    }
+
     fn notify_environment_change() {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -375,6 +488,11 @@ mod imp {
         let current = query_user_path()?;
         let (_, value) = current.unwrap_or((DEFAULT_KIND.to_string(), String::new()));
         let present = path_contains_dir(&value, &dir);
+        let owned = read_ownership()?.as_ref().is_some_and(|record| {
+            owned_entries(record, exe)
+                .iter()
+                .any(|entry| same_path(&entry.directory, &dir))
+        });
         let entries = if present {
             vec![Entry {
                 location: PathBuf::from(&dir),
@@ -382,7 +500,7 @@ mod imp {
                 kind: "path",
                 current: true,
                 exists: true,
-                ours: true,
+                ours: owned,
             }]
         } else {
             Vec::new()
@@ -399,14 +517,15 @@ mod imp {
 
     pub fn install(exe: &Path) -> AppResult<InstallOutcome> {
         let dir = exe_dir_text(exe);
-        let (kind, value) = query_user_path()?.unwrap_or((DEFAULT_KIND.to_string(), String::new()));
+        let original = query_user_path()?;
+        let (kind, value) = original.unwrap_or((DEFAULT_KIND.to_string(), String::new()));
         if path_contains_dir(&value, &dir) {
             return Ok(InstallOutcome {
                 already: true,
                 method: "path",
                 location: dir,
                 target: exe.display().to_string(),
-                hint: "提示：新开终端后可直接运行 vpn-cc".to_string(),
+                hint: "提示：目录已在用户 PATH 中；未写入所有权记录".to_string(),
             });
         }
         let updated = if value.trim().is_empty() {
@@ -415,6 +534,16 @@ mod imp {
             format!("{};{}", value.trim_end_matches(';'), dir)
         };
         write_user_path(&kind, &updated)?;
+        if let Err(error) = record_ownership(exe, &dir) {
+            let rollback = rollback_path_write(&dir, original.as_ref(), &updated);
+            return Err(match rollback {
+                Ok(()) => error,
+                Err(rollback) => AppError::internal(format!(
+                    "{}；同时撤销 PATH 修改失败：{}",
+                    error.message, rollback.message
+                )),
+            });
+        }
         Ok(InstallOutcome {
             already: false,
             method: "path",
@@ -425,24 +554,40 @@ mod imp {
     }
 
     pub fn remove(exe: &Path) -> AppResult<RemoveOutcome> {
-        let dir = exe_dir_text(exe);
+        let Some(record) = read_ownership()? else {
+            return Err(AppError::conflict(
+                "未找到 PATH 所有权记录；为保护原有 PATH，已拒绝修改。请手动确认后处理",
+            ));
+        };
+        let owned = owned_entries(&record, exe);
+        if owned.is_empty() {
+            return Err(AppError::conflict(
+                "未找到当前可执行文件的 PATH 所有权记录；为保护原有 PATH，已拒绝修改",
+            ));
+        }
         let Some((kind, value)) = query_user_path()? else {
+            clear_ownership(exe)?;
             return Ok(RemoveOutcome {
                 method: "path",
                 removed: Vec::new(),
             });
         };
-        let (updated, removed) = path_without_dir(&value, &dir);
-        if !removed {
-            return Ok(RemoveOutcome {
-                method: "path",
-                removed: Vec::new(),
-            });
+        let mut updated = value;
+        let mut removed = Vec::new();
+        for entry in owned {
+            let (next, changed) = path_without_dir(&updated, &entry.directory);
+            if changed {
+                removed.push(entry.directory);
+                updated = next;
+            }
         }
-        write_user_path(&kind, &updated)?;
+        if !removed.is_empty() {
+            write_user_path(&kind, &updated)?;
+        }
+        clear_ownership(exe)?;
         Ok(RemoveOutcome {
             method: "path",
-            removed: vec![dir],
+            removed,
         })
     }
 }

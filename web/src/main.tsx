@@ -4,7 +4,9 @@ import App from './App'
 import { initToken } from './lib/api'
 import './index.css'
 
-initToken()
+try {
+  initToken()
+} catch {}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

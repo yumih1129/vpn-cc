@@ -57,6 +57,32 @@ fn url_port(url: &Url) -> u16 {
     url.port().unwrap_or(0)
 }
 
+fn parse_ws_headers(raw: &str) -> AppResult<serde_json::Map<String, serde_json::Value>> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        let object = value
+            .as_object()
+            .ok_or_else(|| AppError::bad_request("WebSocket headers 必须是对象"))?;
+        if object
+            .values()
+            .any(|value| !value.is_string() || value.as_str().is_some_and(|text| text.is_empty()))
+        {
+            return Err(AppError::bad_request("WebSocket headers 值必须是字符串"));
+        }
+        return Ok(object.clone());
+    }
+    let mut headers = serde_json::Map::new();
+    for part in raw.split(';') {
+        let (key, value) = part
+            .split_once('=')
+            .ok_or_else(|| AppError::bad_request("WebSocket headers 格式无效"))?;
+        if key.is_empty() || value.is_empty() {
+            return Err(AppError::bad_request("WebSocket headers 格式无效"));
+        }
+        headers.insert(key.to_string(), json_text(value));
+    }
+    Ok(headers)
+}
+
 fn add_transport(proxy: &mut Proxy, params: &Params, host: &str) -> AppResult<()> {
     let network = params
         .get("net")
@@ -87,9 +113,17 @@ fn add_transport(proxy: &mut Proxy, params: &Params, host: &str) -> AppResult<()
         if let Some(path) = transport_path {
             opts.insert("path".to_string(), json_text(path));
         }
-        if !transport_host.is_empty() {
-            let mut headers = serde_json::Map::new();
+        let mut headers = params
+            .get("headers")
+            .or_else(|| params.get("ws-headers"))
+            .map(parse_ws_headers)
+            .transpose()?
+            .unwrap_or_default();
+        if !transport_host.is_empty() && !headers.keys().any(|key| key.eq_ignore_ascii_case("host"))
+        {
             headers.insert("Host".to_string(), json_text(transport_host));
+        }
+        if !headers.is_empty() {
             opts.insert("headers".to_string(), serde_json::Value::Object(headers));
         }
         proxy
@@ -143,11 +177,11 @@ fn add_tls(proxy: &mut Proxy, params: &Params, security: &str) {
             .get("security")
             .or_else(|| params.get("tls"))
             .unwrap_or("")
-            .to_string()
+            .to_ascii_lowercase()
     } else {
-        security.to_string()
+        security.to_ascii_lowercase()
     };
-    let tls_enabled = mode != "none" && (!mode.is_empty() || params.has("sni"));
+    let tls_enabled = boolean_param(&mode) || (mode.is_empty() && params.has("sni"));
     proxy
         .options
         .insert("tls".to_string(), serde_json::Value::Bool(tls_enabled));
@@ -167,7 +201,10 @@ fn add_tls(proxy: &mut Proxy, params: &Params, security: &str) {
         .map(boolean_param)
         .unwrap_or(false)
         || params.get("insecure").map(boolean_param).unwrap_or(false)
-        || params.get("allow_insecure") == Some("1");
+        || params
+            .get("allow_insecure")
+            .map(boolean_param)
+            .unwrap_or(false);
     if insecure {
         proxy.options.insert(
             "skip-cert-verify".to_string(),
@@ -183,15 +220,17 @@ fn add_tls(proxy: &mut Proxy, params: &Params, security: &str) {
             .options
             .insert("client-fingerprint".to_string(), json_text(fingerprint));
     }
-    if let Some(alpn) = params.get("alpn").filter(|value| !value.is_empty()) {
-        let values: Vec<serde_json::Value> = alpn
-            .split(',')
-            .filter(|part| !part.is_empty())
-            .map(json_text)
-            .collect();
-        proxy
-            .options
-            .insert("alpn".to_string(), serde_json::Value::Array(values));
+    if !proxy.options.contains_key("alpn") {
+        if let Some(alpn) = params.get("alpn").filter(|value| !value.is_empty()) {
+            let values: Vec<serde_json::Value> = alpn
+                .split(',')
+                .filter(|part| !part.is_empty())
+                .map(json_text)
+                .collect();
+            proxy
+                .options
+                .insert("alpn".to_string(), serde_json::Value::Array(values));
+        }
     }
     if mode == "reality" {
         proxy
@@ -204,10 +243,24 @@ fn add_tls(proxy: &mut Proxy, params: &Params, security: &str) {
         if let Some(short_id) = params.get("sid").filter(|value| !value.is_empty()) {
             reality.insert("short-id".to_string(), json_text(short_id));
         }
+        if let Some(spider) = params.get("spx").filter(|value| !value.is_empty()) {
+            reality.insert("spider-x".to_string(), json_text(spider));
+        }
         proxy.options.insert(
             "reality-opts".to_string(),
             serde_json::Value::Object(reality),
         );
+    }
+}
+
+fn add_packet_encoding(proxy: &mut Proxy, params: &Params) {
+    if let Some(value) = params
+        .get("packetEncoding")
+        .or_else(|| params.get("packet-encoding"))
+    {
+        proxy
+            .options
+            .insert("packet-encoding".to_string(), json_text(value));
     }
 }
 
@@ -223,11 +276,12 @@ pub fn parse_share_link(line: &str) -> AppResult<Proxy> {
             let label = if scheme.is_empty() {
                 "未知".to_string()
             } else {
-                scheme
+                super::sanitize_reason(&scheme)
             };
             Err(AppError::bad_request(format!("不支持的协议：{label}")))
         }
     }
+    .map_err(|error| AppError::new(super::sanitize_reason(&error.message), error.code))
 }
 
 fn parse_ss(line: &str) -> AppResult<Proxy> {
@@ -284,7 +338,7 @@ fn parse_ss(line: &str) -> AppResult<Proxy> {
         let plugin_name = parts.first().cloned().unwrap_or_default();
         let plugin_args: Vec<String> = parts.iter().skip(1).cloned().collect();
         if matches!(plugin_name.as_str(), "obfs-local" | "simple-obfs") {
-            options.insert("plugin".to_string(), json_text("obfs"));
+            options.insert("plugin".to_string(), json_text("obfs-local"));
             let mut plugin_opts = serde_json::Map::new();
             plugin_opts.insert("mode".to_string(), json_text("http"));
             for part in &plugin_args {
@@ -313,13 +367,15 @@ fn parse_ss(line: &str) -> AppResult<Proxy> {
                 .find(|part| part.starts_with("host="))
                 .map(|part| part[5..].to_string())
                 .unwrap_or_default();
-            let path_option = plugin_args
-                .iter()
-                .find(|part| part.starts_with("path="))
-                .map(|part| part[5..].to_string())
-                .unwrap_or_else(|| "/".to_string());
+            let path_option = plugin_args.iter().find_map(|part| {
+                part.strip_prefix("path=")
+                    .map(|value| value.to_string())
+                    .filter(|value| !value.is_empty())
+            });
             plugin_opts.insert("host".to_string(), json_text(host_option));
-            plugin_opts.insert("path".to_string(), json_text(path_option));
+            if let Some(path_option) = path_option {
+                plugin_opts.insert("path".to_string(), json_text(path_option));
+            }
             options.insert(
                 "plugin-opts".to_string(),
                 serde_json::Value::Object(plugin_opts),
@@ -345,7 +401,9 @@ fn parse_ss(line: &str) -> AppResult<Proxy> {
 
 fn json_port(value: &serde_json::Value) -> u16 {
     let raw = match value {
-        serde_json::Value::Number(number) => number.as_u64().map(|port| port as u32),
+        serde_json::Value::Number(number) => {
+            number.as_u64().and_then(|port| u32::try_from(port).ok())
+        }
         serde_json::Value::String(text) => text.trim().parse::<u32>().ok(),
         _ => None,
     };
@@ -372,7 +430,24 @@ fn parse_vmess(line: &str) -> AppResult<Proxy> {
             })
     };
     let mut raw_params = BTreeMap::new();
-    for key in ["net", "host", "path", "tls", "sni"] {
+    for key in [
+        "net",
+        "host",
+        "path",
+        "tls",
+        "sni",
+        "security",
+        "pbk",
+        "sid",
+        "spx",
+        "fp",
+        "client-fingerprint",
+        "allowInsecure",
+        "insecure",
+        "allow_insecure",
+        "packetEncoding",
+        "packet-encoding",
+    ] {
         if let Some(item) = text_field(key) {
             raw_params.insert(key.to_string(), item);
         }
@@ -391,7 +466,12 @@ fn parse_vmess(line: &str) -> AppResult<Proxy> {
         .map(|text| text.to_string())
         .unwrap_or_else(|| format!("{host}:{port}"));
     let alter_id = text_field("aid")
-        .and_then(|text| text.trim().parse::<u64>().ok())
+        .map(|text| {
+            text.trim()
+                .parse::<u32>()
+                .map_err(|_| AppError::bad_request("VMess alterId 必须是非负整数且不超过 u32 上限"))
+        })
+        .transpose()?
         .unwrap_or(0);
     let cipher = value
         .get("scy")
@@ -407,6 +487,9 @@ fn parse_vmess(line: &str) -> AppResult<Proxy> {
     );
     options.insert("cipher".to_string(), json_text(cipher));
     options.insert("udp".to_string(), serde_json::Value::Bool(true));
+    if let Some(alpn) = value.get("alpn").filter(|value| !value.is_null()) {
+        options.insert("alpn".to_string(), alpn.clone());
+    }
     let mut proxy = Proxy {
         name,
         kind: "vmess".to_string(),
@@ -419,13 +502,18 @@ fn parse_vmess(line: &str) -> AppResult<Proxy> {
         Some(serde_json::Value::Bool(true)) => "true".to_string(),
         _ => String::new(),
     };
-    let security = if matches!(tls_flag.as_str(), "tls" | "true" | "1") {
-        "tls"
+    let security = if tls_flag == "reality" {
+        "reality".to_string()
+    } else if matches!(tls_flag.as_str(), "tls" | "true" | "1") {
+        "tls".to_string()
+    } else if let Some(security) = value.get("security").and_then(|item| item.as_str()) {
+        security.to_ascii_lowercase()
     } else {
-        "none"
+        "none".to_string()
     };
-    add_tls(&mut proxy, &params, security);
+    add_tls(&mut proxy, &params, &security);
     add_transport(&mut proxy, &params, "")?;
+    add_packet_encoding(&mut proxy, &params);
     normalize_common(proxy)
 }
 
@@ -454,6 +542,7 @@ fn parse_vless(line: &str) -> AppResult<Proxy> {
     };
     add_tls(&mut proxy, &params, &security);
     add_transport(&mut proxy, &params, "")?;
+    add_packet_encoding(&mut proxy, &params);
     normalize_common(proxy)
 }
 
@@ -482,6 +571,7 @@ fn parse_trojan(line: &str) -> AppResult<Proxy> {
     };
     add_tls(&mut proxy, &params, &security);
     add_transport(&mut proxy, &params, "")?;
+    add_packet_encoding(&mut proxy, &params);
     normalize_common(proxy)
 }
 
@@ -536,10 +626,17 @@ fn parse_hysteria2(line: &str) -> AppResult<Proxy> {
     }
     if let Some(ports) = params
         .get("mport")
-        .or_else(|| params.get("ports"))
         .filter(|value| !value.is_empty())
+        .or_else(|| params.get("ports").filter(|value| !value.is_empty()))
     {
         options.insert("ports".to_string(), json_text(ports));
+    }
+    if let Some(interval) = params
+        .get("hop-interval")
+        .filter(|value| !value.is_empty())
+        .or_else(|| params.get("hopInterval").filter(|value| !value.is_empty()))
+    {
+        options.insert("hop-interval".to_string(), json_text(interval));
     }
     normalize_common(Proxy {
         name: name_from_url(&url, format!("{host}:{port}")),
@@ -565,6 +662,17 @@ mod tests {
     fn hysteria_short_prefix_with_multibyte_suffix_does_not_panic() {
         assert!(parse_share_link("hy2:节点名称").is_err());
         assert!(parse_share_link("hy2:/中文").is_err());
+    }
+
+    #[test]
+    fn hysteria2_ignores_empty_optional_parameters() {
+        let proxy = parse_share_link(
+            "hysteria2://pass@hy.example.com:443?obfs=&mport=&hop-interval=#empty",
+        )
+        .expect("空可选参数应可忽略");
+        assert!(!proxy.options.contains_key("obfs"));
+        assert!(!proxy.options.contains_key("ports"));
+        assert!(!proxy.options.contains_key("hop-interval"));
     }
 
     #[test]

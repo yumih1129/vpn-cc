@@ -1,11 +1,18 @@
 use std::collections::BTreeMap;
 
+use serde_json::json;
+
 use vpn_cc::config::mihomo::{create_mihomo_config, serialize_mihomo_config, ConfigOptions};
-use vpn_cc::config::singbox::{self, create_singbox_config, SingBoxOptions, SingBoxSchema};
+use vpn_cc::config::singbox::{
+    self, create_singbox_config, create_singbox_config_with_runtime_dir, SingBoxOptions,
+    SingBoxSchema,
+};
 use vpn_cc::config::xray::{self, create_xray_config, XrayOptions};
 use vpn_cc::config::{
-    check_dns_for, effective_rules, is_geo_rule, is_geoip_rule, is_geosite_rule, normalize_rules,
-    DnsOptions, Proxy, ProxyMode,
+    check_dns_for, dns_has_multiple_upstreams, effective_rules, is_geo_rule, is_geoip_rule,
+    is_geosite_rule, normalize_dns_servers, normalize_rules, normalize_rules_for_nodes,
+    rule_support, unsupported_rules_for_core, validate_rules_for_core, DnsOptions, NodeTags, Proxy,
+    ProxyMode, MAX_DNS_SERVERS, MAX_RULES,
 };
 use vpn_cc::core::CoreKind;
 
@@ -34,6 +41,94 @@ fn options(mode: ProxyMode, rules: Vec<String>) -> ConfigOptions {
         ipv6: false,
         sniffer: false,
         lan_share: false,
+    }
+}
+
+fn pb_varint(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn pb_bytes(field: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = pb_varint(((field as u64) << 3) | 2);
+    out.extend(pb_varint(data.len() as u64));
+    out.extend_from_slice(data);
+    out
+}
+
+fn pb_uint(field: u32, value: u64) -> Vec<u8> {
+    let mut out = pb_varint((field as u64) << 3);
+    out.extend(pb_varint(value));
+    out
+}
+
+fn encode_geosite(entries: &[(&str, &[(u64, &str)])]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (code, domains) in entries {
+        let mut entry = pb_bytes(1, code.as_bytes());
+        for (kind, value) in domains.iter() {
+            let mut domain = pb_uint(1, *kind);
+            domain.extend(pb_bytes(2, value.as_bytes()));
+            entry.extend(pb_bytes(2, &domain));
+        }
+        list.extend(pb_bytes(1, &entry));
+    }
+    list
+}
+
+fn encode_geoip(entries: &[(&str, &[([u8; 4], u64)])]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (code, cidrs) in entries {
+        let mut entry = pb_bytes(1, code.as_bytes());
+        for (ip, prefix) in cidrs.iter() {
+            let mut cidr = pb_bytes(1, ip);
+            cidr.extend(pb_uint(2, *prefix));
+            entry.extend(pb_bytes(2, &cidr));
+        }
+        list.extend(pb_bytes(1, &entry));
+    }
+    list
+}
+
+fn sample_geosite() -> Vec<u8> {
+    encode_geosite(&[
+        ("private", &[(2u64, "localhost")]),
+        ("apple-cn", &[(2u64, "apple.com")]),
+        ("google@cn", &[(2u64, "google.cn")]),
+        ("cn", &[(2u64, "cn"), (0u64, "keyword-cn")]),
+        ("geolocation-!cn", &[(2u64, "example.org")]),
+    ])
+}
+
+fn sample_geoip() -> Vec<u8> {
+    encode_geoip(&[("cn", &[([1, 0, 2, 0], 24u64)])])
+}
+
+fn write_verified_geo(dir: &std::path::Path, geosite: &[u8], geoip: &[u8]) {
+    use sha2::{Digest, Sha256};
+    std::fs::create_dir_all(dir).expect("创建 Geo 临时目录");
+    for (name, bytes) in [("GeoSite.dat", geosite), ("geoip.dat", geoip)] {
+        std::fs::write(dir.join(name), bytes).expect("写入 Geo 数据");
+        let digest = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        std::fs::write(
+            dir.join(format!("{name}.ready")),
+            format!("bytes={}\nsha256={digest}\n", bytes.len()),
+        )
+        .expect("写入 Geo 校验标记");
     }
 }
 
@@ -154,6 +249,7 @@ fn normalizes_and_rejects_rules() {
         vec!["DOMAIN-SUFFIX,example.com,PROXY", "MATCH,PROXY"]
     );
     assert!(normalize_rules(&["MATCH".to_string()]).is_err());
+    assert!(normalize_rules(&["DST-PORT,80,443-8443,DIRECT,no-resolve".to_string()]).is_err());
     assert!(normalize_rules(&["MATCH,DIRECTX".to_string()]).is_err());
     assert!(normalize_rules(&[]).is_err());
     let too_many: Vec<String> = (0..129).map(|_| "MATCH,PROXY".to_string()).collect();
@@ -218,8 +314,12 @@ fn singbox_options(mode: ProxyMode, rules: Vec<String>) -> SingBoxOptions {
 }
 
 #[test]
-fn singbox_rule_mode_translates_geosite_and_geoip() {
-    let config = create_singbox_config(
+fn singbox_rule_mode_generates_local_rule_sets_from_verified_geo() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-singbox-geo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_verified_geo(&dir, &sample_geosite(), &sample_geoip());
+    let config = create_singbox_config_with_runtime_dir(
+        &dir,
         &[singbox_proxy("A")],
         &singbox_options(ProxyMode::Rule, Vec::new()),
     )
@@ -240,36 +340,50 @@ fn singbox_rule_mode_translates_geosite_and_geoip() {
             "geoip-cn",
             "geosite-geolocation-!cn"
         ],
-        "默认规则里的 GEOSITE / GEOIP 应转成 sing-box rule_set"
+        "默认规则里的 GEOSITE / GEOIP 应转成 sing-box 本地 rule_set"
     );
-    let url_of = |tag: &str| -> String {
-        rule_sets
+    for set in rule_sets {
+        assert_eq!(set["type"], "local");
+        assert_eq!(set["format"], "source");
+        assert!(set.get("url").is_none(), "不应依赖远程规则集：{set}");
+        assert!(set.get("http_client").is_none());
+        assert!(set.get("download_detour").is_none());
+        let relative = set["path"].as_str().expect("本地规则集路径");
+        assert!(relative.starts_with("singbox-rulesets/"));
+        let file = dir.join(relative);
+        let content: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).expect("读取本地规则集"))
+                .expect("解析本地规则集 JSON");
+        assert_eq!(content["version"], 2);
+        assert!(content["rules"]
+            .as_array()
+            .is_some_and(|rules| !rules.is_empty()));
+    }
+    let content_of = |tag: &str| -> serde_json::Value {
+        let set = rule_sets
             .iter()
             .find(|set| set["tag"] == tag)
-            .and_then(|set| set["url"].as_str())
-            .unwrap_or_default()
-            .to_string()
+            .expect("规则集存在");
+        let path = dir.join(set["path"].as_str().expect("路径"));
+        serde_json::from_str(&std::fs::read_to_string(path).expect("读取规则集")).expect("JSON")
     };
-    assert_eq!(
-        url_of("geosite-private"),
-        "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-private.srs"
-    );
-    assert_eq!(
-        url_of("geosite-apple@cn"),
-        "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-apple@cn.srs"
-    );
-    assert_eq!(
-        url_of("geoip-cn"),
-        "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs"
-    );
-    assert!(
-        rule_sets
-            .iter()
-            .all(|set| set["http_client"] == "direct-http"),
-        "远程规则集应通过直连的 http_client 拉取"
-    );
-    assert_eq!(config["http_clients"][0]["tag"], "direct-http");
-    assert_eq!(route["default_http_client"], "direct-http");
+    let private = content_of("geosite-private");
+    assert!(private["rules"][0]["domain_suffix"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item == "localhost")));
+    let cn = content_of("geosite-cn");
+    assert!(cn["rules"][0]["domain_suffix"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item == "cn")));
+    assert!(cn["rules"][0]["domain_keyword"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item == "keyword-cn")));
+    let geoip = content_of("geoip-cn");
+    assert!(geoip["rules"][0]["ip_cidr"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item == "1.0.2.0/24")));
+    assert!(config.get("http_clients").is_none());
+    assert!(route.get("default_http_client").is_none());
     let rules = route["rules"].as_array().expect("规则列表");
     for tag in ["geosite-private", "geosite-cn", "geoip-cn"] {
         assert!(
@@ -287,7 +401,8 @@ fn singbox_rule_mode_translates_geosite_and_geoip() {
     );
     assert_eq!(route["final"], "PROXY");
 
-    let custom = create_singbox_config(
+    let custom = create_singbox_config_with_runtime_dir(
+        &dir,
         &[singbox_proxy("A")],
         &singbox_options(
             ProxyMode::Rule,
@@ -305,8 +420,58 @@ fn singbox_rule_mode_translates_geosite_and_geoip() {
         .iter()
         .filter_map(|set| set["tag"].as_str())
         .collect();
-    assert_eq!(custom_tags, vec!["geosite-geolocation-!cn"]);
+    assert_eq!(custom_tags, vec!["geosite-geolocation-!cn", "geosite-cn"]);
+    assert!(custom["dns"]["rules"]
+        .as_array()
+        .expect("DNS 规则")
+        .iter()
+        .any(|rule| rule["rule_set"][0] == "geosite-cn" && rule["server"] == "dns-cn-0"));
     assert_eq!(custom["route"]["final"], "DIRECT");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn singbox_degrades_without_verified_geo_and_never_uses_remote_rule_sets() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-singbox-nogeo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    std::fs::write(dir.join("GeoSite.dat"), sample_geosite()).expect("写入未校验 GeoSite");
+    std::fs::write(dir.join("geoip.dat"), sample_geoip()).expect("写入未校验 GeoIP");
+    let config = create_singbox_config_with_runtime_dir(
+        &dir,
+        &[singbox_proxy("A")],
+        &singbox_options(ProxyMode::Rule, Vec::new()),
+    )
+    .expect("无 Geo 数据也应可生成配置");
+    assert!(config["route"]["rule_set"]
+        .as_array()
+        .expect("rule_set 列表")
+        .is_empty());
+    let serialized = config.to_string();
+    assert!(!serialized.contains(".srs"));
+    assert!(!serialized.contains("jsdelivr"));
+    assert!(!serialized.contains("\"url\""));
+    let rules = config["route"]["rules"].as_array().expect("规则列表");
+    assert!(rules
+        .iter()
+        .all(|rule| !rule.to_string().contains("geosite") && !rule.to_string().contains("geoip")));
+
+    let malformed =
+        std::env::temp_dir().join(format!("vpn-cc-singbox-badgeo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&malformed);
+    write_verified_geo(&malformed, b"not-protobuf", b"not-protobuf");
+    let config = create_singbox_config_with_runtime_dir(
+        &malformed,
+        &[singbox_proxy("A")],
+        &singbox_options(ProxyMode::Rule, Vec::new()),
+    )
+    .expect("损坏的 Geo 数据应降级而不是阻断启动");
+    assert!(config["route"]["rule_set"]
+        .as_array()
+        .expect("rule_set 列表")
+        .is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&malformed);
 }
 
 #[test]
@@ -403,7 +568,7 @@ fn xray_rule_mode_translates_geosite_and_geoip() {
             ProxyMode::Rule,
             vec![
                 "DOMAIN-KEYWORD,ads,DIRECT".to_string(),
-                "PROCESS-NAME,curl,PROXY".to_string(),
+                "IP-CIDR,10.0.0.0/8,PROXY".to_string(),
                 "MATCH,DIRECT".to_string(),
             ],
         ),
@@ -443,6 +608,16 @@ fn rule_support_lists_match_translators() {
     for kind in xray::supported_rule_kinds() {
         let rule = if *kind == "MATCH" {
             "MATCH,PROXY".to_string()
+        } else if *kind == "DST-PORT" {
+            format!("{kind},443,DIRECT")
+        } else if *kind == "NETWORK" {
+            format!("{kind},tcp,DIRECT")
+        } else if *kind == "IP-CIDR" {
+            format!("{kind},10.0.0.0/8,DIRECT")
+        } else if *kind == "IP-CIDR6" {
+            format!("{kind},::1/128,DIRECT")
+        } else if *kind == "GEOIP" {
+            "GEOIP,cn,DIRECT".to_string()
         } else {
             format!("{kind},sample,DIRECT")
         };
@@ -463,10 +638,7 @@ fn rule_support_lists_match_translators() {
                 2,
                 "MATCH 规则应只产生 API 与兜底规则：{kind}"
             );
-            assert_eq!(
-                translated[0]["outboundTag"], "api",
-                "首条规则应为 API 入站"
-            );
+            assert_eq!(translated[0]["outboundTag"], "api", "首条规则应为 API 入站");
             assert_eq!(
                 translated[1]["outboundTag"], "A",
                 "MATCH,PROXY 应走所选节点"
@@ -489,6 +661,14 @@ fn rule_support_lists_match_translators() {
             "MATCH,DIRECT".to_string()
         } else if *kind == "GEOIP" {
             "GEOIP,CN,DIRECT".to_string()
+        } else if *kind == "DST-PORT" {
+            format!("{kind},443,DIRECT")
+        } else if *kind == "NETWORK" {
+            format!("{kind},tcp,DIRECT")
+        } else if *kind == "IP-CIDR" {
+            format!("{kind},10.0.0.0/8,DIRECT")
+        } else if *kind == "IP-CIDR6" {
+            format!("{kind},::1/128,DIRECT")
         } else {
             format!("{kind},sample,DIRECT")
         };
@@ -622,6 +802,8 @@ fn rejects_match_rule_before_the_last_entry() {
 fn detects_geo_rules_nested_in_logical_rules() {
     assert!(is_geosite_rule("AND,((GEOSITE,cn),(NETWORK,tcp)),PROXY"));
     assert!(is_geoip_rule("NOT,((GEOIP,cn)),DIRECT"));
+    assert!(is_geoip_rule("SRC-GEOIP,cn,DIRECT"));
+    assert!(is_geoip_rule("AND,((SRC-GEOIP,cn),(NETWORK,tcp)),DIRECT"));
     assert!(is_geo_rule("OR,((GEOSITE,cn),(DOMAIN,a.com)),PROXY"));
     assert!(!is_geo_rule("DOMAIN,a.com,DIRECT"));
     assert!(
@@ -680,4 +862,1053 @@ fn singbox_port_range_and_node_match_target() {
     assert_eq!(range["port_range"], serde_json::json!(["8000:8010"]));
     assert_eq!(range["outbound"], "DIRECT");
     assert_eq!(config["route"]["final"], "A", "MATCH 应支持指向节点");
+}
+
+#[test]
+fn reserved_node_names_are_mapped_without_mutating_proxies() {
+    let proxies = vec![
+        singbox_proxy("DIRECT"),
+        singbox_proxy("PROXY"),
+        singbox_proxy("API"),
+        singbox_proxy("PROXY"),
+    ];
+    let original_names: Vec<String> = proxies.iter().map(|proxy| proxy.name.clone()).collect();
+    let rules = vec![
+        "DOMAIN,direct.example,PROXY".to_string(),
+        "DOMAIN,node.example,DIRECT (2)".to_string(),
+        "DOMAIN,proxy.example,PROXY (2)".to_string(),
+        "DOMAIN,duplicate.example,PROXY (3)".to_string(),
+        "MATCH,PROXY".to_string(),
+    ];
+    let mut sb = singbox_options(ProxyMode::Rule, rules.clone());
+    sb.selected_node = "DIRECT".to_string();
+    let config = create_singbox_config(&proxies, &sb).expect("sing-box 保留名映射");
+    assert_eq!(config["outbounds"][1]["tag"], "DIRECT (2)");
+    assert_eq!(config["outbounds"][0]["default"], "DIRECT (2)");
+    let sb_rules = config["route"]["rules"].as_array().expect("规则");
+    assert!(sb_rules.iter().any(|rule| rule["outbound"] == "DIRECT (2)"));
+    assert!(sb_rules.iter().any(|rule| rule["outbound"] == "PROXY (3)"));
+    assert_eq!(config["route"]["final"], "PROXY");
+
+    let mut mihomo_opts = options(ProxyMode::Rule, rules.clone());
+    mihomo_opts.geosite_ready = true;
+    let config = create_mihomo_config(&proxies, &mihomo_opts).expect("mihomo 保留名映射");
+    let members: Vec<&str> = config["proxy-groups"][0]["proxies"]
+        .as_sequence()
+        .expect("组成员")
+        .iter()
+        .filter_map(|name| name.as_str())
+        .collect();
+    assert_eq!(
+        members,
+        vec!["DIRECT (2)", "PROXY (2)", "API (2)", "PROXY (3)", "DIRECT"]
+    );
+    let mihomo_rules: Vec<&str> = config["rules"]
+        .as_sequence()
+        .expect("规则")
+        .iter()
+        .filter_map(|rule| rule.as_str())
+        .collect();
+    assert!(mihomo_rules.contains(&"DOMAIN,proxy.example,PROXY (2)"));
+    assert!(mihomo_rules.contains(&"DOMAIN,duplicate.example,PROXY (3)"));
+    assert!(mihomo_rules.contains(&"DOMAIN,node.example,DIRECT (2)"));
+
+    let mut xray_opts = xray_options(ProxyMode::Rule, rules);
+    xray_opts.selected_node = "DIRECT".to_string();
+    let dir = std::env::temp_dir().join(format!("vpn-cc-reserved-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let config = create_xray_config(&dir, &proxies, &xray_opts).expect("xray 保留名映射");
+    assert_eq!(config["outbounds"][0]["tag"], "DIRECT (2)");
+    assert_eq!(config["api"]["tag"], "api");
+    let xray_rules = config["routing"]["rules"].as_array().expect("规则");
+    assert!(xray_rules
+        .iter()
+        .any(|rule| rule["outboundTag"] == "PROXY (2)"));
+    assert!(xray_rules
+        .iter()
+        .any(|rule| rule["outboundTag"] == "PROXY (3)"));
+    let tags = vpn_cc::config::NodeTags::new(&proxies).expect("tag 映射");
+    assert_eq!(tags.original("PROXY (3)"), Some("PROXY"));
+    assert_eq!(tags.tag("direct"), None);
+    assert_eq!(
+        proxies
+            .iter()
+            .map(|proxy| proxy.name.as_str())
+            .collect::<Vec<_>>(),
+        original_names
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unsupported_selected_node_falls_back_to_first_supported_outbound() {
+    let mut unsupported = singbox_proxy("unsupported");
+    unsupported.kind = "wireguard".to_string();
+    let proxies = vec![unsupported, singbox_proxy("supported")];
+    let mut sb = singbox_options(ProxyMode::Rule, Vec::new());
+    sb.selected_node = "unsupported".to_string();
+    let config = create_singbox_config(&proxies, &sb).expect("sing-box 降级选择");
+    assert_eq!(config["outbounds"][1]["tag"], "supported");
+    assert_eq!(config["outbounds"][0]["default"], "supported");
+    assert_eq!(config["route"]["final"], "PROXY");
+
+    let dir = std::env::temp_dir().join(format!("vpn-cc-unsupported-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut xr = xray_options(ProxyMode::Global, Vec::new());
+    xr.selected_node = "unsupported".to_string();
+    let config = create_xray_config(&dir, &proxies, &xr).expect("xray 降级选择");
+    assert_eq!(config["routing"]["rules"][1]["outboundTag"], "supported");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_numeric_rule_values_fail_config_generation() {
+    let rules = vec![
+        "DST-PORT,0,DIRECT".to_string(),
+        "DST-PORT,65536,DIRECT".to_string(),
+        "DST-PORT,9000-8000,DIRECT".to_string(),
+        "IP-CIDR,10.0.0.0/99,DIRECT".to_string(),
+        "NETWORK,icmp,DIRECT".to_string(),
+        "MATCH,PROXY".to_string(),
+    ];
+    assert!(normalize_rules(&rules[..5]).is_err());
+    assert!(create_singbox_config(
+        &[singbox_proxy("A")],
+        &singbox_options(ProxyMode::Rule, rules.clone()),
+    )
+    .is_err());
+    let dir = std::env::temp_dir().join(format!("vpn-cc-invalid-rules-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    assert!(create_xray_config(
+        &dir,
+        &[singbox_proxy("A")],
+        &xray_options(ProxyMode::Rule, rules.clone()),
+    )
+    .is_err());
+    assert!(create_mihomo_config(&[sample_proxy("A")], &options(ProxyMode::Rule, rules),).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn singbox_rejects_out_of_range_bandwidth_and_malformed_numbers() {
+    let mut proxy = singbox_proxy("HY");
+    proxy.kind = "hysteria2".to_string();
+    proxy
+        .options
+        .insert("password".to_string(), serde_json::json!("pw"));
+    proxy.options.insert(
+        "up".to_string(),
+        serde_json::json!("999999999999999999999Gbps"),
+    );
+    proxy
+        .options
+        .insert("down".to_string(), serde_json::json!("4294967296Mbps"));
+    let config = create_singbox_config(
+        &[proxy.clone()],
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("异常带宽应跳过");
+    assert!(config["outbounds"][1].get("up_mbps").is_none());
+    assert!(config["outbounds"][1].get("down_mbps").is_none());
+    proxy
+        .options
+        .insert("up".to_string(), serde_json::json!("25Mbps"));
+    proxy
+        .options
+        .insert("down".to_string(), serde_json::json!("1.5Gbps"));
+    let config = create_singbox_config(&[proxy], &singbox_options(ProxyMode::Global, Vec::new()))
+        .expect("合法带宽");
+    assert_eq!(config["outbounds"][1]["up_mbps"], 25);
+    assert_eq!(config["outbounds"][1]["down_mbps"], 1500);
+}
+
+#[test]
+fn xray_probe_tags_are_unique_and_keep_original_names() {
+    let proxies = vec![
+        singbox_proxy("DIRECT"),
+        singbox_proxy("DIRECT"),
+        singbox_proxy("probe-in-0"),
+    ];
+    let config = xray::build_probe_config(&proxies, &[17890, 17891, 17892]).expect("测速配置");
+    assert_eq!(config["outbounds"][0]["tag"], "DIRECT (2)");
+    assert_eq!(config["outbounds"][1]["tag"], "DIRECT (3)");
+    assert_eq!(config["routing"]["rules"][0]["outboundTag"], "DIRECT (2)");
+    assert_eq!(config["routing"]["rules"][1]["outboundTag"], "DIRECT (3)");
+    assert_eq!(config["outbounds"][2]["tag"], "probe-in-0 node");
+    assert_eq!(proxies[0].name, "DIRECT");
+    assert_eq!(proxies[1].name, "DIRECT");
+}
+
+#[test]
+fn mihomo_keeps_builtin_rule_targets() {
+    let proxies = vec![
+        sample_proxy("DIRECT"),
+        sample_proxy("REJECT"),
+        sample_proxy("PROXY"),
+    ];
+    let rules = vec![
+        "DOMAIN,a.example,DIRECT".to_string(),
+        "DOMAIN,b.example,REJECT".to_string(),
+        "DOMAIN,c.example,PROXY".to_string(),
+        "MATCH,PROXY".to_string(),
+    ];
+    let config = create_mihomo_config(&proxies, &options(ProxyMode::Rule, rules.clone()))
+        .expect("mihomo 内置出口");
+    let emitted: Vec<&str> = config["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter_map(|rule| rule.as_str())
+        .collect();
+    let expected: Vec<&str> = rules.iter().map(String::as_str).collect();
+    assert_eq!(emitted, expected);
+}
+
+#[test]
+fn node_resolution_avoids_generated_tags_shadowing_original_names() {
+    let tags = NodeTags::new(&[sample_proxy("DIRECT"), sample_proxy("DIRECT (2)")]).unwrap();
+    assert_eq!(tags.tag("DIRECT"), Some("DIRECT (3)"));
+    assert_eq!(tags.tag("DIRECT (2)"), Some("DIRECT (2)"));
+    assert_eq!(tags.resolve("DIRECT (3)"), Some("DIRECT (3)".to_string()));
+    assert_eq!(tags.resolve("DIRECT (2)"), Some("DIRECT (2)".to_string()));
+    assert_eq!(tags.original("DIRECT (3)"), Some("DIRECT"));
+    assert_eq!(tags.original("DIRECT (2)"), Some("DIRECT (2)"));
+    let tags = NodeTags::new(&[
+        sample_proxy("DIRECT"),
+        sample_proxy("DIRECT (2)"),
+        sample_proxy("DIRECT (3)"),
+    ])
+    .unwrap();
+    let runtime_tags = tags.tags();
+    assert_eq!(runtime_tags, vec!["DIRECT (4)", "DIRECT (2)", "DIRECT (3)"]);
+    for tag in &runtime_tags {
+        assert_eq!(
+            tags.resolve(tag),
+            Some(tag.clone()),
+            "运行时 tag 必须可解析"
+        );
+    }
+    assert_eq!(tags.tag("DIRECT"), Some("DIRECT (4)"));
+    assert_eq!(tags.original("DIRECT (4)"), Some("DIRECT"));
+}
+
+#[test]
+fn custom_node_rule_targets_require_node_aware_normalization() {
+    let tags = NodeTags::new(&[sample_proxy("Node A")]).unwrap();
+    let rules = vec![
+        "DOMAIN,a.example,Node A".to_string(),
+        "MATCH,Node A".to_string(),
+    ];
+    assert!(normalize_rules(&rules).is_err());
+    assert_eq!(normalize_rules_for_nodes(&rules, &tags).unwrap(), rules);
+    assert!(normalize_rules_for_nodes(&["MATCH,missing".to_string()], &tags).is_err());
+}
+
+#[test]
+fn rule_validation_rejects_invalid_address_families_and_networks() {
+    for rule in [
+        "IP-CIDR,::1/128,DIRECT",
+        "IP-CIDR6,10.0.0.0/8,DIRECT",
+        "IP-CIDR,10.0.0.0/33,DIRECT",
+        "IP-CIDR6,::1/129,DIRECT",
+        "NETWORK,icmp,DIRECT",
+        "DOMAIN,example.com,DIRECT,no-resolve",
+        "DST-PORT,443,DIRECT,no-resolve",
+        "SRC-PORT,12345,DIRECT,no-resolve",
+    ] {
+        assert!(normalize_rules(&[rule.to_string()]).is_err(), "{rule}");
+    }
+    assert_eq!(
+        normalize_rules(&[
+            "IP-CIDR6,::1/128,DIRECT".to_string(),
+            "NETWORK,TCP,DIRECT".to_string()
+        ])
+        .unwrap(),
+        vec![
+            "IP-CIDR6,::1/128,DIRECT",
+            "NETWORK,tcp,DIRECT",
+            "MATCH,PROXY"
+        ]
+    );
+    assert!(create_mihomo_config(
+        &[sample_proxy("A")],
+        &options(
+            ProxyMode::Rule,
+            vec![
+                "IP-CIDR,::1/128,DIRECT".to_string(),
+                "IP-CIDR6,10.0.0.0/8,DIRECT".to_string(),
+                "NETWORK,icmp,DIRECT".to_string(),
+                "DOMAIN,valid.example,DIRECT".to_string(),
+                "MATCH,PROXY".to_string(),
+            ],
+        ),
+    )
+    .is_err());
+}
+
+#[test]
+fn ads_rule_respects_maximum_without_dropping_user_rules() {
+    let mut full: Vec<String> = (0..MAX_RULES - 1)
+        .map(|_| "DOMAIN,example.com,DIRECT".to_string())
+        .collect();
+    full.push("MATCH,PROXY".to_string());
+    let effective = effective_rules(&full, true);
+    assert_eq!(effective, full);
+    assert!(!effective
+        .iter()
+        .any(|rule| rule.contains("category-ads-all")));
+    full.pop();
+    full.pop();
+    let effective = effective_rules(&full, true);
+    assert_eq!(effective.len(), MAX_RULES);
+    assert_eq!(effective[0], "GEOSITE,category-ads-all,REJECT");
+    assert_eq!(&effective[1..effective.len() - 1], full.as_slice());
+    assert_eq!(effective.last().unwrap(), "MATCH,PROXY");
+}
+
+#[test]
+fn rule_payload_validation_covers_extended_kinds_and_logical_expressions() {
+    let valid = [
+        "SRC-IP-CIDR,192.168.0.0/16,DIRECT",
+        "SRC-IP-CIDR,fc00::/7,DIRECT",
+        "SRC-PORT,80,443-8443,DIRECT",
+        "SRC-PORT,80,443:8443,DIRECT",
+        "DST-PORT,8000 - 8010,DIRECT",
+        "PROCESS-NAME,curl,DIRECT",
+        "PROCESS-PATH,/usr/bin/curl,DIRECT",
+        "DOMAIN-KEYWORD,ads,DIRECT",
+        "DOMAIN-REGEX,^ads\\.example$,DIRECT",
+        "DOMAIN-REGEX,^a{1,3}$,DIRECT",
+        "DOMAIN-REGEX,^[a,b]$,DIRECT",
+        "DOMAIN-REGEX,^[(]$,DIRECT",
+        "IP-SUFFIX,10.0.0.0/8,DIRECT",
+        "AND,((DOMAIN,a.com),(NETWORK,tcp)),PROXY",
+        "AND,((DOMAIN-REGEX,^[(]$),(NETWORK,tcp)),PROXY",
+        "OR,((DOMAIN,a.com),(DOMAIN,b.com)),DIRECT",
+        "NOT,((DOMAIN,a.com)),DIRECT",
+        "AND,((OR,((DOMAIN,a.com),(DOMAIN,b.com))),(NETWORK,tcp)),PROXY",
+    ];
+    for rule in valid {
+        assert!(
+            normalize_rules(&[rule.to_string()]).is_ok(),
+            "应接受合法规则：{rule}"
+        );
+    }
+    let invalid = [
+        "SRC-IP-CIDR,10.0.0.0/33,DIRECT",
+        "SRC-IP-CIDR,fc00::/129,DIRECT",
+        "SRC-IP-CIDR6,fc00::/7,DIRECT",
+        "SRC-IP-CIDR6,10.0.0.0/8,DIRECT",
+        "SRC-PORT,0,DIRECT",
+        "AND,((DST-PORT,80:81),(NETWORK,tcp)),DIRECT",
+        "SRC-PORT,65536,DIRECT",
+        "SRC-PORT,443-80,DIRECT",
+        "SRC-PORT,abc,DIRECT",
+        "DST-PORT,abc,DIRECT",
+        "IP-ASN,0,DIRECT",
+        "IP-ASN,AS-1,DIRECT",
+        "IP-ASN,foo,DIRECT",
+        "PROCESS-NAME,curl/path,DIRECT",
+        "PROCESS-NAME,,DIRECT",
+        "DOMAIN-KEYWORD,a b,DIRECT",
+        "DOMAIN-REGEX,[,DIRECT",
+        "IP-SUFFIX,10.0.0.0/33,DIRECT",
+        "AND,((DOMAIN,a.com)),PROXY",
+        "OR,((DOMAIN,a.com)),DIRECT",
+        "NOT,((DOMAIN,a.com),(NETWORK,tcp)),DIRECT",
+        "AND,((DOMAIN,a.com),(NETWORK,icmp)),PROXY",
+        "AND,((DOMAIN,a.com),(BOGUS,x)),PROXY",
+        "RULE-SET,custom,DIRECT",
+        "BOGUS,x,DIRECT",
+        "AND,(),PROXY",
+        "AND,((DOMAIN,a.com),(NETWORK,tcp),),PROXY",
+    ];
+    for rule in invalid {
+        assert!(
+            normalize_rules(&[rule.to_string()]).is_err(),
+            "应拒绝非法规则：{rule}"
+        );
+    }
+    assert_eq!(
+        normalize_rules(&["SRC-PORT,80,443:8443,DIRECT".to_string()]).unwrap(),
+        vec!["SRC-PORT,80,443-8443,DIRECT", "MATCH,PROXY"]
+    );
+    assert_eq!(
+        normalize_rules(&["DOMAIN-REGEX,^a{1,3}$,DIRECT".to_string()]).unwrap(),
+        vec!["DOMAIN-REGEX,^a{1,3}$,DIRECT", "MATCH,PROXY"]
+    );
+}
+
+#[test]
+fn xray_dns_servers_remain_available_without_geo_conditions() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-xray-dns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut degraded = xray_options(ProxyMode::Rule, Vec::new());
+    degraded.geosite_ready = false;
+    degraded.geoip_ready = false;
+    let config = create_xray_config(&dir, &[singbox_proxy("A")], &degraded)
+        .expect("生成无 Geo 的 xray 配置");
+    let servers = config["dns"]["servers"].as_array().expect("DNS 服务器列表");
+    assert!(servers.len() >= 2);
+    assert!(servers
+        .iter()
+        .all(|server| server.get("domains").is_none() && server.get("expectIPs").is_none()));
+    assert!(!config["dns"].to_string().contains("geosite:"));
+    assert!(!config["dns"].to_string().contains("geoip:"));
+
+    let mut site_only = xray_options(ProxyMode::Rule, Vec::new());
+    site_only.geosite_ready = true;
+    site_only.geoip_ready = false;
+    let config = create_xray_config(&dir, &[singbox_proxy("A")], &site_only)
+        .expect("生成仅 geosite 的 xray 配置");
+    let servers = config["dns"]["servers"].as_array().expect("DNS 服务器列表");
+    assert!(servers
+        .iter()
+        .any(|server| server["domains"][0] == "geosite:cn"
+            && server["skipFallback"].as_bool() == Some(true)));
+    assert!(servers
+        .iter()
+        .all(|server| server.get("expectIPs").is_none()));
+
+    let mut ip_only = xray_options(ProxyMode::Rule, Vec::new());
+    ip_only.geosite_ready = false;
+    ip_only.geoip_ready = true;
+    let config = create_xray_config(&dir, &[singbox_proxy("A")], &ip_only)
+        .expect("生成仅 geoip 的 xray 配置");
+    let servers = config["dns"]["servers"].as_array().expect("DNS 服务器列表");
+    assert!(servers
+        .iter()
+        .any(|server| server["expectIPs"][0] == "geoip:cn"));
+    assert!(servers.iter().all(|server| server.get("domains").is_none()));
+
+    let mut disabled = xray_options(ProxyMode::Rule, Vec::new());
+    disabled.dns.enabled = false;
+    let config = create_xray_config(&dir, &[singbox_proxy("A")], &disabled)
+        .expect("生成关闭 DNS 的 xray 配置");
+    assert!(config.get("dns").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn singbox_dns_splits_host_port_and_accepts_local_dns_schemes() {
+    let mut sb = singbox_options(ProxyMode::Global, Vec::new());
+    sb.dns = DnsOptions {
+        enabled: true,
+        domestic: vec![
+            "223.5.5.5:5353".to_string(),
+            "udp://[2001:db8::1]:5354".to_string(),
+            "system://".to_string(),
+        ],
+        foreign: vec![
+            "https://[2606:4700:4700::1111]/dns-query".to_string(),
+            "dhcp://".to_string(),
+            "tls://2001:db8::2".to_string(),
+        ],
+    };
+    let config = create_singbox_config(&[singbox_proxy("A")], &sb).expect("生成 sing-box DNS 配置");
+    let servers = config["dns"]["servers"].as_array().expect("DNS 服务器列表");
+    let find = |tag: &str| {
+        servers
+            .iter()
+            .find(|server| server["tag"] == tag)
+            .unwrap_or_else(|| panic!("缺少 DNS 服务器 {tag}"))
+    };
+    let cn0 = find("dns-cn-0");
+    assert_eq!(cn0["type"], "udp");
+    assert_eq!(cn0["server"], "223.5.5.5");
+    assert_eq!(cn0["server_port"], 5353);
+    let cn1 = find("dns-cn-1");
+    assert_eq!(cn1["type"], "udp");
+    assert_eq!(cn1["server"], "2001:db8::1");
+    assert_eq!(cn1["server_port"], 5354);
+    let cn2 = find("dns-cn-2");
+    assert_eq!(cn2["type"], "local");
+    assert!(cn2.get("server").is_none());
+    let remote0 = find("dns-remote-0");
+    assert_eq!(remote0["type"], "https");
+    assert_eq!(remote0["server"], "2606:4700:4700::1111");
+    assert_eq!(remote0["server_port"], 443);
+    assert_eq!(remote0["path"], "/dns-query");
+    let remote1 = find("dns-remote-1");
+    assert_eq!(remote1["type"], "dhcp");
+    assert!(remote1.get("server").is_none());
+    let remote2 = find("dns-remote-2");
+    assert_eq!(remote2["type"], "tls");
+    assert_eq!(remote2["server"], "2001:db8::2");
+    assert_eq!(remote2["server_port"], 853);
+}
+
+#[test]
+fn singbox_v14_dns_references_all_upstreams_with_fallback_chain() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-singbox-dns-chain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_verified_geo(&dir, &sample_geosite(), &sample_geoip());
+    let mut sb = singbox_options(ProxyMode::Rule, Vec::new());
+    sb.dns = DnsOptions {
+        enabled: true,
+        domestic: vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()],
+        foreign: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+    };
+    let config = create_singbox_config_with_runtime_dir(&dir, &[singbox_proxy("A")], &sb)
+        .expect("生成 sing-box V14 DNS 配置");
+    let rules = config["dns"]["rules"].as_array().expect("DNS 规则");
+    for server in ["dns-cn-0", "dns-cn-1", "dns-remote-0", "dns-remote-1"] {
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule["action"] == "evaluate" && rule["server"] == server),
+            "备用 DNS {server} 应被引用"
+        );
+    }
+    assert!(rules.iter().any(|rule| rule["action"] == "respond"
+        && rule.get("match_response").is_some()
+        && rule.get("response_rcode").is_none()));
+    assert_eq!(config["dns"]["final"], "dns-remote-0");
+
+    let mut v12 = singbox_options(ProxyMode::Rule, Vec::new());
+    v12.dns = sb.dns.clone();
+    v12.schema = SingBoxSchema::V12;
+    let config = create_singbox_config_with_runtime_dir(&dir, &[singbox_proxy("A")], &v12)
+        .expect("生成 sing-box V12 DNS 配置");
+    let rules = config["dns"]["rules"].as_array().expect("DNS 规则");
+    assert!(rules
+        .iter()
+        .all(|rule| rule["action"] != "evaluate" && rule["action"] != "respond"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ss_plugins_are_mapped_or_rejected_per_core() {
+    for (link, plugin) in [
+        (
+            "ss://YWVzLTEyOC1nY206cGFzcw@ss.example.com:8388?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com#obfs",
+            "obfs-local",
+        ),
+        (
+            "ss://YWVzLTEyOC1nY206cGFzcw@ss.example.com:8388?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Bhost%3Dcdn.example.com%3Bpath%3D%2Fws%3Btls#ws",
+            "v2ray-plugin",
+        ),
+    ] {
+        let proxy = vpn_cc::subscription::parse_subscription(link)
+            .expect("解析 SS 插件")
+            .proxies
+            .remove(0);
+        let mihomo = create_mihomo_config(
+            std::slice::from_ref(&proxy),
+            &options(ProxyMode::Global, Vec::new()),
+        )
+        .expect("Mihomo SS 插件");
+        let expected_mihomo = if plugin == "obfs-local" { "obfs" } else { plugin };
+        assert_eq!(
+            mihomo["proxies"][0]["plugin"].as_str(),
+            Some(expected_mihomo)
+        );
+
+        let singbox = create_singbox_config(
+            std::slice::from_ref(&proxy),
+            &singbox_options(ProxyMode::Global, Vec::new()),
+        )
+        .expect("sing-box SS 插件");
+        let outbound = &singbox["outbounds"][1];
+        assert_eq!(outbound["plugin"], plugin);
+        assert!(outbound.get("obfs").is_none());
+        assert!(outbound.get("transport").is_none());
+        assert!(outbound["plugin_opts"].is_string());
+        if plugin == "obfs-local" {
+            assert_eq!(
+                outbound["plugin_opts"],
+                "obfs=http;obfs-host=cdn.example.com"
+            );
+        } else {
+            assert_eq!(
+                outbound["plugin_opts"],
+                "mode=websocket;host=cdn.example.com;path=/ws;tls"
+            );
+        }
+
+        assert!(!xray::supports_proxy(&proxy));
+        let dir = std::env::temp_dir().join(format!("vpn-cc-ss-plugin-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(create_xray_config(
+            &dir,
+            std::slice::from_ref(&proxy),
+            &xray_options(ProxyMode::Global, Vec::new()),
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn singbox_ss_plugin_opts_escape_sip003_delimiters() {
+    let mut proxy = singbox_proxy("SS");
+    proxy.kind = "ss".to_string();
+    proxy
+        .options
+        .insert("cipher".to_string(), json!("aes-128-gcm"));
+    proxy.options.insert("password".to_string(), json!("pw"));
+    proxy
+        .options
+        .insert("plugin".to_string(), json!("obfs-local"));
+    proxy.options.insert(
+        "plugin-opts".to_string(),
+        json!({"mode": "http;=x\\y", "host": "ho;st=z\\q"}),
+    );
+    let config = create_singbox_config(
+        std::slice::from_ref(&proxy),
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("生成 SIP003 obfs 配置");
+    assert_eq!(
+        config["outbounds"][1]["plugin_opts"],
+        r#"obfs=http\;\=x\\y;obfs-host=ho\;st\=z\\q"#
+    );
+
+    proxy
+        .options
+        .insert("plugin".to_string(), json!("v2ray-plugin"));
+    proxy.options.insert(
+        "plugin-opts".to_string(),
+        json!({"mode": "websocket", "path": "/a;b=c\\d", "tls": false}),
+    );
+    let config = create_singbox_config(
+        std::slice::from_ref(&proxy),
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("生成 SIP003 v2ray-plugin 配置");
+    assert_eq!(
+        config["outbounds"][1]["plugin_opts"],
+        r#"mode=websocket;path=/a\;b\=c\\d"#
+    );
+}
+
+#[test]
+fn alpn_is_written_to_singbox_and_xray_tls_schemas() {
+    let mut proxy = singbox_proxy("A");
+    proxy.options.insert("tls".to_string(), json!(true));
+    proxy
+        .options
+        .insert("alpn".to_string(), json!(["h2", "http/1.1"]));
+    let singbox = create_singbox_config(
+        std::slice::from_ref(&proxy),
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("sing-box ALPN");
+    assert_eq!(
+        singbox["outbounds"][1]["tls"]["alpn"],
+        json!(["h2", "http/1.1"])
+    );
+
+    let dir = std::env::temp_dir().join(format!("vpn-cc-alpn-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let xray = create_xray_config(
+        &dir,
+        std::slice::from_ref(&proxy),
+        &xray_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("xray ALPN");
+    assert_eq!(
+        xray["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"],
+        json!(["h2", "http/1.1"])
+    );
+
+    proxy.options.insert(
+        "reality-opts".to_string(),
+        json!({ "public-key": "key", "short-id": "abcd" }),
+    );
+    assert!(!xray::supports_proxy(&proxy));
+    assert!(create_xray_config(
+        &dir,
+        std::slice::from_ref(&proxy),
+        &xray_options(ProxyMode::Global, Vec::new()),
+    )
+    .is_err());
+    let singbox = create_singbox_config(
+        std::slice::from_ref(&proxy),
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("sing-box Reality ALPN");
+    assert_eq!(
+        singbox["outbounds"][1]["tls"]["alpn"],
+        json!(["h2", "http/1.1"])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unsupported_rules_fail_closed_and_ip_asn_is_not_downloaded() {
+    let rules = vec![
+        "AND,((DOMAIN,a.com),(PROCESS-PATH,/usr/bin/curl)),PROXY".to_string(),
+        "DOMAIN-REGEX,^ads\\.example$,DIRECT".to_string(),
+    ];
+    assert_eq!(
+        unsupported_rules_for_core(CoreKind::Xray, &rules)
+            .iter()
+            .map(|issue| issue.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["AND", "DOMAIN-REGEX"]
+    );
+    assert!(validate_rules_for_core(CoreKind::Xray, &rules).is_err());
+    assert!(validate_rules_for_core(CoreKind::SingBox, &rules).is_err());
+    assert_eq!(
+        unsupported_rules_for_core(
+            CoreKind::Mihomo,
+            &["AND,((DOMAIN,a.com),(IP-ASN,13335)),PROXY".to_string()]
+        )
+        .iter()
+        .map(|issue| issue.kind.as_str())
+        .collect::<Vec<_>>(),
+        vec!["IP-ASN"]
+    );
+    assert!(
+        validate_rules_for_core(CoreKind::Mihomo, &["IP-ASN,13335,DIRECT".to_string()]).is_err()
+    );
+    assert!(normalize_rules(&["IP-ASN,13335,DIRECT".to_string()]).is_err());
+    assert!(!rule_support(CoreKind::Mihomo).contains(&"IP-ASN"));
+
+    let yaml = serialize_mihomo_config(
+        &[sample_proxy("A")],
+        &options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("Mihomo 配置");
+    assert!(!yaml.contains("ASN.mmdb"));
+}
+
+#[test]
+fn packet_encoding_is_preserved_only_when_the_core_can_express_it() {
+    for kind in ["vless", "vmess"] {
+        let mut proxy = singbox_proxy("A");
+        proxy.kind = kind.to_string();
+        proxy.options.insert("tls".to_string(), json!(true));
+        proxy
+            .options
+            .insert("packet-encoding".to_string(), json!("packetaddr"));
+        let singbox = create_singbox_config(
+            std::slice::from_ref(&proxy),
+            &singbox_options(ProxyMode::Global, Vec::new()),
+        )
+        .expect("sing-box packetaddr");
+        assert_eq!(singbox["outbounds"][1]["packet_encoding"], "packetaddr");
+        assert!(!xray::supports_proxy(&proxy));
+
+        proxy
+            .options
+            .insert("packet-encoding".to_string(), json!("xudp"));
+        assert!(!xray::supports_proxy(&proxy));
+        let dir = std::env::temp_dir().join(format!("vpn-cc-packet-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(create_xray_config(
+            &dir,
+            std::slice::from_ref(&proxy),
+            &xray_options(ProxyMode::Global, Vec::new()),
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn generated_uuid_fields_are_trimmed() {
+    let mut proxy = singbox_proxy("A");
+    proxy.options.insert(
+        "uuid".to_string(),
+        json!(" 11111111-2222-3333-4444-555555555555 "),
+    );
+    let singbox = create_singbox_config(
+        std::slice::from_ref(&proxy),
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("sing-box UUID");
+    assert_eq!(
+        singbox["outbounds"][1]["uuid"],
+        "11111111-2222-3333-4444-555555555555"
+    );
+    let dir = std::env::temp_dir().join(format!("vpn-cc-uuid-trim-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let xray = create_xray_config(
+        &dir,
+        std::slice::from_ref(&proxy),
+        &xray_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("xray UUID");
+    assert_eq!(
+        xray["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"],
+        "11111111-2222-3333-4444-555555555555"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dns_host_validation_and_upstream_capability_helpers_are_strict() {
+    for valid in [
+        "example.com",
+        "example.com.",
+        "例子.测试",
+        "1.1.1.1",
+        "2606:4700:4700::1111",
+        "[2606:4700:4700::1111]:5353",
+    ] {
+        assert!(
+            normalize_dns_servers(&[valid.to_string()]).is_ok(),
+            "合法 DNS 主机：{valid}"
+        );
+    }
+    for invalid in [
+        "http://example.com",
+        "bad..example.com",
+        "-bad.example.com",
+        "bad-.example.com",
+        "bad_host.example.com",
+        "999.999.999.999",
+        "example.com:0",
+        "[::1",
+    ] {
+        assert!(
+            normalize_dns_servers(&[invalid.to_string()]).is_err(),
+            "非法 DNS 主机：{invalid}"
+        );
+        let mut sb = singbox_options(ProxyMode::Global, Vec::new());
+        sb.dns = DnsOptions {
+            enabled: true,
+            domestic: vec![invalid.to_string()],
+            foreign: Vec::new(),
+        };
+        assert!(create_singbox_config(&[singbox_proxy("A")], &sb).is_err());
+    }
+    let dns = DnsOptions::default();
+    assert!(dns_has_multiple_upstreams(&dns));
+    assert!(!dns_has_multiple_upstreams(&DnsOptions {
+        domestic: vec!["1.1.1.1".to_string()],
+        foreign: vec!["1.1.1.1".to_string()],
+        ..dns
+    }));
+}
+
+#[test]
+fn yaml_username_is_used_by_all_three_cores() {
+    let content = r#"
+proxies:
+  - {name: http, type: http, server: example.com, port: 8080, username: alice, password: secret}
+  - {name: socks5, type: socks5, server: example.com, port: 1080, username: alice, password: secret}
+  - {name: socks, type: socks, server: example.com, port: 1081, username: alice, password: secret}
+"#;
+    let proxies = vpn_cc::subscription::parse_subscription(content)
+        .expect("解析认证节点")
+        .proxies;
+    assert!(proxies
+        .iter()
+        .all(|proxy| proxy.options["username"] == "alice"));
+
+    let mihomo = create_mihomo_config(&proxies, &options(ProxyMode::Global, Vec::new()))
+        .expect("Mihomo 认证");
+    assert!(mihomo["proxies"]
+        .as_sequence()
+        .expect("Mihomo 节点")
+        .iter()
+        .all(|proxy| proxy["username"] == "alice"));
+    assert_eq!(mihomo["proxies"][2]["type"].as_str(), Some("socks5"));
+
+    let singbox = create_singbox_config(&proxies, &singbox_options(ProxyMode::Global, Vec::new()))
+        .expect("sing-box 认证");
+    for outbound in &singbox["outbounds"].as_array().expect("sing-box 出站")[1..4] {
+        assert_eq!(outbound["username"], "alice");
+    }
+
+    let dir = std::env::temp_dir().join(format!("vpn-cc-yaml-user-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let xray = create_xray_config(&dir, &proxies, &xray_options(ProxyMode::Global, Vec::new()))
+        .expect("Xray 认证");
+    for outbound in &xray["outbounds"].as_array().expect("Xray 出站")[..3] {
+        assert_eq!(
+            outbound["settings"]["servers"][0]["users"][0]["user"],
+            "alice"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn singbox_dhcp_interface_and_no_resolve_ip_rules_are_supported() {
+    let mut sb = singbox_options(ProxyMode::Global, Vec::new());
+    sb.dns = DnsOptions {
+        enabled: true,
+        domestic: vec!["dhcp://eth0".to_string(), "system://".to_string()],
+        foreign: vec!["1.1.1.1".to_string()],
+    };
+    let config = create_singbox_config(&[singbox_proxy("A")], &sb).expect("DHCP DNS");
+    assert_eq!(config["dns"]["servers"][1]["type"], "dhcp");
+    assert_eq!(config["dns"]["servers"][1]["interface"], "eth0");
+    assert_eq!(config["dns"]["servers"][2]["type"], "local");
+
+    assert!(normalize_rules(&["GEOIP,cn,DIRECT,no-resolve".to_string()]).is_ok());
+    assert!(normalize_rules(&["SRC-GEOIP,cn,DIRECT,no-resolve".to_string()]).is_err());
+    assert!(normalize_rules(&["DST-PORT,443,DIRECT,no-resolve".to_string()]).is_err());
+    assert!(normalize_rules(&["SRC-PORT,12345,DIRECT,no-resolve".to_string()]).is_err());
+}
+
+#[test]
+fn singbox_no_resolve_uses_ordered_resolve_action() {
+    let source = vec![
+        "IP-CIDR,10.0.0.0/8,DIRECT,NO-RESOLVE".to_string(),
+        "IP-CIDR,192.0.2.0/24,DIRECT".to_string(),
+        "MATCH,PROXY".to_string(),
+    ];
+    assert_eq!(
+        normalize_rules(&source).unwrap(),
+        vec![
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+            "IP-CIDR,192.0.2.0/24,DIRECT",
+            "MATCH,PROXY"
+        ]
+    );
+    let config = create_singbox_config(
+        &[singbox_proxy("A")],
+        &singbox_options(ProxyMode::Rule, source.clone()),
+    )
+    .expect("生成 no-resolve 顺序路由");
+    let rules = config["route"]["rules"].as_array().unwrap();
+    assert_eq!(rules[1]["ip_cidr"][0], "10.0.0.0/8");
+    assert_eq!(rules[2]["action"], "resolve");
+    assert_eq!(rules[3]["ip_cidr"][0], "192.0.2.0/24");
+    assert!(!rules[1].to_string().contains("resolve"));
+
+    assert!(xray::has_no_resolve_rules(&source));
+    let dir = std::env::temp_dir().join(format!("vpn-cc-no-resolve-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    assert!(create_xray_config(
+        &dir,
+        &[singbox_proxy("A")],
+        &xray_options(ProxyMode::Rule, source.clone()),
+    )
+    .is_err());
+    let xray = create_xray_config(
+        &dir,
+        &[singbox_proxy("A")],
+        &xray_options(ProxyMode::Rule, xray::without_no_resolve(&source)),
+    )
+    .expect("Xray 使用移除 no-resolve 后的规则");
+    assert!(!xray["routing"]["rules"].to_string().contains("no-resolve"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let defaults = create_singbox_config(
+        &[singbox_proxy("A")],
+        &singbox_options(ProxyMode::Rule, Vec::new()),
+    )
+    .expect("默认规则可用");
+    assert!(defaults["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|rule| rule["ip_cidr"][0] == "10.0.0.0/8"));
+}
+
+#[test]
+fn websocket_custom_headers_are_mapped_or_rejected() {
+    let mut proxy = singbox_proxy("A");
+    proxy.options.insert("network".to_string(), json!("ws"));
+    proxy.options.insert(
+        "ws-opts".to_string(),
+        json!({
+            "path": "/ws",
+            "headers": {
+                "Host": "cdn.example.com",
+                "User-Agent": "vpn-cc",
+                "X-Test": "enabled"
+            }
+        }),
+    );
+    let singbox = create_singbox_config(
+        std::slice::from_ref(&proxy),
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("sing-box WebSocket headers");
+    assert_eq!(
+        singbox["outbounds"][1]["transport"]["headers"],
+        json!({
+            "Host": "cdn.example.com",
+            "User-Agent": "vpn-cc",
+            "X-Test": "enabled"
+        })
+    );
+    let dir = std::env::temp_dir().join(format!("vpn-cc-ws-headers-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let xray = create_xray_config(
+        &dir,
+        std::slice::from_ref(&proxy),
+        &xray_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("xray WebSocket headers");
+    assert_eq!(
+        xray["outbounds"][0]["streamSettings"]["wsSettings"]["headers"],
+        json!({
+            "Host": "cdn.example.com",
+            "User-Agent": "vpn-cc",
+            "X-Test": "enabled"
+        })
+    );
+    proxy.options.get_mut("ws-opts").expect("ws-opts")["headers"]["X-Test"] = json!(123);
+    assert!(!singbox::supports_proxy(&proxy));
+    assert!(!xray::supports_proxy(&proxy));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hysteria2_invalid_obfs_ports_and_hop_interval_fail_closed() {
+    let mut proxy = singbox_proxy("HY");
+    proxy.kind = "hysteria2".to_string();
+    proxy.options.insert("password".to_string(), json!("pw"));
+    proxy
+        .options
+        .insert("obfs".to_string(), json!("salamander"));
+    proxy
+        .options
+        .insert("obfs-password".to_string(), json!("obfs-pw"));
+    proxy
+        .options
+        .insert("ports".to_string(), json!("443,10000-10010"));
+    proxy
+        .options
+        .insert("hop-interval".to_string(), json!("30"));
+    assert!(singbox::supports_proxy(&proxy));
+    let config = create_singbox_config(
+        std::slice::from_ref(&proxy),
+        &singbox_options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("合法 Hysteria2");
+    assert_eq!(
+        config["outbounds"][1]["server_ports"],
+        json!(["443", "10000:10010"])
+    );
+    assert_eq!(config["outbounds"][1]["hop_interval"], "30s");
+
+    proxy.options.insert("obfs".to_string(), json!("other"));
+    assert!(!singbox::supports_proxy(&proxy));
+    proxy
+        .options
+        .insert("obfs".to_string(), json!("salamander"));
+    for ports in ["443,", "0", "65536", "100-1", "abc"] {
+        proxy.options.insert("ports".to_string(), json!(ports));
+        assert!(!singbox::supports_proxy(&proxy), "{ports}");
+    }
+    proxy.options.insert("ports".to_string(), json!("443"));
+    for interval in ["", "0", "-1", "abc", "1x"] {
+        proxy
+            .options
+            .insert("hop-interval".to_string(), json!(interval));
+        assert!(!singbox::supports_proxy(&proxy), "{interval}");
+    }
+}
+
+#[test]
+fn rule_resource_limits_are_checked_before_payload_parsing() {
+    let rules: Vec<String> = (0..MAX_RULES + 1)
+        .map(|_| "DOMAIN-REGEX,[,DIRECT".to_string())
+        .collect();
+    let error = normalize_rules(&rules).expect_err("规则数量上限");
+    assert!(error.message.contains("规则数量超过上限"));
+
+    let dns = vec!["bad..host".to_string(); MAX_DNS_SERVERS + 1];
+    let error = normalize_dns_servers(&dns).expect_err("DNS 数量上限");
+    assert!(error.message.contains("DNS 上游最多"));
 }

@@ -49,7 +49,9 @@ impl Controller {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|error| AppError::bad_gateway(redact(&format!("核心 API 请求失败：{error}"))))?;
+            .map_err(|error| {
+                AppError::bad_gateway(redact(&format!("核心 API 请求失败：{error}")))
+            })?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();

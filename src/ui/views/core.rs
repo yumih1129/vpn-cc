@@ -124,9 +124,21 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
     let label = "核心类型：";
     let chips: Vec<(bool, String)> = CoreKind::ALL
         .iter()
-        .map(|item| (*item == kind, format!(" {} {} ", if *item == kind { "●" } else { "○" }, item.label())))
+        .map(|item| {
+            (
+                *item == kind,
+                format!(
+                    " {} {} ",
+                    if *item == kind { "●" } else { "○" },
+                    item.label()
+                ),
+            )
+        })
         .collect();
-    let chips_width: usize = chips.iter().map(|(_, text)| display_width(text)).sum::<usize>()
+    let chips_width: usize = chips
+        .iter()
+        .map(|(_, text)| display_width(text))
+        .sum::<usize>()
         + chips.len().saturating_sub(1);
     let label_style = if kind_selected {
         selected_label_style
@@ -460,10 +472,7 @@ fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
             None,
             Line::from(vec![
                 Span::raw(" "),
-                Span::styled(
-                    pad("下载线路", label_w),
-                    Style::default().fg(theme.muted),
-                ),
+                Span::styled(pad("下载线路", label_w), Style::default().fg(theme.muted)),
                 Span::raw(" ".repeat(gap)),
                 Span::styled(pad("类型", 4), Style::default().fg(theme.muted)),
                 Span::raw(" ".repeat(gap)),
@@ -476,7 +485,10 @@ fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
     }
     let glyph = cursor::glyph(app.cursor_glyph_fallback);
     let edit_line = |input: &str| -> Line<'static> {
-        let shown = tail_fit(&format!("{input}{glyph}"), width.saturating_sub(caret_w).max(1));
+        let shown = tail_fit(
+            &format!("{input}{glyph}"),
+            width.saturating_sub(caret_w).max(1),
+        );
         Line::from(vec![
             Span::styled("›", Style::default().fg(theme.accent)),
             Span::styled(shown, Style::default().fg(theme.accent)),
@@ -535,8 +547,11 @@ fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
     }
 
     let visible = list_rect.height as usize;
-    let selected_pos = selected_row
-        .and_then(|row| items.iter().position(|(item_row, _)| *item_row == Some(row)));
+    let selected_pos = selected_row.and_then(|row| {
+        items
+            .iter()
+            .position(|(item_row, _)| *item_row == Some(row))
+    });
     let selected_pos = selected_pos.or(edit_pos);
     let offset = match selected_pos {
         Some(pos) if pos >= visible => pos + 1 - visible,
@@ -568,9 +583,12 @@ fn cdn_block(frame: &mut Frame, area: Rect, app: &App) {
                 .as_ref()
                 .map(|edit| edit.input.clone())
                 .unwrap_or_default();
-            let shown = tail_fit(&format!("{input}{glyph}"), width.saturating_sub(caret_w).max(1));
-            let cursor_x =
-                list_rect.x + (caret_w + display_width(&shown).saturating_sub(display_width(glyph))) as u16;
+            let shown = tail_fit(
+                &format!("{input}{glyph}"),
+                width.saturating_sub(caret_w).max(1),
+            );
+            let cursor_x = list_rect.x
+                + (caret_w + display_width(&shown).saturating_sub(display_width(glyph))) as u16;
             let cursor_y = list_rect.y + (pos - offset) as u16;
             frame.set_cursor_position(Position::new(
                 cursor_x.min(list_rect.x + list_rect.width.saturating_sub(1)),
@@ -626,7 +644,9 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
         let selected = focused && app.list_selected == index;
         let installed = match target {
             InstallTarget::Core(kind) => core_dir.join(kind.file_name()).is_file(),
-            InstallTarget::Geo => crate::core::geo::is_ready(&runtime_dir),
+            InstallTarget::Geo => {
+                crate::core::geo::is_ready_for(&runtime_dir, app.core.core_kind())
+            }
         };
         let installing = app
             .install_task
@@ -684,9 +704,7 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
             ("↓ 未安装".to_string(), status_style(app, false))
         };
         let name_style = if selected {
-            Style::default()
-                .fg(theme.fg)
-                .add_modifier(Modifier::BOLD)
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.fg)
         };
@@ -708,10 +726,7 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
         ];
         if wide {
             let (percent, progress_style) = match installing {
-                Some(task) => (
-                    task.percent.unwrap_or(0),
-                    Style::default().fg(theme.accent),
-                ),
+                Some(task) => (task.percent.unwrap_or(0), Style::default().fg(theme.accent)),
                 None if installed => (100u8, Style::default().fg(theme.success)),
                 None => (0u8, Style::default().fg(theme.muted)),
             };
@@ -735,7 +750,10 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
         } else if !tail_text.is_empty() {
             spans.push(Span::raw(" ".repeat(gap)));
             spans.push(Span::styled(
-                fit(tail_text, width.saturating_sub(1 + name_w + gap + status_w + gap)),
+                fit(
+                    tail_text,
+                    width.saturating_sub(1 + name_w + gap + status_w + gap),
+                ),
                 tail_style,
             ));
         }
@@ -778,9 +796,7 @@ fn row_line(
 ) -> Line<'static> {
     let theme = app.theme;
     let name_style = if selected {
-        Style::default()
-            .fg(theme.fg)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.fg)
     };
@@ -840,10 +856,9 @@ fn probe_text(app: &App, prefix: &str) -> (String, Style) {
         Some(MirrorProbeState::Probing) => {
             ("探测中…".to_string(), Style::default().fg(theme.accent))
         }
-        Some(MirrorProbeState::Ok(millis)) => (
-            format!("✓ {millis} ms"),
-            Style::default().fg(theme.success),
-        ),
+        Some(MirrorProbeState::Ok(millis)) => {
+            (format!("✓ {millis} ms"), Style::default().fg(theme.success))
+        }
         Some(MirrorProbeState::Failed(error)) => {
             (format!("✗ {error}"), Style::default().fg(theme.danger))
         }
@@ -1013,7 +1028,10 @@ fn lan_block(frame: &mut Frame, area: Rect, app: &App) {
                     Style::default().fg(theme.muted),
                 ),
                 Span::raw(" ".repeat(gap)),
-                Span::styled(pad(&truncate_width(address, addr_w), addr_w), Style::default().fg(theme.fg)),
+                Span::styled(
+                    pad(&truncate_width(address, addr_w), addr_w),
+                    Style::default().fg(theme.fg),
+                ),
                 Span::raw(" ".repeat(gap)),
                 Span::styled(pad(status, status_w), lan_tone_style(*tone, theme)),
             ]));

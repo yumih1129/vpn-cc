@@ -20,9 +20,9 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { ApiError, api, getToken, subscribeEvents } from '@/lib/api'
+import { ApiError, api, getToken } from '@/lib/api'
 import { errorMessage } from '@/lib/format'
-import type { DashboardSnapshot, ViewKey } from '@/lib/types'
+import type { Connections, DashboardSnapshot, TrafficSnapshot, ViewKey } from '@/lib/types'
 import { ConnectionsView } from '@/views/ConnectionsView'
 import { CoreView } from '@/views/CoreView'
 import { NodesView } from '@/views/NodesView'
@@ -38,7 +38,7 @@ const VIEWS: Array<{
 }> = [
   { key: 'overview', label: '运行总览', description: '核心状态、实时流量与日志', icon: LayoutDashboard },
   { key: 'nodes', label: '代理节点', description: '搜索、筛选、测速与切换出口', icon: Globe2 },
-  { key: 'connections', label: '连接监控', description: '活动连接与流量统计', icon: Activity },
+  { key: 'connections', label: '连接监控', description: '活动连接与访问日志', icon: Activity },
   { key: 'subscription', label: '订阅管理', description: '订阅、代理模式、分流规则', icon: RadioTower },
   { key: 'core', label: '核心管理', description: '核心、Geo 数据与 CDN 镜像', icon: Cpu },
 ]
@@ -53,8 +53,12 @@ function readView(): ViewKey {
 type Theme = 'dark' | 'light'
 
 function readTheme(): Theme {
-  const saved = localStorage.getItem('vpn-cc-theme')
-  return saved === 'light' ? 'light' : 'dark'
+  try {
+    const saved = localStorage.getItem('vpn-cc-theme')
+    return saved === 'light' ? 'light' : 'dark'
+  } catch {
+    return 'dark'
+  }
 }
 
 function notify(level: string, message: string) {
@@ -63,6 +67,28 @@ function notify(level: string, message: string) {
   else if (level === 'success') toast.success(message)
   else if (level === 'info') toast.info(message)
   else toast(message)
+}
+
+function emptyConnections(): Connections {
+  return {
+    connections: [],
+    uploadTotal: 0,
+    downloadTotal: 0,
+    bytesKnown: false,
+    connectionHistory: false,
+  }
+}
+
+function emptyTraffic(): TrafficSnapshot {
+  return { down: 0, up: 0, history: [] }
+}
+
+function clearRuntime(data: DashboardSnapshot): DashboardSnapshot {
+  return { ...data, connections: emptyConnections(), traffic: emptyTraffic() }
+}
+
+function normalizeSnapshot(snapshot: DashboardSnapshot): DashboardSnapshot {
+  return snapshot.status.core.state === 'running' ? snapshot : clearRuntime(snapshot)
 }
 
 export default function App() {
@@ -75,40 +101,167 @@ export default function App() {
   const [coreBusy, setCoreBusy] = useState<string | null>(null)
   const [confirmStop, setConfirmStop] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [dirtyViews, setDirtyViews] = useState<Set<ViewKey>>(() => new Set())
+  const [pendingView, setPendingView] = useState<ViewKey | null>(null)
   const refreshTimer = useRef<number | null>(null)
+  const snapshotRequest = useRef(0)
+  const snapshotRequestController = useRef<AbortController | null>(null)
+  const refreshSequence = useRef(0)
+  const stateGeneration = useRef(0)
+  const snapshotEvents = useRef<Array<{ name: string; payload: any }> | null>(null)
+  const unsubscribeRef = useRef<(() => void) | null>(null)
+  const mountedRef = useRef(true)
+  const connectedRef = useRef(connected)
+  connectedRef.current = connected
 
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark')
-    localStorage.setItem('vpn-cc-theme', theme)
-  }, [theme])
-
-  useEffect(() => {
-    const onHashChange = () => setView(readView())
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
-  }, [])
-
-  const changeView = useCallback((next: ViewKey) => {
-    setView(next)
-    if (readView() !== next) {
-      window.location.hash = `/${next}`
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
     }
   }, [])
 
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark')
+    try {
+      localStorage.setItem('vpn-cc-theme', theme)
+    } catch {
+      return
+    }
+  }, [theme])
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = readView()
+      if (next === view) return
+      if (dirtyViews.has(view)) {
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${window.location.search}#/${view}`,
+        )
+        setPendingView(next)
+        return
+      }
+      setView(next)
+    }
+    window.addEventListener('hashchange', onHashChange)
+    return () => window.removeEventListener('hashchange', onHashChange)
+  }, [dirtyViews, view])
+
+  useEffect(() => {
+    if (!dirtyViews.has(view)) return
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [dirtyViews, view])
+
+  const reportDirty = useCallback((target: ViewKey, dirty: boolean) => {
+    setDirtyViews((current) => {
+      if (current.has(target) === dirty) return current
+      const next = new Set(current)
+      if (dirty) next.add(target)
+      else next.delete(target)
+      return next
+    })
+  }, [])
+
+  const subscriptionDirtyChange = useCallback(
+    (dirty: boolean) => reportDirty('subscription', dirty),
+    [reportDirty],
+  )
+  const coreDirtyChange = useCallback(
+    (dirty: boolean) => reportDirty('core', dirty),
+    [reportDirty],
+  )
+
+  const navigateToView = useCallback((next: ViewKey, replace = false) => {
+    setView(next)
+    if (readView() === next) return
+    const url = `${window.location.pathname}${window.location.search}#/${next}`
+    if (replace) window.history.replaceState(null, '', url)
+    else window.location.hash = `/${next}`
+  }, [])
+
+  const changeView = useCallback(
+    (next: ViewKey) => {
+      if (next === view) return
+      if (dirtyViews.has(view)) {
+        setPendingView(next)
+        return
+      }
+      navigateToView(next)
+    },
+    [dirtyViews, navigateToView, view],
+  )
+
+  const confirmViewChange = () => {
+    if (!pendingView) return
+    const next = pendingView
+    setPendingView(null)
+    setDirtyViews(new Set<ViewKey>())
+    navigateToView(next, true)
+  }
+
+  const invalidateSnapshotRequest = useCallback(() => {
+    snapshotRequest.current += 1
+    refreshSequence.current += 1
+    snapshotEvents.current = null
+    snapshotRequestController.current?.abort()
+    snapshotRequestController.current = null
+    setRefreshing(false)
+  }, [])
+
   const refresh = useCallback(async () => {
+    const refreshId = ++refreshSequence.current
+    const requestId = ++snapshotRequest.current
+    const generation = stateGeneration.current
+    snapshotRequestController.current?.abort()
+    const controller = new AbortController()
+    snapshotRequestController.current = controller
+    snapshotEvents.current = []
     setRefreshing(true)
     try {
-      const snapshot = await api.snapshot()
-      setData(snapshot)
+      const snapshot = await api.snapshot(controller.signal)
+      if (
+        !mountedRef.current ||
+        requestId !== snapshotRequest.current ||
+        generation !== stateGeneration.current
+      ) {
+        return
+      }
+      setData(normalizeSnapshot(snapshot))
+      const queuedEvents = snapshotEvents.current
+      snapshotEvents.current = null
+      if (queuedEvents) {
+        for (const event of queuedEvents) handleEvent(event.name, event.payload, setData)
+      }
       setFatal(null)
     } catch (error) {
+      if (
+        !mountedRef.current ||
+        requestId !== snapshotRequest.current ||
+        generation !== stateGeneration.current
+      ) {
+        return
+      }
+      snapshotEvents.current = null
       if (error instanceof ApiError && error.status === 401) {
+        unsubscribeRef.current?.()
+        setConnected(false)
         setFatal(error.message)
+        setData(null)
       } else {
         toast.error(errorMessage(error))
       }
     } finally {
-      setRefreshing(false)
+      if (snapshotRequestController.current === controller) {
+        snapshotRequestController.current = null
+      }
+      if (mountedRef.current && refreshId === refreshSequence.current) setRefreshing(false)
     }
   }, [])
 
@@ -117,20 +270,45 @@ export default function App() {
     let unsubscribe: (() => void) | null = null
 
     async function bootstrap() {
-      if (!getToken()) {
-        setLoading(false)
-        setFatal('缺少访问令牌，请通过 vpn-cc web 或 vpn-cc web status 获取带令牌的访问地址。')
-        return
-      }
       try {
+        if (!getToken()) {
+          setFatal('缺少访问令牌，请通过 vpn-cc web 或 vpn-cc web status 获取带令牌的访问地址。')
+          return
+        }
         const snapshot = await api.snapshot()
         if (disposed) return
-        setData(snapshot)
+        setData(normalizeSnapshot(snapshot))
         setFatal(null)
         unsubscribe = subscribeEvents(
-          (name, payload) => handleEvent(name, payload, setData),
-          (value) => setConnected(value),
+          (name, payload) => {
+            if (disposed) return
+            if (name === 'snapshot') {
+              stateGeneration.current += 1
+              invalidateSnapshotRequest()
+            } else if (name !== 'toast' && snapshotEvents.current) {
+              snapshotEvents.current.push({ name, payload })
+            }
+            handleEvent(name, payload, setData)
+          },
+          (value) => {
+            if (disposed) return
+            if (value) {
+              stateGeneration.current += 1
+              invalidateSnapshotRequest()
+            }
+            setConnected(value)
+          },
+          (message) => {
+            if (disposed) return
+            stateGeneration.current += 1
+            invalidateSnapshotRequest()
+            unsubscribeRef.current?.()
+            setConnected(false)
+            setData(null)
+            setFatal(message)
+          },
         )
+        unsubscribeRef.current = unsubscribe
       } catch (error) {
         if (disposed) return
         if (error instanceof ApiError && error.status === 401) {
@@ -146,43 +324,82 @@ export default function App() {
     void bootstrap()
     return () => {
       disposed = true
-      if (unsubscribe) unsubscribe()
+      stateGeneration.current += 1
+      invalidateSnapshotRequest()
+      unsubscribe?.()
+      unsubscribeRef.current = null
       if (refreshTimer.current) window.clearTimeout(refreshTimer.current)
     }
-  }, [])
+  }, [invalidateSnapshotRequest])
 
   useEffect(() => {
-    // 断线重连后延迟拉取一次完整快照，防止事件丢失导致状态不一致
-    if (connected) {
-      if (refreshTimer.current) window.clearTimeout(refreshTimer.current)
-      refreshTimer.current = window.setTimeout(() => void refresh(), 300)
-    }
+    if (refreshTimer.current) window.clearTimeout(refreshTimer.current)
+    refreshTimer.current = null
+    if (!connected) return
+    refreshTimer.current = window.setTimeout(() => void refresh(), 300)
   }, [connected, refresh])
 
   const startCore = useCallback(async () => {
+    stateGeneration.current += 1
+    invalidateSnapshotRequest()
     setCoreBusy('start')
+    let unauthorized = false
     try {
       const result = await api.startCore()
-      if (!connected && result?.message) toast.success(result.message)
+      if (!connectedRef.current && result?.message) toast.success(result.message)
     } catch (error) {
-      toast.error(errorMessage(error))
+      if (error instanceof ApiError && error.status === 401) {
+        unauthorized = true
+        invalidateSnapshotRequest()
+        unsubscribeRef.current?.()
+        setConnected(false)
+        setFatal(error.message)
+        setData(null)
+      } else {
+        toast.error(errorMessage(error))
+      }
     } finally {
       setCoreBusy(null)
+      if (!unauthorized) void refresh()
     }
-  }, [connected])
+  }, [invalidateSnapshotRequest, refresh])
 
   const stopCore = useCallback(async () => {
+    stateGeneration.current += 1
+    invalidateSnapshotRequest()
+    setData((prev) => (prev ? clearRuntime(prev) : prev))
     setCoreBusy('stop')
+    let unauthorized = false
     try {
       const result = await api.stopCore()
-      if (!connected && result?.message) toast.success(result.message)
       setConfirmStop(false)
+      if (!connectedRef.current) {
+        if (result?.ok === false || result?.proxyRestored === false) {
+          const fallback =
+            result?.state === 'stopped'
+              ? '核心已停止，但系统代理未还原，请手动检查系统代理设置'
+              : '操作未完全成功，请检查服务状态'
+          toast.warning(result.message ?? fallback)
+        } else if (result?.message) {
+          toast.success(result.message)
+        }
+      }
     } catch (error) {
-      toast.error(errorMessage(error))
+      if (error instanceof ApiError && error.status === 401) {
+        unauthorized = true
+        invalidateSnapshotRequest()
+        unsubscribeRef.current?.()
+        setConnected(false)
+        setFatal(error.message)
+        setData(null)
+      } else {
+        toast.error(errorMessage(error))
+      }
     } finally {
       setCoreBusy(null)
+      if (!unauthorized) void refresh()
     }
-  }, [connected])
+  }, [invalidateSnapshotRequest, refresh])
 
   const currentView = useMemo(
     () => VIEWS.find((item) => item.key === view) ?? VIEWS[0],
@@ -457,10 +674,17 @@ export default function App() {
               connected={connected}
               refresh={refresh}
               onNavigate={changeView}
+              onDirtyChange={subscriptionDirtyChange}
             />
           )}
           {view === 'core' && (
-            <CoreView data={data} connected={connected} refresh={refresh} onNavigate={changeView} />
+            <CoreView
+              data={data}
+              connected={connected}
+              refresh={refresh}
+              onNavigate={changeView}
+              onDirtyChange={coreDirtyChange}
+            />
           )}
         </main>
       </div>
@@ -477,9 +701,200 @@ export default function App() {
         busy={coreBusy === 'stop'}
         onConfirm={stopCore}
       />
+      <ConfirmDialog
+        open={pendingView !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingView(null)
+        }}
+        title="放弃未保存修改？"
+        description="当前视图仍有未保存的修改，切换后将丢失这些修改。"
+        confirmLabel="放弃并切换"
+        destructive
+        onConfirm={confirmViewChange}
+      />
       <Toaster theme={theme} richColors closeButton position="top-right" />
     </div>
   )
+}
+
+function subscribeEvents(
+  onEvent: (event: string, data: any) => void,
+  onConnectionChange: (connected: boolean) => void,
+  onUnauthorized?: (message: string) => void,
+) {
+  let stopped = false
+  let authFailed = false
+  let retryDelay = 1000
+  let connectionGeneration = 0
+  let controller: AbortController | null = null
+  let retryTimer: number | null = null
+
+  const scheduleReconnect = () => {
+    if (stopped || authFailed || retryTimer !== null) return
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null
+      void connect()
+    }, retryDelay)
+    retryDelay = Math.min(retryDelay * 2, 15000)
+  }
+
+  const failAuthorization = (message: string, generation: number) => {
+    if (authFailed || stopped || generation !== connectionGeneration) return
+    authFailed = true
+    controller?.abort()
+    onConnectionChange(false)
+    onUnauthorized?.(message)
+  }
+
+  const connect = async () => {
+    if (stopped || authFailed) return
+    controller?.abort()
+    const generation = ++connectionGeneration
+    const connectionController = new AbortController()
+    controller = connectionController
+    try {
+      const response = await fetch('/api/v1/events', {
+        headers: {
+          Accept: 'text/event-stream',
+          'X-VPN-CC-Token': getToken(),
+        },
+        signal: connectionController.signal,
+        cache: 'no-store',
+      })
+      if (generation !== connectionGeneration) return
+      if (response.status === 401) {
+        let message = '访问令牌无效或已过期，请通过 vpn-cc web 命令重新打开控制台'
+        try {
+          const data = await response.json()
+          if (data?.error?.message) message = data.error.message
+        } catch {}
+        failAuthorization(message, generation)
+        return
+      }
+      if (!response.ok) {
+        let message = `请求失败（HTTP ${response.status}）`
+        let code: number | undefined
+        try {
+          const data = await response.json()
+          message = data?.error?.message ?? data?.message ?? message
+          code = data?.error?.code
+        } catch {}
+        throw new ApiError(message, response.status, code)
+      }
+      if (!response.body) {
+        throw new ApiError('当前浏览器不支持流式状态推送', 0)
+      }
+      onConnectionChange(true)
+      let receivedEvent = false
+      await consumeEventStream(response.body, (name, payload) => {
+        if (generation !== connectionGeneration) return
+        receivedEvent = true
+        onEvent(name, payload)
+      })
+      if (generation !== connectionGeneration) return
+      if (receivedEvent) retryDelay = 1000
+      if (!stopped && !authFailed) {
+        onConnectionChange(false)
+        scheduleReconnect()
+      }
+    } catch {
+      if (stopped || authFailed || generation !== connectionGeneration) return
+      onConnectionChange(false)
+      scheduleReconnect()
+    } finally {
+      if (controller === connectionController) controller = null
+    }
+  }
+
+  void connect()
+  return () => {
+    stopped = true
+    connectionGeneration += 1
+    controller?.abort()
+    if (retryTimer !== null) window.clearTimeout(retryTimer)
+  }
+}
+
+async function consumeEventStream(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (event: string, data: any) => void,
+) {
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let eventName = 'message'
+  let data: string[] = []
+
+  const dispatch = () => {
+    if (data.length === 0) {
+      eventName = 'message'
+      return
+    }
+    const name = eventName || 'message'
+    const payload = data.join('\n')
+    data = []
+    eventName = 'message'
+    try {
+      onEvent(name, JSON.parse(payload))
+    } catch {}
+  }
+
+  const processLine = (line: string) => {
+    if (line === '') {
+      dispatch()
+      return
+    }
+    if (line.startsWith(':')) return
+    const colon = line.indexOf(':')
+    const field = colon === -1 ? line : line.slice(0, colon)
+    let value = colon === -1 ? '' : line.slice(colon + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+    if (field === 'data') data.push(value)
+    else if (field === 'event') eventName = value || 'message'
+  }
+
+  const drainLines = () => {
+    while (true) {
+      let index = -1
+      let width = 0
+      for (let position = 0; position < buffer.length; position += 1) {
+        if (buffer[position] === '\n') {
+          index = position
+          width = 1
+          break
+        }
+        if (buffer[position] === '\r') {
+          if (position + 1 === buffer.length) return
+          index = position
+          width = buffer[position + 1] === '\n' ? 2 : 1
+          break
+        }
+      }
+      if (index < 0) return
+      const line = buffer.slice(0, index)
+      buffer = buffer.slice(index + width)
+      processLine(line)
+    }
+  }
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      drainLines()
+    }
+    buffer += decoder.decode()
+    if (buffer.endsWith('\r')) {
+      processLine(buffer.slice(0, -1))
+      buffer = ''
+    } else if (buffer) {
+      processLine(buffer)
+    }
+    dispatch()
+  } finally {
+    reader.releaseLock()
+  }
 }
 
 function statusText(data: DashboardSnapshot) {
@@ -496,10 +911,10 @@ function handleEvent(
 ) {
   switch (name) {
     case 'snapshot':
-      setData(payload)
+      setData(normalizeSnapshot(payload))
       break
     case 'status':
-      setData((prev) => (prev ? { ...prev, status: payload } : prev))
+      setData((prev) => (prev ? normalizeSnapshot({ ...prev, status: payload }) : prev))
       break
     case 'config':
       setData((prev) => (prev ? { ...prev, config: payload } : prev))
@@ -511,13 +926,21 @@ function handleEvent(
       setData((prev) => (prev ? { ...prev, nodes: payload } : prev))
       break
     case 'connections':
-      setData((prev) => (prev ? { ...prev, connections: payload } : prev))
+      setData((prev) => {
+        if (!prev) return prev
+        if (prev.status.core.state !== 'running') return clearRuntime(prev)
+        return { ...prev, connections: payload }
+      })
       break
     case 'logs':
       setData((prev) => (prev ? { ...prev, logs: payload } : prev))
       break
     case 'traffic':
-      setData((prev) => (prev ? { ...prev, traffic: payload } : prev))
+      setData((prev) => {
+        if (!prev) return prev
+        if (prev.status.core.state !== 'running') return clearRuntime(prev)
+        return { ...prev, traffic: payload }
+      })
       break
     case 'job':
       setData((prev) => {

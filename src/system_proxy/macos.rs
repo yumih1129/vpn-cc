@@ -57,6 +57,10 @@ async fn require_admin() -> AppResult<()> {
     }
 }
 
+pub(super) async fn preflight() -> AppResult<()> {
+    require_admin().await
+}
+
 async fn services() -> AppResult<Vec<String>> {
     let output = run_command(NETWORKSETUP, &["-listallnetworkservices"]).await?;
     Ok(output
@@ -67,6 +71,20 @@ async fn services() -> AppResult<Vec<String>> {
         .filter(|line| !line.starts_with('*'))
         .map(str::to_string)
         .collect())
+}
+
+pub(super) fn validate_settings(settings: &serde_json::Value) -> bool {
+    settings.as_object().is_some_and(|services| {
+        services.values().all(|service| {
+            service.as_object().is_some_and(|entry| {
+                ["http", "https", "socks", "pac"].iter().all(|key| {
+                    entry.get(*key).is_some_and(|value| {
+                        serde_json::from_value::<MacProxy>(value.clone()).is_ok()
+                    })
+                })
+            })
+        })
+    })
 }
 
 pub(super) async fn capture() -> AppResult<serde_json::Value> {
@@ -108,23 +126,30 @@ async fn run_ignoring_error(first_error: &mut Option<AppError>, args: &[String])
 pub(super) async fn enable(
     port: u16,
     socks_port: Option<u16>,
-    _snapshot: &serde_json::Value,
+    snapshot: &serde_json::Value,
 ) -> AppResult<()> {
     let port_text = port.to_string();
     let socks_text = socks_port.map(|value| value.to_string());
     let mut first_error: Option<AppError> = None;
-    require_admin().await?;
+    let disable_pac = snapshot.as_object().is_some_and(|services| {
+        !services.is_empty() && services.values().all(|entry| entry.get("pac").is_some())
+    });
     for service in services().await? {
-        run_ignoring_error(
-            &mut first_error,
-            &[
-                "-setautoproxystate".to_string(),
-                service.clone(),
-                "off".to_string(),
-            ],
-        )
-        .await;
-        for command in ["-setwebproxy", "-setsecurewebproxy"] {
+        if disable_pac {
+            run_ignoring_error(
+                &mut first_error,
+                &[
+                    "-setautoproxystate".to_string(),
+                    service.clone(),
+                    "off".to_string(),
+                ],
+            )
+            .await;
+        }
+        for (command, state_command) in [
+            ("-setwebproxy", "-setwebproxystate"),
+            ("-setsecurewebproxy", "-setsecurewebproxystate"),
+        ] {
             run_ignoring_error(
                 &mut first_error,
                 &[
@@ -133,6 +158,11 @@ pub(super) async fn enable(
                     "127.0.0.1".to_string(),
                     port_text.clone(),
                 ],
+            )
+            .await;
+            run_ignoring_error(
+                &mut first_error,
+                &[state_command.to_string(), service.clone(), "on".to_string()],
             )
             .await;
         }
@@ -145,6 +175,15 @@ pub(super) async fn enable(
                         service.clone(),
                         "127.0.0.1".to_string(),
                         socks_text.clone(),
+                    ],
+                )
+                .await;
+                run_ignoring_error(
+                    &mut first_error,
+                    &[
+                        "-setsocksfirewallproxystate".to_string(),
+                        service.clone(),
+                        "on".to_string(),
                     ],
                 )
                 .await;
@@ -200,16 +239,12 @@ pub(super) async fn restore(snapshot: &serde_json::Value) -> AppResult<()> {
                     args.push(previous.port.clone());
                 }
             } else {
-                let mut clear = vec![
-                    format!("-{}", setters.0),
-                    service.clone(),
-                    String::new(),
-                ];
+                let mut clear = vec![format!("-{}", setters.0), service.clone(), String::new()];
                 if key != "pac" {
                     clear.push("0".to_string());
                 }
                 let refs: Vec<&str> = clear.iter().map(String::as_str).collect();
-                let _ = run_command(NETWORKSETUP, &refs).await;
+                record(&mut first_error, run_command(NETWORKSETUP, &refs).await);
             }
             let state_args = vec![
                 format!("-{}", setters.1),
@@ -238,6 +273,38 @@ pub(super) async fn restore(snapshot: &serde_json::Value) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_require_recognizable_service_entries() {
+        let proxy = serde_json::json!({
+            "enabled": true,
+            "server": "127.0.0.1",
+            "port": "7890"
+        });
+        let service = serde_json::json!({
+            "http": proxy.clone(),
+            "https": proxy.clone(),
+            "socks": proxy.clone(),
+            "pac": {"enabled": false, "server": "", "port": "0"}
+        });
+        assert!(validate_settings(&serde_json::json!({
+            "Wi-Fi": service
+        })));
+        assert!(validate_settings(&serde_json::json!({})));
+
+        assert!(!validate_settings(&serde_json::json!({
+            "Wi-Fi": {"http": proxy.clone()}
+        })));
+        assert!(!validate_settings(&serde_json::json!({
+            "Wi-Fi": {
+                "http": proxy,
+                "https": proxy,
+                "socks": proxy,
+                "pac": {"enabled": "no", "server": "", "port": "0"}
+            }
+        })));
+        assert!(!validate_settings(&serde_json::json!([])));
+    }
 
     #[test]
     fn parses_networksetup_proxy_output() {

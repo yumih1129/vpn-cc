@@ -11,13 +11,16 @@ use crate::redact::redact;
 
 pub const MAX_SUBSCRIPTION_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_NODES: usize = 2000;
-const RESERVED_NAMES: [&str; 6] = [
+pub const MAX_SKIPPED_NODES: usize = 100;
+const MAX_REASON_CHARS: usize = 256;
+const RESERVED_NAMES: [&str; 7] = [
     "DIRECT",
     "REJECT",
     "REJECT-DROP",
     "PROXY",
     "GLOBAL",
     "COMPATIBLE",
+    "API",
 ];
 const FETCH_TIMEOUT_SECONDS: u64 = 15;
 const SUBSCRIPTION_USER_AGENT: &str = "clash-verge/v2.0.0";
@@ -27,6 +30,30 @@ pub struct SubResult {
     pub proxies: Vec<Proxy>,
     pub skipped: Vec<SkippedNode>,
     pub source_type: String,
+}
+
+pub(crate) fn sanitize_reason(reason: &str) -> String {
+    let cleaned: String = reason
+        .chars()
+        .map(|ch| {
+            if ch.is_control() {
+                if matches!(ch, '\n' | '\r' | '\t') {
+                    ' '
+                } else {
+                    '?'
+                }
+            } else {
+                ch
+            }
+        })
+        .collect();
+    if cleaned.chars().count() <= MAX_REASON_CHARS {
+        cleaned
+    } else {
+        let mut shortened: String = cleaned.chars().take(MAX_REASON_CHARS - 1).collect();
+        shortened.push('…');
+        shortened
+    }
 }
 
 pub fn decode_base64(value: &str) -> Option<String> {
@@ -80,18 +107,24 @@ pub fn decode_percent(value: &str) -> String {
 }
 
 pub fn unique_names(proxies: &mut [Proxy]) {
-    let mut used: std::collections::HashSet<String> =
-        RESERVED_NAMES.iter().map(|name| name.to_string()).collect();
+    let reserved: std::collections::HashSet<String> = RESERVED_NAMES
+        .iter()
+        .map(|name| name.to_ascii_uppercase())
+        .collect();
+    let mut used = reserved.clone();
     for proxy in proxies.iter_mut() {
-        let base = proxy.name.clone();
-        let mut candidate = base.clone();
+        let base = proxy.name.trim().to_string();
+        let mut candidate: String = base.chars().take(128).collect();
         let mut suffix = 2usize;
-        while used.contains(&candidate) {
-            candidate = format!("{base} ({suffix})");
+        while used.contains(&candidate.to_ascii_uppercase()) {
+            let marker = format!(" ({suffix})");
+            let keep = 128usize.saturating_sub(marker.chars().count());
+            let shortened: String = base.chars().take(keep).collect();
+            candidate = format!("{shortened}{marker}");
             suffix += 1;
         }
         proxy.name = candidate.clone();
-        used.insert(candidate);
+        used.insert(candidate.to_ascii_uppercase());
     }
 }
 
@@ -101,13 +134,21 @@ fn truncate_nodes(proxies: &mut Vec<Proxy>, skipped: &mut Vec<SkippedNode>) {
     }
     let dropped = proxies.len() - MAX_NODES;
     proxies.truncate(MAX_NODES);
-    skipped.push(SkippedNode {
-        index: MAX_NODES + 1,
-        reason: format!("节点数量超过 {MAX_NODES} 上限，其余 {dropped} 个已忽略"),
-    });
+    let reason = format!("节点数量超过 {MAX_NODES} 上限，其余 {dropped} 个已忽略");
+    if skipped.len() < MAX_SKIPPED_NODES {
+        skipped.push(SkippedNode {
+            index: MAX_NODES + 1,
+            reason,
+        });
+    } else if let Some(last) = skipped.last_mut() {
+        last.reason = reason;
+    }
 }
 
 pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
+    if content.len() > MAX_SUBSCRIPTION_BYTES {
+        return Err(AppError::new("订阅文件超过 5 MB 限制", 413));
+    }
     let text = content.trim_start_matches('\u{feff}').trim();
     if text.is_empty() {
         return Err(AppError::unprocessable("订阅内容为空"));
@@ -122,7 +163,7 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
         }
         return Ok(SubResult {
             proxies,
-            skipped,
+            skipped: sanitize_skipped(skipped),
             source_type: "yaml".to_string(),
         });
     }
@@ -132,19 +173,50 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
     } else {
         decode_base64(text).unwrap_or_default()
     };
+    if decoded.len() > MAX_SUBSCRIPTION_BYTES {
+        return Err(AppError::new("订阅文件超过 5 MB 限制", 413));
+    }
+    if decoded != text {
+        if let Some(mut proxies) = yaml::parse_yaml_subscription(&decoded, &mut skipped)? {
+            truncate_nodes(&mut proxies, &mut skipped);
+            unique_names(&mut proxies);
+            if proxies.is_empty() {
+                return Err(AppError::unprocessable("订阅中没有可用节点"));
+            }
+            return Ok(SubResult {
+                proxies,
+                skipped: sanitize_skipped(skipped),
+                source_type: "yaml".to_string(),
+            });
+        }
+    }
     let mut proxies: Vec<Proxy> = Vec::new();
+    let mut skipped_count = 0usize;
+    let mut processed = 0usize;
     for (index, line) in decoded
         .lines()
         .map(|line| line.trim())
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .enumerate()
     {
+        if proxies.len() >= MAX_NODES || processed >= MAX_NODES + MAX_SKIPPED_NODES {
+            push_link_limit_summary(&mut skipped);
+            break;
+        }
+        processed += 1;
         match links::parse_share_link(line) {
             Ok(proxy) => proxies.push(proxy),
-            Err(error) => skipped.push(SkippedNode {
-                index: index + 1,
-                reason: error.message,
-            }),
+            Err(error) => {
+                skipped_count += 1;
+                if skipped.len() + 1 < MAX_SKIPPED_NODES {
+                    skipped.push(SkippedNode {
+                        index: index + 1,
+                        reason: sanitize_reason(&error.message),
+                    });
+                } else {
+                    update_link_skipped_summary(&mut skipped, skipped_count, index + 1);
+                }
+            }
         }
     }
     if proxies.is_empty() {
@@ -152,98 +224,227 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
             Some(first) => format!("没有可导入的节点：{}", first.reason),
             None => "无法识别订阅格式".to_string(),
         };
-        return Err(AppError::unprocessable(message));
+        return Err(AppError::unprocessable(sanitize_reason(&message)));
     }
     truncate_nodes(&mut proxies, &mut skipped);
     unique_names(&mut proxies);
     Ok(SubResult {
         proxies,
-        skipped,
+        skipped: sanitize_skipped(skipped),
         source_type: "links".to_string(),
     })
+}
+
+fn sanitize_skipped(mut skipped: Vec<SkippedNode>) -> Vec<SkippedNode> {
+    skipped.truncate(MAX_SKIPPED_NODES);
+    for item in &mut skipped {
+        item.reason = sanitize_reason(&item.reason);
+    }
+    skipped
+}
+
+fn update_link_skipped_summary(skipped: &mut Vec<SkippedNode>, count: usize, index: usize) {
+    let omitted = count.saturating_sub(MAX_SKIPPED_NODES - 1);
+    let reason = sanitize_reason(&format!("其余 {omitted} 个无效节点已忽略"));
+    if skipped.len() < MAX_SKIPPED_NODES {
+        skipped.push(SkippedNode { index, reason });
+    } else if let Some(last) = skipped.last_mut() {
+        last.reason = reason;
+    }
+}
+
+fn push_link_limit_summary(skipped: &mut Vec<SkippedNode>) {
+    let reason = "订阅解析数量达到上限，其余节点已忽略";
+    if skipped.len() < MAX_SKIPPED_NODES {
+        skipped.push(SkippedNode {
+            index: skipped.len() + 1,
+            reason: sanitize_reason(reason),
+        });
+    } else if let Some(last) = skipped.last_mut() {
+        last.reason = sanitize_reason(reason);
+    }
 }
 
 fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            let octets = v4.octets();
+            let shared = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            let this_network = octets[0] == 0;
+            let ietf = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+            let doc1 = octets[0] == 192 && octets[1] == 0 && octets[2] == 2;
+            let benchmarking = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            let doc2 = octets[0] == 198 && octets[1] == 51 && octets[2] == 100;
+            let doc3 = octets[0] == 203 && octets[1] == 0 && octets[2] == 113;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || shared
+                || this_network
+                || ietf
+                || doc1
+                || benchmarking
+                || doc2
+                || doc3
+                || octets[0] >= 224
         }
         std::net::IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            let multicast = (segments[0] & 0xff00) == 0xff00;
+            let site_local = (segments[0] & 0xffc0) == 0xfec0;
+            let doc = segments[0] == 0x2001 && segments[1] == 0x0db8;
+            let embedded_last = std::net::Ipv4Addr::new(
+                (segments[6] >> 8) as u8,
+                segments[6] as u8,
+                (segments[7] >> 8) as u8,
+                segments[7] as u8,
+            );
+            let nat64_well_known = segments[0] == 0x64
+                && segments[1] == 0xff9b
+                && segments[2..6] == [0, 0, 0, 0]
+                && is_blocked_ip(std::net::IpAddr::V4(embedded_last));
+            let nat64_local_use = segments[0] == 0x64
+                && segments[1] == 0xff9b
+                && segments[2] == 1
+                && is_blocked_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    (segments[3] >> 8) as u8,
+                    segments[3] as u8,
+                    (segments[4] & 0xff) as u8,
+                    (segments[5] >> 8) as u8,
+                )));
+            let ipv4_from_pair = |high: u16, low: u16| {
+                std::net::Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8)
+            };
+            let six_to_four = segments[0] == 0x2002
+                && is_blocked_ip(std::net::IpAddr::V4(ipv4_from_pair(
+                    segments[1],
+                    segments[2],
+                )));
+            let teredo = segments[0] == 0x2001 && segments[1] == 0 && {
+                let server = ipv4_from_pair(segments[2], segments[3]);
+                let obfuscated = ((segments[6] as u32) << 16) | segments[7] as u32;
+                let client = std::net::Ipv4Addr::from(!obfuscated);
+                is_blocked_ip(std::net::IpAddr::V4(server))
+                    || is_blocked_ip(std::net::IpAddr::V4(client))
+            };
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+                || multicast
+                || site_local
+                || doc
+                || nat64_well_known
+                || nat64_local_use
+                || six_to_four
+                || teredo
                 || v6
                     .to_ipv4_mapped()
                     .is_some_and(|mapped| is_blocked_ip(std::net::IpAddr::V4(mapped)))
+                || (segments[..6].iter().all(|segment| *segment == 0)
+                    && is_blocked_ip(std::net::IpAddr::V4(embedded_last)))
         }
     }
 }
 
-fn is_blocked_host(parsed: &url::Url) -> bool {
+async fn resolve_public_host(parsed: &url::Url) -> AppResult<Vec<std::net::SocketAddr>> {
     let Some(host) = parsed.host_str() else {
-        return false;
+        return Err(AppError::bad_request("订阅地址缺少主机名"));
     };
-    let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    is_blocked_ip(ip)
-}
-
-async fn ensure_public_subscription_host(parsed: &url::Url) -> AppResult<()> {
-    if cfg!(test) {
-        return Ok(());
-    }
-    if is_blocked_host(parsed) {
-        return Err(AppError::bad_request("订阅地址不能指向本机或内网地址"));
-    }
-    let Some(host) = parsed.host_str() else {
-        return Ok(());
-    };
-    if host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
-        return Ok(());
-    }
     let Some(port) = parsed.port_or_known_default() else {
-        return Ok(());
+        return Err(AppError::bad_request("订阅地址缺少端口"));
     };
+    let stripped = host.trim_matches(['[', ']']);
+    if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        if !cfg!(test) && is_blocked_ip(ip) {
+            return Err(AppError::bad_request("订阅地址不能指向本机或内网地址"));
+        }
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    if cfg!(test) {
+        return Ok(Vec::new());
+    }
     let lookup = tokio::time::timeout(
         Duration::from_secs(3),
         tokio::net::lookup_host((host, port)),
     )
     .await;
-    if let Ok(Ok(addrs)) = lookup {
-        if addrs.into_iter().any(|addr| is_blocked_ip(addr.ip())) {
-            return Err(AppError::bad_request("订阅地址解析到本机或内网地址"));
-        }
+    let addrs: Vec<std::net::SocketAddr> = match lookup {
+        Ok(Ok(addrs)) => addrs.collect(),
+        _ => return Err(AppError::bad_gateway("订阅地址域名解析失败或超时")),
+    };
+    if addrs.is_empty() {
+        return Err(AppError::bad_gateway("订阅地址域名解析失败或超时"));
     }
-    Ok(())
+    if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+        return Err(AppError::bad_request("订阅地址解析到本机或内网地址"));
+    }
+    Ok(addrs)
 }
 
-fn subscription_client(proxy_port: Option<u16>) -> AppResult<reqwest::Client> {
+fn subscription_client(
+    proxy_port: Option<u16>,
+    pinned_host: Option<&str>,
+    addrs: &[std::net::SocketAddr],
+) -> AppResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECONDS));
     if let Some(port) = proxy_port {
         let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|error| {
-            AppError::internal(redact(&format!(
+            AppError::internal(sanitize_reason(&redact(&format!(
                 "无法创建订阅代理：{}",
                 error.without_url()
-            )))
+            ))))
         })?;
         builder = builder.proxy(proxy);
+    } else if let Some(host) = pinned_host {
+        if !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
     }
     builder.build().map_err(|error| {
-        AppError::internal(redact(&format!(
+        AppError::internal(sanitize_reason(&redact(&format!(
             "无法创建订阅请求：{}",
             error.without_url()
-        )))
+        ))))
     })
 }
 
-async fn fetch_with_client(client: reqwest::Client, mut parsed: url::Url) -> AppResult<SubResult> {
+fn proxy_fallback_allowed(parsed: &url::Url) -> bool {
+    parsed
+        .host_str()
+        .and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some()
+}
+
+async fn fetch_with_client(proxy_port: Option<u16>, mut parsed: url::Url) -> AppResult<SubResult> {
+    if proxy_port.is_some() && !proxy_fallback_allowed(&parsed) {
+        return Err(AppError::bad_request(
+            "域名订阅无法在代理回退中验证最终解析地址，已禁止自动代理回退",
+        ));
+    }
     let mut hops = 0usize;
     let response = loop {
+        if proxy_port.is_some() && !proxy_fallback_allowed(&parsed) {
+            return Err(AppError::bad_request(
+                "代理回退重定向目标必须为公网 IP 字面量",
+            ));
+        }
+        let addrs = resolve_public_host(&parsed).await?;
+        let stripped = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
+        let is_ip = stripped.parse::<std::net::IpAddr>().is_ok();
+        let pinned_host = (!is_ip).then(|| parsed.host_str().unwrap_or("").to_string());
+        let client = subscription_client(proxy_port, pinned_host.as_deref(), &addrs)?;
         let response = client
             .get(parsed.clone())
             .header(
@@ -257,7 +458,10 @@ async fn fetch_with_client(client: reqwest::Client, mut parsed: url::Url) -> App
                 if error.is_timeout() {
                     AppError::gateway_timeout("请求超时，请检查网络或订阅地址")
                 } else {
-                    AppError::bad_gateway(redact(&format!("订阅请求失败：{}", error.without_url())))
+                    AppError::bad_gateway(sanitize_reason(&redact(&format!(
+                        "订阅请求失败：{}",
+                        error.without_url()
+                    ))))
                 }
             })?;
         if response.status().is_redirection() {
@@ -275,7 +479,11 @@ async fn fetch_with_client(client: reqwest::Client, mut parsed: url::Url) -> App
             if !matches!(next.scheme(), "http" | "https") {
                 return Err(AppError::bad_gateway("订阅地址重定向仅支持 HTTP / HTTPS"));
             }
-            ensure_public_subscription_host(&next).await?;
+            if parsed.scheme() == "https" && next.scheme() != "https" {
+                return Err(AppError::bad_gateway(
+                    "订阅地址重定向不允许从 HTTPS 降级到 HTTP",
+                ));
+            }
             parsed = next;
             hops += 1;
             continue;
@@ -297,10 +505,10 @@ async fn fetch_with_client(client: reqwest::Client, mut parsed: url::Url) -> App
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let chunk = response.chunk().await.map_err(|error| {
-            AppError::bad_gateway(redact(&format!(
+            AppError::bad_gateway(sanitize_reason(&redact(&format!(
                 "读取订阅内容失败：{}",
                 error.without_url()
-            )))
+            ))))
         })?;
         let Some(chunk) = chunk else {
             break;
@@ -311,7 +519,36 @@ async fn fetch_with_client(client: reqwest::Client, mut parsed: url::Url) -> App
         bytes.extend_from_slice(&chunk);
     }
     let content = String::from_utf8_lossy(&bytes).to_string();
-    parse_subscription(&content)
+    tokio::task::spawn_blocking(move || parse_subscription(&content))
+        .await
+        .map_err(|error| {
+            AppError::internal(sanitize_reason(&redact(&format!(
+                "订阅解析任务失败：{error}"
+            ))))
+        })?
+}
+
+enum ProxyFallbackDecision {
+    Retry,
+    Block(AppError),
+}
+
+fn proxy_fallback_decision(parsed: &url::Url, direct_error: &AppError) -> ProxyFallbackDecision {
+    if !matches!(direct_error.code, 502 | 504) {
+        return ProxyFallbackDecision::Block(direct_error.clone());
+    }
+    if direct_error.message.contains("域名解析失败") || direct_error.message.contains("本机或内网")
+    {
+        return ProxyFallbackDecision::Block(direct_error.clone());
+    }
+    if proxy_fallback_allowed(parsed) {
+        ProxyFallbackDecision::Retry
+    } else {
+        ProxyFallbackDecision::Block(AppError::bad_gateway(format!(
+            "{}；域名订阅无法在代理回退中验证最终解析地址，已禁止自动代理回退",
+            direct_error.message
+        )))
+    }
 }
 
 pub async fn fetch_subscription(url: &str, proxy_port: Option<u16>) -> AppResult<SubResult> {
@@ -319,18 +556,18 @@ pub async fn fetch_subscription(url: &str, proxy_port: Option<u16>) -> AppResult
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::bad_request("订阅地址仅支持：HTTP / HTTPS"));
     }
-    ensure_public_subscription_host(&parsed).await?;
-    let direct_error = match fetch_with_client(subscription_client(None)?, parsed.clone()).await {
+    let direct_error = match fetch_with_client(None, parsed.clone()).await {
         Ok(result) => return Ok(result),
         Err(error) => error,
     };
     let Some(port) = proxy_port else {
         return Err(direct_error);
     };
-    if !matches!(direct_error.code, 502 | 504) {
-        return Err(direct_error);
+    match proxy_fallback_decision(&parsed, &direct_error) {
+        ProxyFallbackDecision::Block(error) => return Err(error),
+        ProxyFallbackDecision::Retry => {}
     }
-    match fetch_with_client(subscription_client(Some(port))?, parsed).await {
+    match fetch_with_client(Some(port), parsed).await {
         Ok(result) => Ok(result),
         Err(proxy_error) => {
             let message = if direct_error.message == proxy_error.message {
@@ -357,6 +594,73 @@ mod tests {
             server: "example.com".to_string(),
             port: 443,
             options: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn proxy_fallback_requires_ip_literal() {
+        assert!(proxy_fallback_allowed(
+            &url::Url::parse("http://1.1.1.1/sub").unwrap()
+        ));
+        assert!(!proxy_fallback_allowed(
+            &url::Url::parse("https://example.com/sub").unwrap()
+        ));
+    }
+
+    #[test]
+    fn proxy_fallback_decision_preserves_non_retryable_errors() {
+        let domain = url::Url::parse("https://example.com/sub").unwrap();
+        let bad_request = AppError::bad_request("本机或内网地址");
+        assert!(matches!(
+            proxy_fallback_decision(&domain, &bad_request),
+            ProxyFallbackDecision::Block(error) if error.code == bad_request.code && error.message == bad_request.message
+        ));
+        let gateway = AppError::bad_gateway("HTTP 502");
+        let ProxyFallbackDecision::Block(blocked) = proxy_fallback_decision(&domain, &gateway)
+        else {
+            panic!("域名回退应被限制");
+        };
+        assert!(blocked.message.contains("HTTP 502"));
+        assert!(blocked.message.contains("已禁止自动代理回退"));
+        let dns = AppError::bad_gateway("订阅地址域名解析失败或超时");
+        assert!(matches!(
+            proxy_fallback_decision(&domain, &dns),
+            ProxyFallbackDecision::Block(error) if error.message == dns.message
+        ));
+        let ip = url::Url::parse("https://1.1.1.1/sub").unwrap();
+        assert!(matches!(
+            proxy_fallback_decision(&ip, &gateway),
+            ProxyFallbackDecision::Retry
+        ));
+    }
+
+    #[test]
+    fn nat64_subscription_urls_block_unsafe_embedded_ipv4() {
+        for address in [
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::7f00:1",
+            "64:ff9b:1:7f00:1::",
+            "64:ff9b:1:a00:1::",
+            "64:ff9b:1:a9fe:a9fe::",
+            "64:ff9b:1:a9fe:a9:fe00:808:808",
+        ] {
+            assert!(
+                is_blocked_ip(address.parse::<std::net::IpAddr>().unwrap()),
+                "应阻断订阅 URL 中的 NAT64 内网地址：{address}"
+            );
+        }
+        for address in [
+            "64:ff9b::808:808",
+            "64:ff9b:1:808:808:808::",
+            "64:ff9b:1:808:808::",
+            "2606:4700:4700::1111",
+        ] {
+            assert!(
+                !is_blocked_ip(address.parse::<std::net::IpAddr>().unwrap()),
+                "不应阻断公网地址：{address}"
+            );
         }
     }
 

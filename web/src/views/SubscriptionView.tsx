@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   BookOpen,
   Download,
@@ -31,27 +31,40 @@ import { useAction } from '@/hooks/use-action'
 import { api } from '@/lib/api'
 import { formatTime } from '@/lib/format'
 import type { ViewProps } from './types'
+type SubscriptionViewProps = ViewProps & {
+  onDirtyChange?: (dirty: boolean) => void
+}
 
-export function SubscriptionView({ data, connected }: ViewProps) {
+export function SubscriptionView({
+  data,
+  connected,
+  refresh,
+  onDirtyChange,
+}: SubscriptionViewProps) {
   const { config, status } = data
-  const { busy, run } = useAction(connected)
+  const { busy, run } = useAction(connected, refresh)
   const [url, setUrl] = useState(config.subscriptionUrl)
   const [rulesText, setRulesText] = useState(config.rules.join('\n'))
   const [dnsEnabled, setDnsEnabled] = useState(config.dns.enabled)
   const [domestic, setDomestic] = useState(config.dns.domestic.join('\n'))
   const [foreign, setForeign] = useState(config.dns.foreign.join('\n'))
   const [confirmReset, setConfirmReset] = useState(false)
+  const editing = useRef({ url: false, rules: false, dns: false, domestic: false, foreign: false })
 
   const rulesSignature = config.rules.join('\n')
   const domesticSignature = config.dns.domestic.join('\n')
   const foreignSignature = config.dns.foreign.join('\n')
 
-  useEffect(() => setUrl(config.subscriptionUrl), [config.subscriptionUrl])
-  useEffect(() => setRulesText(rulesSignature), [rulesSignature])
   useEffect(() => {
-    setDnsEnabled(config.dns.enabled)
-    setDomestic(domesticSignature)
-    setForeign(foreignSignature)
+    if (!editing.current.url) setUrl(config.subscriptionUrl)
+  }, [config.subscriptionUrl])
+  useEffect(() => {
+    if (!editing.current.rules) setRulesText(rulesSignature)
+  }, [rulesSignature])
+  useEffect(() => {
+    if (!editing.current.dns) setDnsEnabled(config.dns.enabled)
+    if (!editing.current.domestic) setDomestic(domesticSignature)
+    if (!editing.current.foreign) setForeign(foreignSignature)
   }, [config.dns.enabled, domesticSignature, foreignSignature])
 
   const xrayOptions = Array.from(
@@ -70,18 +83,29 @@ export function SubscriptionView({ data, connected }: ViewProps) {
       .map((item) => item.trim())
       .filter(Boolean)
 
-  const saveRules = () => {
+  const saveRules = async () => {
     const rules = parseLines(rulesText)
-    void run('rules-save', () => api.saveRules(rules))
+    const result = await run('rules-save', () => api.saveRules(rules))
+    if (result) {
+      const normalized = Array.isArray(result.rules)
+        ? result.rules.join('\n')
+        : rules.join('\n')
+      setRulesText(normalized)
+      editing.current.rules = false
+    }
   }
 
   const resetRules = async () => {
-    await run('rules-reset', () => api.resetRules())
+    const result = await run('rules-reset', () => api.resetRules())
+    if (result) {
+      if (Array.isArray(result.rules)) setRulesText(result.rules.join('\n'))
+      editing.current.rules = false
+    }
     setConfirmReset(false)
   }
 
-  const saveDns = () => {
-    void run('dns-save', () =>
+  const saveDns = async () => {
+    const result = await run('dns-save', () =>
       api.patchConfig({
         dns: {
           enabled: dnsEnabled,
@@ -90,9 +114,51 @@ export function SubscriptionView({ data, connected }: ViewProps) {
         },
       }),
     )
+    if (result) {
+      const dns = result.config?.dns
+      if (dns) {
+        setDnsEnabled(dns.enabled)
+        setDomestic(dns.domestic.join('\n'))
+        setForeign(dns.foreign.join('\n'))
+      }
+      editing.current.dns = false
+      editing.current.domestic = false
+      editing.current.foreign = false
+    }
   }
 
-  const rulesDirty = rulesText !== rulesSignature
+  const rulesDirty = parseLines(rulesText).join('\n') !== rulesSignature
+  const urlDirty = url !== config.subscriptionUrl
+  const dnsDirty =
+    dnsEnabled !== config.dns.enabled ||
+    parseServerList(domestic).join('\n') !== domesticSignature ||
+    parseServerList(foreign).join('\n') !== foreignSignature
+  const dirty = urlDirty || rulesDirty || dnsDirty
+
+  useEffect(() => {
+    if (!urlDirty) editing.current.url = false
+  }, [urlDirty])
+  useEffect(() => {
+    if (!rulesDirty) editing.current.rules = false
+  }, [rulesDirty])
+  useEffect(() => {
+    if (dnsEnabled === config.dns.enabled) editing.current.dns = false
+  }, [dnsEnabled, config.dns.enabled])
+  useEffect(() => {
+    if (parseServerList(domestic).join('\n') === domesticSignature) {
+      editing.current.domestic = false
+    }
+  }, [domestic, domesticSignature])
+  useEffect(() => {
+    if (parseServerList(foreign).join('\n') === foreignSignature) {
+      editing.current.foreign = false
+    }
+  }, [foreign, foreignSignature])
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   return (
     <div className="space-y-6">
@@ -110,16 +176,26 @@ export function SubscriptionView({ data, connected }: ViewProps) {
             <div className="flex flex-col gap-2 sm:flex-row">
               <Input
                 value={url}
-                onChange={(event) => setUrl(event.target.value)}
+                onChange={(event) => {
+                  setUrl(event.target.value)
+                  editing.current.url = true
+                }}
                 placeholder="https://example.com/subscription"
                 className="font-mono text-xs"
+                disabled={busy === 'import' || busy === 'refresh'}
               />
               <Button
                 size="sm"
                 className="shrink-0"
                 disabled={busy !== null || url.trim().length === 0}
                 onClick={() =>
-                  void run('import', () => api.importSubscription(url.trim()))
+                  void (async () => {
+                    const result = await run('import', () => api.importSubscription(url.trim()))
+                    if (result) {
+                      setUrl(url.trim())
+                      editing.current.url = false
+                    }
+                  })()
                 }
               >
                 <Download className="h-3.5 w-3.5" />
@@ -195,7 +271,7 @@ export function SubscriptionView({ data, connected }: ViewProps) {
                   <button
                     key={mode.value}
                     type="button"
-                    disabled={busy !== null}
+                    disabled={busy !== null || config.proxyMode === mode.value}
                     onClick={() =>
                       void run(`mode-${mode.value}`, () =>
                         api.patchConfig({ proxyMode: mode.value }),
@@ -289,7 +365,7 @@ export function SubscriptionView({ data, connected }: ViewProps) {
               <Button
                 size="sm"
                 disabled={busy !== null || !rulesDirty}
-                onClick={saveRules}
+                onClick={() => void saveRules()}
               >
                 <Save className="h-3.5 w-3.5" />
                 {busy === 'rules-save' ? '保存中…' : '保存规则'}
@@ -309,10 +385,25 @@ export function SubscriptionView({ data, connected }: ViewProps) {
         <CardContent>
           <Textarea
             value={rulesText}
-            onChange={(event) => setRulesText(event.target.value)}
+            onChange={(event) => {
+              setRulesText(event.target.value)
+              editing.current.rules = true
+            }}
+            disabled={busy === 'rules-save' || busy === 'rules-reset'}
             className="scrollbar-thin min-h-[340px] font-mono text-[12px] leading-relaxed"
             spellCheck={false}
           />
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            <Badge variant={status.geo.geosite ? 'success' : 'warning'}>
+              GEOSITE {status.geo.geosite ? '就绪' : '缺失'}
+            </Badge>
+            <Badge variant={status.geo.mmdb ? 'success' : 'warning'}>
+              Country.mmdb {status.geo.mmdb ? '就绪' : '缺失'}
+            </Badge>
+            <Badge variant={(status.geo.geoip ?? false) ? 'success' : 'warning'}>
+              geoip.dat {status.geo.geoip ? '就绪' : '缺失'}
+            </Badge>
+          </div>
           <p className="mt-2 text-xs text-muted-foreground">
             可用策略：DIRECT / REJECT / PROXY；默认包含私网直连、GEOIP CN 直连与兜底代理。
           </p>
@@ -324,7 +415,7 @@ export function SubscriptionView({ data, connected }: ViewProps) {
           <CardTitle className="flex items-center gap-2 text-base">
             <Settings2 className="h-4 w-4 text-primary" /> 高级设置
           </CardTitle>
-          <CardDescription>以下配置除 DNS 外均需重启核心后生效</CardDescription>
+          <CardDescription>以下配置保存后均需重启核心生效</CardDescription>
         </CardHeader>
         <CardContent className="grid gap-5 lg:grid-cols-2">
           <div className="space-y-3">
@@ -415,7 +506,10 @@ export function SubscriptionView({ data, connected }: ViewProps) {
               <Switch
                 checked={dnsEnabled}
                 disabled={busy !== null}
-                onCheckedChange={setDnsEnabled}
+                onCheckedChange={(checked) => {
+                  setDnsEnabled(checked)
+                  editing.current.dns = true
+                }}
               />
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
@@ -423,8 +517,11 @@ export function SubscriptionView({ data, connected }: ViewProps) {
                 <Label>国内 DNS</Label>
                 <Textarea
                   value={domestic}
-                  onChange={(event) => setDomestic(event.target.value)}
-                  disabled={!dnsEnabled}
+                  onChange={(event) => {
+                    setDomestic(event.target.value)
+                    editing.current.domestic = true
+                  }}
+                  disabled={!dnsEnabled || busy === 'dns-save'}
                   className="min-h-[96px] font-mono text-xs"
                 />
               </div>
@@ -432,8 +529,11 @@ export function SubscriptionView({ data, connected }: ViewProps) {
                 <Label>国外 DNS</Label>
                 <Textarea
                   value={foreign}
-                  onChange={(event) => setForeign(event.target.value)}
-                  disabled={!dnsEnabled}
+                  onChange={(event) => {
+                    setForeign(event.target.value)
+                    editing.current.foreign = true
+                  }}
+                  disabled={!dnsEnabled || busy === 'dns-save'}
                   className="min-h-[96px] font-mono text-xs"
                 />
               </div>
@@ -442,7 +542,7 @@ export function SubscriptionView({ data, connected }: ViewProps) {
               size="sm"
               variant="outline"
               disabled={busy !== null}
-              onClick={saveDns}
+              onClick={() => void saveDns()}
             >
               <Save className="h-3.5 w-3.5" />
               {busy === 'dns-save' ? '保存中…' : '保存 DNS'}
@@ -459,7 +559,7 @@ export function SubscriptionView({ data, connected }: ViewProps) {
         confirmLabel="重置为默认"
         destructive
         busy={busy === 'rules-reset'}
-        onConfirm={resetRules}
+        onConfirm={() => void resetRules()}
       />
     </div>
   )

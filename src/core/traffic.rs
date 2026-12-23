@@ -140,19 +140,10 @@ mod tests {
             r#"{"pid": 1, "ownerPid": 2, "controllerPort": 9091, "secret": "abc", "mixedPort": 7890}"#,
         )
         .expect("写入 session");
-        assert_eq!(
-            live_endpoint(&path, 9090),
-            Some((9091, "abc".to_string()))
-        );
-        std::fs::write(
-            &path,
-            r#"{"pid": 1, "secret": "abc", "mixedPort": 7890}"#,
-        )
-        .expect("写入 session");
-        assert_eq!(
-            live_endpoint(&path, 9090),
-            Some((9090, "abc".to_string()))
-        );
+        assert_eq!(live_endpoint(&path, 9090), Some((9091, "abc".to_string())));
+        std::fs::write(&path, r#"{"pid": 1, "secret": "abc", "mixedPort": 7890}"#)
+            .expect("写入 session");
+        assert_eq!(live_endpoint(&path, 9090), Some((9090, "abc".to_string())));
         std::fs::write(&path, r#"{"pid": 1, "secret": ""}"#).expect("写入空密钥");
         assert_eq!(live_endpoint(&path, 9090), None);
         let _ = std::fs::remove_dir_all(&dir);

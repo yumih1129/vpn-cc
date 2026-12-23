@@ -28,7 +28,7 @@ type SortMode = 'default' | 'name' | 'delay' | 'type'
 type StatusFilter = 'all' | 'alive' | 'dead' | 'unknown'
 
 export function NodesView({ data, connected, refresh }: ViewProps) {
-  const { busy, run } = useAction(connected)
+  const { busy, run } = useAction(connected, refresh)
   const [search, setSearch] = useState('')
   const [protocol, setProtocol] = useState('all')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all')

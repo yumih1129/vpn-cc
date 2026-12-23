@@ -12,9 +12,9 @@ use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use tokio::sync::mpsc;
 
 use crate::app::{
-    background_bootstrap, background_detect_platform, background_geo, background_probe_version,
-    App, BackgroundFuture, BackgroundResult, CommandOutcome, InstallProgress, InstallTarget,
-    ToastLevel, View,
+    background_bootstrap, background_check_updates, background_detect_platform, background_geo,
+    background_probe_mirrors, background_probe_version, App, BackgroundFuture, BackgroundResult,
+    CommandOutcome, InstallProgress, InstallTarget, ToastLevel, View,
 };
 use crate::config::PublicNode;
 use crate::core::{geo, Connections, CoreEvent, CoreState, MihomoCore};
@@ -31,8 +31,9 @@ enum UiEvent {
     Conns(Connections),
     Nodes(Vec<PublicNode>),
     Lan(crate::lan::LanSnapshot),
-    Background(BackgroundResult),
-    Install(InstallProgress),
+    Background(u64, BackgroundResult),
+    Install(u64, InstallProgress),
+    InstallDone(u64, BackgroundResult),
 }
 
 fn parse_progress(target: InstallTarget, text: &str) -> InstallProgress {
@@ -112,9 +113,27 @@ fn concise_install_error(raw: &str) -> String {
     cleaned
 }
 
+fn install_outcome(
+    success: bool,
+    cancelled: bool,
+    detail: String,
+    exit_code: Option<i32>,
+) -> Result<(), String> {
+    if success {
+        Ok(())
+    } else if cancelled {
+        Err("已取消".to_string())
+    } else if detail.is_empty() {
+        Err(format!("子命令退出码 {}", exit_code.unwrap_or(-1)))
+    } else {
+        Err(detail)
+    }
+}
+
 async fn pump_install<R>(
     mut reader: R,
     target: InstallTarget,
+    generation: u64,
     sender: mpsc::UnboundedSender<UiEvent>,
     last_line: Arc<Mutex<String>>,
 ) where
@@ -141,7 +160,7 @@ async fn pump_install<R>(
                 }
                 let progress = parse_progress(target, &text);
                 if progress.percent.is_some() {
-                    let _ = sender.send(UiEvent::Install(progress));
+                    let _ = sender.send(UiEvent::Install(generation, progress));
                 }
             }
         }
@@ -150,42 +169,52 @@ async fn pump_install<R>(
 
 static ACTIVE_INSTALL_PID: AtomicU32 = AtomicU32::new(0);
 static INSTALL_CANCELLED: AtomicBool = AtomicBool::new(false);
+static INSTALL_EXITED: AtomicBool = AtomicBool::new(false);
+static INSTALL_PROCESS_START: Mutex<Option<String>> = Mutex::new(None);
 
-#[cfg(unix)]
-fn terminate_pid(pid: u32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    unsafe {
-        kill(pid as i32, 15);
-    }
+fn terminate_pid(pid: u32, expected_start: Option<&str>) {
+    crate::service::terminate_download_tree_verified(pid, expected_start);
 }
-
-#[cfg(windows)]
-fn terminate_pid(pid: u32) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-}
-
-#[cfg(not(any(unix, windows)))]
-fn terminate_pid(_pid: u32) {}
 
 pub fn cancel_active_install() -> bool {
+    if INSTALL_EXITED.load(Ordering::SeqCst) {
+        return false;
+    }
     let pid = ACTIVE_INSTALL_PID.swap(0, Ordering::SeqCst);
     if pid == 0 {
         return false;
     }
     INSTALL_CANCELLED.store(true, Ordering::SeqCst);
-    terminate_pid(pid);
+    let expected_start = INSTALL_PROCESS_START
+        .lock()
+        .ok()
+        .and_then(|start| start.clone());
+    terminate_pid(pid, expected_start.as_deref());
     true
+}
+
+fn acquire_install_guard(
+    target: InstallTarget,
+) -> Result<Option<crate::install::InstallLock>, String> {
+    match target {
+        InstallTarget::Core(_) => crate::install::acquire_core_install_lock()
+            .map(Some)
+            .map_err(|error| install_lock_error_message(&error)),
+        InstallTarget::Geo => Ok(None),
+    }
+}
+
+fn install_lock_error_message(error: &crate::error::AppError) -> String {
+    if error.code == 409 {
+        "核心正在安装或更新，请等待当前安装任务完成".to_string()
+    } else {
+        error.message.clone()
+    }
 }
 
 fn spawn_install(
     target: InstallTarget,
+    generation: u64,
     mirror_env: String,
     mirror_mode: String,
     sender: &mpsc::UnboundedSender<UiEvent>,
@@ -196,26 +225,45 @@ fn spawn_install(
             let exe =
                 std::env::current_exe().map_err(|error| format!("无法定位运行文件：{error}"))?;
             INSTALL_CANCELLED.store(false, Ordering::SeqCst);
+            INSTALL_EXITED.store(false, Ordering::SeqCst);
+            let install_lock = acquire_install_guard(target)?;
             let mut command = tokio::process::Command::new(exe);
             command
                 .args(target.command_args())
+                .env("CORE_DIR", paths::effective_core_dir_env())
+                .env(
+                    "MIHOMO_PATH",
+                    paths::effective_mihomo_path_env().unwrap_or_default(),
+                )
                 .env("CORE_MIRROR", &mirror_env)
                 .env("CORE_MIRROR_MODE", &mirror_mode)
-                .env("VPN_CC_PROGRESS", "1")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(windows)]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
+                .env("VPN_CC_PROGRESS", "1");
+            if let Some(lock) = install_lock.as_ref() {
+                for (key, value) in lock.child_env() {
+                    command.env(key, value);
+                }
             }
+            crate::service::configure_download_command(&mut command);
             let mut child = command
                 .spawn()
                 .map_err(|error| format!("无法启动下载进程：{error}"))?;
-            if let Some(pid) = child.id() {
-                ACTIVE_INSTALL_PID.store(pid, Ordering::SeqCst);
+            let pid = child.id().unwrap_or(0);
+            let process_start = crate::daemon::process_start_key(pid);
+            if let Ok(mut slot) = INSTALL_PROCESS_START.lock() {
+                *slot = process_start.clone();
+            }
+            #[cfg(windows)]
+            let download_job = crate::service::assign_download_job(&child);
+            #[cfg(windows)]
+            if download_job.is_none() {
+                crate::service::terminate_download_tree_verified(pid, process_start.as_deref());
+                return Err("无法创建 Windows 下载进程组，已终止下载进程".to_string());
+            }
+            #[cfg(windows)]
+            let _download_job = download_job;
+            ACTIVE_INSTALL_PID.store(pid, Ordering::SeqCst);
+            if INSTALL_CANCELLED.load(Ordering::SeqCst) {
+                crate::service::terminate_download_tree_verified(pid, process_start.as_deref());
             }
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -225,6 +273,7 @@ fn spawn_install(
                 pumps.push(tokio::spawn(pump_install(
                     stdout,
                     target,
+                    generation,
                     sender.clone(),
                     last_line.clone(),
                 )));
@@ -233,34 +282,54 @@ fn spawn_install(
                 pumps.push(tokio::spawn(pump_install(
                     stderr,
                     target,
+                    generation,
                     sender.clone(),
                     last_line.clone(),
                 )));
             }
-            for pump in pumps {
-                let _ = pump.await;
+            let status = match child.wait().await {
+                Ok(status) => status,
+                Err(error) => {
+                    INSTALL_EXITED.store(true, Ordering::SeqCst);
+                    crate::service::terminate_download_tree_verified(pid, process_start.as_deref());
+                    if pid != 0 {
+                        let _ = ACTIVE_INSTALL_PID.compare_exchange(
+                            pid,
+                            0,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                    }
+                    return Err(format!("等待下载进程失败：{error}"));
+                }
+            };
+            INSTALL_EXITED.store(true, Ordering::SeqCst);
+            if pid != 0 {
+                let _ =
+                    ACTIVE_INSTALL_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
             }
-            let status = child
-                .wait()
-                .await
-                .map_err(|error| format!("等待下载进程失败：{error}"))?;
-            ACTIVE_INSTALL_PID.store(0, Ordering::SeqCst);
-            if status.success() {
-                Ok(())
-            } else if INSTALL_CANCELLED.swap(false, Ordering::SeqCst) {
-                Err("已取消".to_string())
-            } else {
-                let detail = last_line
+            #[cfg(windows)]
+            drop(_download_job);
+            #[cfg(not(windows))]
+            crate::service::terminate_download_tree_verified(pid, process_start.as_deref());
+            let _ = tokio::time::timeout(Duration::from_millis(800), async {
+                for pump in &mut pumps {
+                    let _ = pump.await;
+                }
+            })
+            .await;
+            for pump in pumps {
+                pump.abort();
+            }
+            install_outcome(
+                status.success(),
+                INSTALL_CANCELLED.swap(false, Ordering::SeqCst),
+                last_line
                     .lock()
                     .map(|slot| slot.clone())
-                    .unwrap_or_default();
-                let reason = if detail.is_empty() {
-                    format!("子命令退出码 {}", status.code().unwrap_or(-1))
-                } else {
-                    detail
-                };
-                Err(reason)
-            }
+                    .unwrap_or_default(),
+                status.code(),
+            )
         }
         .await;
         let (level, message, install_failed) = match outcome {
@@ -283,19 +352,22 @@ fn spawn_install(
                 )
             }
         };
-        let _ = sender.send(UiEvent::Background(BackgroundResult {
-            level,
-            message,
-            refresh: true,
-            settings_saved: false,
-            install_failed,
-            core_version: None,
-            platform_info: None,
-            mirror_probe: None,
-            install_done: true,
-            update_versions: None,
-            rules_saved: false,
-        }));
+        let _ = sender.send(UiEvent::InstallDone(
+            generation,
+            BackgroundResult {
+                level,
+                message,
+                refresh: true,
+                settings_saved: false,
+                install_failed,
+                core_version: None,
+                platform_info: None,
+                mirror_probe: None,
+                install_done: true,
+                update_versions: None,
+                rules_saved: false,
+            },
+        ));
     });
 }
 
@@ -319,12 +391,37 @@ fn spawn_node_test(
     true
 }
 
-fn spawn_command(future: BackgroundFuture, sender: &mpsc::UnboundedSender<UiEvent>) {
+fn spawn_command(
+    future: BackgroundFuture,
+    generation: u64,
+    sender: &mpsc::UnboundedSender<UiEvent>,
+) {
     let sender = sender.clone();
     tokio::spawn(async move {
         let result = future.await;
-        let _ = sender.send(UiEvent::Background(result));
+        let _ = sender.send(UiEvent::Background(generation, result));
     });
+}
+
+fn control_result(
+    level: ToastLevel,
+    message: String,
+    refresh: bool,
+    settings_saved: bool,
+) -> BackgroundResult {
+    BackgroundResult {
+        level,
+        message,
+        refresh,
+        settings_saved,
+        core_version: None,
+        platform_info: None,
+        mirror_probe: None,
+        install_done: false,
+        install_failed: None,
+        update_versions: None,
+        rules_saved: false,
+    }
 }
 
 fn spawn_conns_refresh(
@@ -398,7 +495,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     }
     core.attach_live_monitor();
     let runtime_dir = paths::runtime_dir();
-    let geo_ready = geo::is_ready(&runtime_dir);
+    let geo_ready = geo::is_ready_for(&runtime_dir, core.core_kind());
     if !geo_ready {
         app.push_toast(
             ToastLevel::Info,
@@ -444,10 +541,21 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let conns_busy = Arc::new(AtomicBool::new(false));
     let nodes_busy = Arc::new(AtomicBool::new(false));
     let node_test_busy = Arc::new(AtomicBool::new(false));
+    let control_busy = Arc::new(AtomicBool::new(false));
+    let owner = std::process::id();
+    app.bump_background_generation();
     if !geo_ready {
-        spawn_command(background_geo(core.clone(), store.clone()), &sender);
+        spawn_command(
+            background_geo(core.clone(), store.clone(), app.action_lock.clone()),
+            app.background_generation(),
+            &sender,
+        );
     }
-    spawn_command(background_bootstrap(core.clone(), store), &sender);
+    spawn_command(
+        background_bootstrap(core.clone(), store),
+        app.background_generation(),
+        &sender,
+    );
 
     let mut ticker = tokio::time::interval(Duration::from_millis(200));
     let mut fast_ticker = tokio::time::interval(Duration::from_secs(1));
@@ -458,23 +566,133 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let mut node_test_at: Option<tokio::time::Instant> = None;
     let mut nodes_refresh_pending = false;
     let mut lan_pending = false;
+    let mut external_logs_tick = 0u32;
     let shutdown = crate::cli::shutdown_signal();
     tokio::pin!(shutdown);
     let outcome: AppResult<()> = async {
         let mut dirty = true;
         let mut last_draw = tokio::time::Instant::now();
         loop {
+            if !control_busy.load(Ordering::SeqCst) {
+                if crate::daemon::take_request(&paths::stop_request_path(), owner).is_some() {
+                    if !control_busy.swap(true, Ordering::SeqCst) {
+                        let core = core.clone();
+                        let sender = sender.clone();
+                        let busy = control_busy.clone();
+                        let action_lock = app.action_lock.clone();
+                        let generation = app.background_generation();
+                        tokio::spawn(async move {
+                            let stop_result = {
+                                let _guard = action_lock.lock().await;
+                                core.stop().await
+                            };
+                            let result = match stop_result {
+                                Ok(()) => {
+                                    let last_error = core.status().last_error;
+                                    if !last_error.is_empty()
+                                        && last_error.contains("系统代理")
+                                    {
+                                        control_result(
+                                            ToastLevel::Error,
+                                            format!(
+                                                "后台请求：核心已停止，但系统代理还原失败：{last_error}"
+                                            ),
+                                            true,
+                                            false,
+                                        )
+                                    } else {
+                                        control_result(
+                                            ToastLevel::Info,
+                                            "后台请求：核心已停止，系统代理已还原".to_string(),
+                                            true,
+                                            false,
+                                        )
+                                    }
+                                }
+                                Err(error) => {
+                                    if error.code == 409 {
+                                        crate::cli::requeue_control_request_if_empty(&paths::stop_request_path(), owner);
+                                    }
+                                    let status = core.status();
+                                    let message = if status.state == CoreState::Stopped {
+                                        let proxy_failed = status.system_proxy.enabled
+                                            || status.last_error.contains("系统代理还原失败")
+                                            || status.last_error.contains("系统代理未能确认已还原");
+                                        if proxy_failed {
+                                            let detail = if status.last_error.is_empty() {
+                                                "系统代理未能确认已还原，请手动检查系统代理设置".to_string()
+                                            } else {
+                                                status.last_error
+                                            };
+                                            format!("后台请求：核心已停止，但系统代理还原失败：{detail}")
+                                        } else {
+                                            format!("后台请求：核心已停止，但停止过程失败：{}", error.message)
+                                        }
+                                    } else {
+                                        error.message
+                                    };
+                                    control_result(
+                                        ToastLevel::Error,
+                                        message,
+                                        true,
+                                        false,
+                                    )
+                                }
+                            };
+                            busy.store(false, Ordering::SeqCst);
+                            let _ = sender.send(UiEvent::Background(generation, result));
+                        });
+                    }
+                } else if crate::daemon::take_request(&paths::reload_request_path(), owner).is_some() {
+                    if !control_busy.swap(true, Ordering::SeqCst) {
+                        let core = core.clone();
+                        let store = app.store.clone();
+                        let sender = sender.clone();
+                        let busy = control_busy.clone();
+                        let action_lock = app.action_lock.clone();
+                        let generation = app.background_generation();
+                        tokio::spawn(async move {
+                            let outcome: AppResult<()> = async {
+                                let _guard = action_lock.lock().await;
+                                crate::service::reload_and_restart(&core, &store).await
+                            }
+                            .await;
+                            let result = match outcome {
+                                Ok(()) => control_result(
+                                    ToastLevel::Info,
+                                    "配置已从外部更新并重载核心".to_string(),
+                                    true,
+                                    true,
+                                ),
+                                Err(error) => {
+                                    if error.code == 409 {
+                                        crate::cli::requeue_control_request_if_empty(&paths::reload_request_path(), owner);
+                                    }
+                                    control_result(
+                                        ToastLevel::Error,
+                                        error.message,
+                                        true,
+                                        false,
+                                    )
+                                }
+                            };
+                            busy.store(false, Ordering::SeqCst);
+                            let _ = sender.send(UiEvent::Background(generation, result));
+                        });
+                    }
+                }
+            }
             if app.poll_store_changes() {
                 dirty = true;
                 nodes_refresh_pending = true;
             }
             if app.platform_info_pending {
                 app.platform_info_pending = false;
-                spawn_command(background_detect_platform(), &sender);
+                spawn_command(background_detect_platform(), app.background_generation(), &sender);
             }
             if app.core_version_pending {
                 app.core_version_pending = false;
-                spawn_command(background_probe_version(core.clone()), &sender);
+                spawn_command(background_probe_version(core.clone()), app.background_generation(), &sender);
             }
             if nodes_refresh_pending && spawn_nodes_refresh(&core, &sender, &nodes_busy) {
                 nodes_refresh_pending = false;
@@ -486,15 +704,26 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 spawn_lan_detect(port, program, &sender);
             }
             if let Some(target) = app.install_request.take() {
-                let (mirror_env, mirror_mode) = {
-                    let store = lock_store(&app.store);
-                    let settings = store.settings();
-                    (
-                        crate::install::mirror_env_value(&settings.mirrors),
-                        settings.mirror_mode.code().to_string(),
-                    )
-                };
-                spawn_install(target, mirror_env, mirror_mode, &sender);
+                if let Some(reason) = app.install_blocked_reason(target) {
+                    app.install_task = None;
+                    app.push_toast(ToastLevel::Error, reason);
+                } else {
+                    let (mirror_env, mirror_mode) = {
+                        let store = lock_store(&app.store);
+                        let settings = store.settings();
+                        (
+                            crate::install::mirror_env_value(&settings.mirrors),
+                            settings.mirror_mode.code().to_string(),
+                        )
+                    };
+                    spawn_install(
+                        target,
+                        app.bump_install_generation(),
+                        mirror_env,
+                        mirror_mode,
+                        &sender,
+                    );
+                }
             }
             if app.view != last_view {
                 let entered_nodes = app.view == View::Nodes;
@@ -548,7 +777,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                 match app.execute(command)? {
                                     CommandOutcome::Quit => return Ok(()),
                                     CommandOutcome::Background(future) => {
-                                        spawn_command(future, &sender);
+                                        spawn_command(future, app.background_generation(), &sender);
                                     }
                                     CommandOutcome::Done => {}
                                 }
@@ -576,11 +805,59 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                             let _ = terminal.clear();
                             dirty = true;
                         }
-                        Some(UiEvent::Install(progress)) => {
-                            app.apply_install_progress(progress);
+                        Some(UiEvent::Install(generation, progress)) => {
+                            if generation == app.install_generation() {
+                                app.apply_install_progress(progress);
+                            }
                             dirty = true;
                         }
-                        Some(UiEvent::Background(result)) => {
+                        Some(UiEvent::InstallDone(generation, result)) => {
+                            if generation == app.install_generation() {
+                                let refresh = result.refresh;
+                                app.apply_background(result);
+                                if refresh {
+                                    spawn_conns_refresh(&core, &sender, &conns_busy);
+                                    if !spawn_nodes_refresh(&core, &sender, &nodes_busy) {
+                                        nodes_refresh_pending = true;
+                                    }
+                                }
+                            }
+                            dirty = true;
+                        }
+                        Some(UiEvent::Background(generation, result)) => {
+                            if generation != app.background_generation() {
+                                let mut changed = false;
+                                if result.core_version.is_some() {
+                                    app.core_version_pending = true;
+                                    changed = true;
+                                }
+                                if result.platform_info.is_some() {
+                                    app.platform_info_pending = true;
+                                    changed = true;
+                                }
+                                if result.mirror_probe.is_some() {
+                                    let mirrors = app.begin_mirror_probe();
+                                    spawn_command(
+                                        background_probe_mirrors(mirrors),
+                                        app.background_generation(),
+                                        &sender,
+                                    );
+                                    changed = true;
+                                }
+                                if result.update_versions.is_some() {
+                                    app.begin_update_check();
+                                    spawn_command(
+                                        background_check_updates(core.clone()),
+                                        app.background_generation(),
+                                        &sender,
+                                    );
+                                    changed = true;
+                                }
+                                if changed {
+                                    dirty = true;
+                                }
+                                continue;
+                            }
                             let refresh = result.refresh;
                             app.apply_background(result);
                             if refresh {
@@ -602,6 +879,22 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                     }
                 }
                 _ = fast_ticker.tick() => {
+                    if app.sync_external_status(core.status()) {
+                        dirty = true;
+                        nodes_refresh_pending = true;
+                        if !app.status.running {
+                            app.logs = core.tail_log_file(200).into_iter().collect();
+                        }
+                    }
+                    if core.external_running() {
+                        external_logs_tick = external_logs_tick.wrapping_add(1);
+                        if external_logs_tick % 5 == 0 {
+                            app.logs = core.tail_log_file(200).into_iter().collect();
+                            dirty = true;
+                        }
+                    } else {
+                        external_logs_tick = 0;
+                    }
                     if app.status.state == CoreState::Running
                         && matches!(app.view, View::Overview | View::Connections)
                     {
@@ -612,8 +905,10 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         }
     }
     .await;
+    cancel_active_install();
     drop(cursor_guard);
     ratatui::restore();
+    let _action_guard = app.action_lock.clone().try_lock_owned().ok();
     if let Err(error) = app.core.shutdown().await {
         eprintln!("[vpn-cc] 退出清理失败：{}", error.message);
     }
@@ -624,6 +919,37 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
 mod tests {
     use super::*;
     use crate::core::CoreKind;
+
+    #[test]
+    fn install_lock_errors_and_geo_targets_are_handled() {
+        assert!(acquire_install_guard(InstallTarget::Geo).unwrap().is_none());
+        assert_eq!(
+            install_lock_error_message(&crate::error::AppError::conflict("锁已被占用")),
+            "核心正在安装或更新，请等待当前安装任务完成"
+        );
+        assert_eq!(
+            install_lock_error_message(&crate::error::AppError::internal("锁文件写入失败")),
+            "锁文件写入失败"
+        );
+    }
+
+    #[test]
+    fn install_outcome_handles_cancel_and_exit_errors() {
+        assert_eq!(install_outcome(true, true, String::new(), Some(0)), Ok(()));
+        assert_eq!(
+            install_outcome(false, true, String::new(), Some(1)),
+            Err("已取消".to_string())
+        );
+        assert_eq!(
+            install_outcome(false, false, String::new(), Some(7)),
+            Err("子命令退出码 7".to_string())
+        );
+        assert_eq!(
+            install_outcome(false, false, "HTTP 404".to_string(), Some(1)),
+            Err("HTTP 404".to_string())
+        );
+        assert_eq!(install_outcome(true, false, String::new(), Some(0)), Ok(()));
+    }
 
     #[test]
     fn parses_install_progress_segments() {
