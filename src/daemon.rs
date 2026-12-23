@@ -155,7 +155,7 @@ impl Drop for DaemonLock {
 
 const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
 
-fn rotate_log(log_path: &Path) {
+pub(crate) fn rotate_log(log_path: &Path) {
     let Ok(metadata) = std::fs::metadata(log_path) else {
         return;
     };
@@ -174,6 +174,68 @@ fn rotate_log(log_path: &Path) {
 }
 
 pub fn spawn_detached(extra_args: &[String], log_path: &Path) -> AppResult<u32> {
+    let mut args = extra_args.to_vec();
+    args.push(SERVE_SUBCOMMAND.to_string());
+    spawn_detached_args(&args, log_path)
+}
+
+#[cfg(windows)]
+struct StdHandleInheritGuard {
+    saved: Vec<(isize, u32)>,
+}
+
+#[cfg(windows)]
+impl StdHandleInheritGuard {
+    fn clear() -> Self {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> isize;
+            fn GetHandleInformation(h_object: isize, lpdwflags: *mut u32) -> i32;
+            fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+        }
+        const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+        const HANDLE_FLAG_INHERIT: u32 = 0x1;
+        let mut saved = Vec::new();
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            unsafe {
+                let handle = GetStdHandle(id);
+                if handle == 0 || handle == -1 {
+                    continue;
+                }
+                let mut flags = 0u32;
+                if GetHandleInformation(handle, &mut flags) == 0 {
+                    continue;
+                }
+                if flags & HANDLE_FLAG_INHERIT != 0 {
+                    if SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0 {
+                        saved.push((handle, flags & HANDLE_FLAG_INHERIT));
+                    }
+                }
+            }
+        }
+        Self { saved }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdHandleInheritGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+        }
+        const HANDLE_FLAG_INHERIT: u32 = 0x1;
+        for (handle, flags) in &self.saved {
+            unsafe {
+                SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, *flags);
+            }
+        }
+    }
+}
+
+pub fn spawn_detached_args(args: &[String], log_path: &Path) -> AppResult<u32> {
     let exe = std::env::current_exe()
         .map_err(|error| AppError::internal(format!("无法解析当前可执行文件：{error}")))?;
     let exe = paths::canonical_path(&exe);
@@ -187,8 +249,7 @@ pub fn spawn_detached(extra_args: &[String], log_path: &Path) -> AppResult<u32> 
         .open(log_path)?;
     let stderr = log.try_clone()?;
     let mut command = Command::new(&exe);
-    command.args(extra_args);
-    command.arg(SERVE_SUBCOMMAND);
+    command.args(args);
     command.current_dir(paths::layout_root());
     command
         .stdin(Stdio::null())
@@ -213,9 +274,11 @@ pub fn spawn_detached(extra_args: &[String], log_path: &Path) -> AppResult<u32> 
             });
         }
     }
+    #[cfg(windows)]
+    let _inherit_guard = StdHandleInheritGuard::clear();
     let child = command
         .spawn()
-        .map_err(|error| AppError::internal(format!("后台守护进程启动失败：{error}")))?;
+        .map_err(|error| AppError::internal(format!("后台进程启动失败：{error}")))?;
     Ok(child.id())
 }
 

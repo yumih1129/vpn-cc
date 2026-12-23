@@ -19,7 +19,8 @@ use crate::ui;
     name = "vpn-cc",
     version,
     author,
-    about = "多核心本地代理控制台（mihomo / xray / sing-box）"
+    about = "多核心本地代理控制台（mihomo / xray / sing-box）",
+    after_help = "无子命令时默认后台启动 Web 控制台（等价于 `vpn-cc web`）；使用 `vpn-cc tui` 打开终端界面。"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -36,6 +37,17 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// 启动 Web 控制台（默认后台服务，并打开系统默认浏览器）
+    Web {
+        #[command(subcommand)]
+        cmd: Option<WebCommand>,
+        /// Web 控制台监听端口
+        #[arg(long)]
+        web_port: Option<u16>,
+        /// 启动后不自动打开浏览器
+        #[arg(long)]
+        no_open: bool,
+    },
     /// 启动 TUI 界面
     Tui,
     /// 启动核心并常驻，Ctrl+C 停止并还原系统代理
@@ -47,6 +59,13 @@ pub enum Command {
     /// 内部：后台守护进程入口
     #[command(name = "__serve", hide = true)]
     Serve,
+    /// 内部：后台 Web 服务入口
+    #[command(name = "__web-serve", hide = true)]
+    ServeWeb {
+        /// Web 控制台监听端口
+        #[arg(long)]
+        web_port: Option<u16>,
+    },
     /// 停止核心并还原系统代理
     Stop,
     /// 查看运行状态总览
@@ -98,6 +117,14 @@ pub enum Command {
         #[command(subcommand)]
         cmd: GeoCommand,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WebCommand {
+    /// 查看 Web 后台服务状态
+    Status,
+    /// 停止 Web 后台服务
+    Stop,
 }
 
 #[derive(Subcommand, Debug)]
@@ -455,6 +482,157 @@ fn sync_daemon_core_pid(core: &MihomoCore) {
     let _ = daemon::write_info(&path, &info);
 }
 
+fn report_web_start(
+    info: crate::web::launch::WebInfo,
+    already_running: bool,
+    no_open: bool,
+    opened: bool,
+    json: bool,
+) -> AppResult<()> {
+    let open_url = info.open_url();
+    if json {
+        print_json(&json!({
+            "ok": true,
+            "alreadyRunning": already_running,
+            "pid": info.pid,
+            "port": info.port,
+            "url": open_url,
+            "logPath": info.log_path,
+            "browserOpened": opened,
+        }));
+        return Ok(());
+    }
+    if already_running {
+        println!("Web 控制台已在后台运行（PID {}）", info.pid);
+    } else {
+        println!("Web 控制台已在后台启动（PID {}）", info.pid);
+    }
+    println!("访问地址：{open_url}");
+    println!("日志文件：{}", info.log_path);
+    if no_open {
+        println!("已禁用自动打开浏览器，请手动访问上述地址");
+    } else if opened {
+        println!("已尝试打开系统默认浏览器");
+    } else {
+        println!("未能自动打开浏览器，请手动访问上述地址");
+    }
+    println!("停止服务：vpn-cc web stop");
+    Ok(())
+}
+
+async fn start_web_command(
+    store: &Arc<Mutex<Store>>,
+    web_port: Option<u16>,
+    no_open: bool,
+    core_path: &Option<PathBuf>,
+    data_dir: &Option<PathBuf>,
+    json: bool,
+) -> AppResult<()> {
+    if let Some(info) = crate::web::launch::live_info() {
+        let open_url = info.open_url();
+        let opened = if no_open {
+            false
+        } else {
+            crate::web::launch::open_browser(&open_url).await
+        };
+        return report_web_start(info, true, no_open, opened, json);
+    }
+    let port = web_port.unwrap_or_else(paths::default_web_port);
+    crate::config::validate_port(port as u32, "Web 端口")?;
+    let mixed_port = {
+        let guard = lock_store(store);
+        guard.settings().mixed_port
+    };
+    if port == mixed_port {
+        return Err(AppError::conflict(format!(
+            "Web 端口 {port} 与代理监听端口相同，请使用 --web-port 指定其他端口"
+        )));
+    }
+    if port == paths::default_controller_port() {
+        return Err(AppError::conflict(format!(
+            "Web 端口 {port} 与核心控制端口相同，请使用 --web-port 指定其他端口"
+        )));
+    }
+    let absolute_path = |path: &std::path::Path| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    };
+    let mut base_args: Vec<String> = Vec::new();
+    if let Some(path) = core_path {
+        base_args.push("--core-path".to_string());
+        base_args.push(absolute_path(path).display().to_string());
+    }
+    if let Some(dir) = data_dir {
+        base_args.push("--data-dir".to_string());
+        base_args.push(absolute_path(dir).display().to_string());
+    }
+    let log_path = paths::web_log_path();
+    let outcome = crate::web::launch::launch(port, &base_args, &log_path).await?;
+    let opened = if no_open {
+        false
+    } else {
+        crate::web::launch::open_browser(&outcome.info.open_url()).await
+    };
+    report_web_start(outcome.info, outcome.already_running, no_open, opened, json)
+}
+
+fn web_status(json: bool) -> AppResult<()> {
+    match crate::web::launch::live_info() {
+        Some(info) => {
+            let url = info.open_url();
+            if json {
+                print_json(&json!({
+                    "running": true,
+                    "pid": info.pid,
+                    "port": info.port,
+                    "url": url,
+                    "logPath": info.log_path,
+                    "startedAt": info.started_at,
+                }));
+            } else {
+                println!("Web 服务运行中（PID {}）", info.pid);
+                println!("访问地址：{url}");
+                println!("监听端口：{}", info.port);
+                println!("日志文件：{}", info.log_path);
+                println!("停止服务：vpn-cc web stop");
+            }
+        }
+        None => {
+            if json {
+                print_json(&json!({ "running": false }));
+            } else {
+                println!("Web 服务未运行");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn web_stop(json: bool) -> AppResult<()> {
+    match crate::web::launch::stop().await? {
+        Some(pid) => {
+            if json {
+                print_json(&json!({ "ok": true, "stopped": true, "pid": pid }));
+            } else {
+                println!("Web 服务已停止（PID {pid}）");
+            }
+        }
+        None => {
+            if json {
+                print_json(&json!({ "ok": true, "stopped": false }));
+            } else {
+                println!("Web 服务未运行");
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn start_background(
     core: &Arc<MihomoCore>,
     store: &Arc<Mutex<Store>>,
@@ -682,7 +860,37 @@ pub async fn run(cli: Cli) -> AppResult<()> {
     }
     let json = cli.json;
 
-    match cli.command.unwrap_or(Command::Tui) {
+    let default_command = Command::Web {
+        cmd: None,
+        web_port: None,
+        no_open: false,
+    };
+    match cli.command.unwrap_or(default_command) {
+        Command::Web {
+            cmd,
+            web_port,
+            no_open,
+        } => match cmd {
+            Some(WebCommand::Status) => web_status(json),
+            Some(WebCommand::Stop) => web_stop(json).await,
+            None => {
+                start_web_command(
+                    &store,
+                    web_port,
+                    no_open,
+                    &cli.core_path,
+                    &cli.data_dir,
+                    json,
+                )
+                .await
+            }
+        },
+        Command::ServeWeb { web_port } => {
+            let port = web_port.unwrap_or_else(paths::default_web_port);
+            crate::config::validate_port(port as u32, "Web 端口")?;
+            core.set_host_mode(crate::core::HOST_MODE_WEB);
+            crate::web::run_web_server(core, store, port).await
+        }
         Command::Tui => ui::run_tui(core, store).await,
         Command::Start { daemon: background } => {
             if background {

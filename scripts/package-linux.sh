@@ -35,11 +35,64 @@ if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; the
   exit 1
 fi
 
-if pgrep -x vpn-cc >/dev/null 2>&1 || pgrep -x vpn >/dev/null 2>&1; then
-  echo "vpn-cc is running; exit the TUI before packaging." >&2
-  exit 1
-fi
+collect_vpn_pids() {
+  {
+    for proc in /proc/[0-9]*; do
+      [ -d "$proc" ] || continue
+      pid="${proc#/proc/}"
+      exe="$(readlink "$proc/exe" 2>/dev/null || true)"
+      [ -n "$exe" ] || continue
+      case "$exe" in
+        "$root"/*) ;;
+        *) continue ;;
+      esac
+      base="$(basename "$exe")"
+      case "$base" in
+        vpn-cc|vpn-cc.exe|vpn|vpn.exe|vpn-cc-*) echo "$pid" ;;
+      esac
+    done
+    pgrep -x vpn-cc 2>/dev/null || true
+    pgrep -x vpn 2>/dev/null || true
+  } | sort -u
+}
 
+stop_running_vpn() {
+  local pids pid i
+  pids="$(collect_vpn_pids)"
+  if [ -z "$pids" ]; then
+    echo "vpn-cc is not running."
+    return 0
+  fi
+  echo "vpn-cc is running (PID $(printf '%s' "$pids" | tr '\n' ' ')); stopping..."
+  for pid in $pids; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  i=0
+  while [ "$i" -lt 15 ]; do
+    pids="$(collect_vpn_pids)"
+    if [ -z "$pids" ]; then
+      echo "vpn-cc stopped."
+      return 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  for pid in $pids; do
+    echo "force stopping vpn-cc PID $pid"
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+  sleep 1
+  pids="$(collect_vpn_pids)"
+  if [ -n "$pids" ]; then
+    echo "failed to stop vpn-cc processes: $(printf '%s' "$pids" | tr '\n' ' ')" >&2
+    return 1
+  fi
+  echo "vpn-cc stopped."
+}
+
+stop_running_vpn
+
+bash scripts/build-web.sh
 cargo build --release --message-format short
 
 dist="$root/dist"

@@ -34,14 +34,15 @@ if "%NAME%"==".." (
 )
 if /I not "%NAME:~-4%"==".exe" set "NAME=%NAME%.exe"
 
-tasklist /FI "IMAGENAME eq vpn-cc.exe" 2>nul | findstr /I /C:"vpn-cc.exe" >nul
-if %errorlevel% equ 0 (
-    echo vpn-cc.exe is running; exit the TUI before packaging.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0package.ps1" -StopOnly
+if errorlevel 1 (
+    echo failed to stop running vpn-cc processes; stop them manually and retry.
     exit /b 1
 )
-tasklist /FI "IMAGENAME eq vpn.exe" 2>nul | findstr /I /C:"vpn.exe" >nul
-if %errorlevel% equ 0 (
-    echo vpn.exe is running; exit the TUI before packaging.
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build-web.ps1"
+if errorlevel 1 (
+    echo Web UI build failed
     exit /b 1
 )
 

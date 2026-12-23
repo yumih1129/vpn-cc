@@ -1,0 +1,223 @@
+export type ProxyMode = 'global' | 'rule'
+export type CoreState = 'stopped' | 'starting' | 'running' | 'stopping'
+
+export interface SystemProxyStatus {
+  enabled: boolean
+  supported: boolean
+  platform: string
+  automatic: boolean
+  stale: boolean
+}
+
+export interface CoreStatus {
+  state: CoreState
+  running: boolean
+  busy: boolean
+  pid: number | null
+  version: string
+  lastError: string
+  mixedPort: number
+  proxyAddress: string
+  proxyMode: ProxyMode
+  systemProxy: SystemProxyStatus
+  restartPending: boolean
+  crashRestarts: number
+}
+
+export interface PublicNode {
+  name: string
+  type: string
+  server: string
+  port: number
+  network: string
+  tls: boolean
+  selected: boolean
+  delay: number | null
+  alive: boolean | null
+}
+
+export interface TrafficPoint {
+  at: string
+  down: number
+  up: number
+}
+
+export interface TrafficSnapshot {
+  down: number
+  up: number
+  history: TrafficPoint[]
+}
+
+export interface GeoFile {
+  name: string
+  ready: boolean
+  bytes: number
+}
+
+export interface GeoInfo {
+  dir: string
+  ready: boolean
+  geosite: boolean
+  mmdb: boolean
+  files: GeoFile[]
+  hint: string | null
+}
+
+export interface PlatformInfo {
+  platform: string
+  cpu: string
+  memory: string
+  detectedAt: string
+}
+
+export interface LanInfo {
+  addresses: string[]
+  firewall: string
+  firewallLabel: string
+}
+
+export interface SkippedNode {
+  index: number
+  reason: string
+}
+
+export interface SubscriptionInfo {
+  configured: boolean
+  origin: string | null
+  updatedAt: string | null
+  nodes: number
+  selected: string | null
+  skipped: SkippedNode[]
+}
+
+export interface DaemonInfo {
+  pid: number
+  logPath: string
+}
+
+export interface WebInfo {
+  pid: number
+  port: number
+  url: string
+}
+
+export interface StatusSnapshot {
+  core: CoreStatus
+  kind: string
+  kindLabel: string
+  coreDir: string
+  corePath: string
+  coreFound: boolean
+  geo: GeoInfo
+  subscription: SubscriptionInfo
+  runMode: string
+  daemon: DaemonInfo | null
+  web: WebInfo | null
+  lan: LanInfo
+  platform: PlatformInfo
+  dataDir: string
+  time: string
+}
+
+export interface DnsOptions {
+  enabled: boolean
+  domestic: string[]
+  foreign: string[]
+}
+
+export interface ConfigSnapshot {
+  subscriptionUrl: string
+  updatedAt: string | null
+  mixedPort: number
+  proxyMode: ProxyMode
+  proxyModeLabel: string
+  refreshMinutes: number
+  refreshMinuteOptions: number[]
+  xrayConnMinutes: number
+  coreType: string
+  coreTypeLabel: string
+  coreDir: string
+  coreDirRaw: string
+  blockAds: boolean
+  ipv6: boolean
+  lanShare: boolean
+  dns: DnsOptions
+  mirrors: string[]
+  mirrorMode: string
+  mirrorModeLabel: string
+  rules: string[]
+  skipped: SkippedNode[]
+}
+
+export interface ConnectionRow {
+  id: string
+  network: string
+  host: string
+  port: string
+  process: string
+  chains: string[]
+  upload: number
+  download: number
+  start: string
+}
+
+export interface Connections {
+  connections: ConnectionRow[]
+  uploadTotal: number
+  downloadTotal: number
+  bytesKnown: boolean
+}
+
+export interface LogEntry {
+  timestamp: string
+  level: string
+  message: string
+  chain?: string | null
+}
+
+export interface CoreInfo {
+  kind: string
+  label: string
+  displayName: string
+  installed: boolean
+  path: string
+  version: string | null
+  latestVersion: string
+  updateAvailable: boolean
+  active: boolean
+}
+
+export interface Job {
+  id: string
+  kind: string
+  target: string
+  label: string
+  status: 'running' | 'done' | 'error' | 'cancelled'
+  percent: number | null
+  speed: string | null
+  message: string
+  error: string | null
+  startedAt: string
+  finishedAt: string | null
+}
+
+export interface DashboardSnapshot {
+  status: StatusSnapshot
+  config: ConfigSnapshot
+  nodes: PublicNode[]
+  connections: Connections
+  logs: LogEntry[]
+  cores: CoreInfo[]
+  jobs: Job[]
+  traffic: TrafficSnapshot
+}
+
+export interface MirrorProbe {
+  prefix: string
+  label: string
+  ok: boolean
+  millis: number | null
+  error: string
+}
+
+export type ViewKey = 'overview' | 'nodes' | 'connections' | 'subscription' | 'core'

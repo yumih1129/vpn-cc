@@ -5,7 +5,7 @@ authors = ["Yumih"]
 license = "Apache-2.0"
 edition = "2021"
 rust-version = "1.88"
-description = "多核心本地代理控制台（mihomo / xray / sing-box）：终端 TUI + 命令行"
+description = "多核心本地代理控制台（mihomo / xray / sing-box）：Web 控制台 + 终端 TUI + 命令行"
 publish = false
 
 [lib]
@@ -19,6 +19,9 @@ path = "src/main.rs"
 [dependencies]
 ratatui = "0.29"
 clap = { version = "4", features = ["derive"] }
+axum = "0.8"
+mime_guess = "2"
+rust-embed = "8"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"

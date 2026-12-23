@@ -1,0 +1,672 @@
+pub mod launch;
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::header::{self, HeaderValue};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+use crate::error::{AppError, AppResult};
+use crate::paths;
+use crate::service::{ConfigPatch, ControlService, ServiceEvent};
+use crate::store::Store;
+use crate::core::MihomoCore;
+
+use launch::{WebInfo, WebLock};
+
+const INDEX: &str = "index.html";
+
+#[derive(RustEmbed)]
+#[folder = "web/dist/"]
+struct WebAssets;
+
+#[derive(Clone)]
+struct WebState {
+    service: Arc<ControlService>,
+    token: Arc<String>,
+    port: u16,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+struct ApiError(AppError);
+
+impl From<AppError> for ApiError {
+    fn from(error: AppError) -> Self {
+        Self(error)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.0.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = Json(json!({
+            "ok": false,
+            "error": {
+                "code": self.0.code,
+                "message": self.0.message,
+            }
+        }));
+        (status, body).into_response()
+    }
+}
+
+fn api_ok(result: AppResult<Value>) -> Result<Json<Value>, ApiError> {
+    result.map(Json).map_err(ApiError)
+}
+
+fn parse_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    payload.map(|Json(value)| value).map_err(|rejection| {
+        ApiError(AppError::bad_request(format!(
+            "请求参数格式错误：{}",
+            rejection.body_text()
+        )))
+    })
+}
+
+fn token_matches(provided: &str, expected: &str) -> bool {
+    if provided.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in provided.bytes().zip(expected.bytes()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+fn host_allowed(host: &str, port: u16) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let mut candidates = vec![
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    if cfg!(debug_assertions) {
+        candidates.push("127.0.0.1:5173".to_string());
+        candidates.push("localhost:5173".to_string());
+    }
+    candidates.iter().any(|candidate| candidate == &host)
+}
+
+fn origin_allowed(origin: &str, port: u16) -> bool {
+    let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+    let mut candidates = vec![
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://[::1]:{port}"),
+    ];
+    if cfg!(debug_assertions) {
+        candidates.push("http://127.0.0.1:5173".to_string());
+        candidates.push("http://localhost:5173".to_string());
+    }
+    candidates.iter().any(|candidate| candidate == &origin)
+}
+
+fn token_from_query(query: Option<&str>) -> Option<String> {
+    let query = query?;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "token")
+        .map(|(_, value)| value.into_owned())
+}
+
+async fn host_guard(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !host_allowed(host, state.port) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": { "code": 403, "message": "Host 不受信任" }
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+async fn auth_middleware(
+    State(state): State<WebState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(origin) = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !origin_allowed(origin, state.port) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": { "code": 403, "message": "Origin 不受信任" }
+                })),
+            )
+                .into_response();
+        }
+    }
+    let header_token = request
+        .headers()
+        .get("x-vpn-cc-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let query_token = if request.method() == Method::GET {
+        token_from_query(request.uri().query())
+    } else {
+        None
+    };
+    let provided = header_token.or(query_token);
+    let authorized = provided
+        .as_deref()
+        .is_some_and(|token| token_matches(token, state.token.as_str()));
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": { "code": 401, "message": "访问令牌无效或已过期，请通过 vpn-cc web 命令重新打开控制台" }
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+fn asset_response(path: &str, content: rust_embed::EmbeddedFile) -> Response {
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let cache = if path == INDEX {
+        "no-cache"
+    } else if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
+    let mut response = Response::new(axum::body::Body::from(content.data.into_owned()));
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(cache) {
+        headers.insert(header::CACHE_CONTROL, value);
+    }
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ),
+    );
+    response
+}
+
+async fn static_handler(uri: axum::http::Uri) -> Response {
+    let raw = uri.path().trim_start_matches('/');
+    if raw.starts_with("api/") || raw == "api" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "error": { "code": 404, "message": "接口不存在" }
+            })),
+        )
+            .into_response();
+    }
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains('\\')
+        || raw.contains('\0')
+        || raw.split('/').any(|segment| segment == ".." || segment == ".")
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    let path = if raw.is_empty() { INDEX } else { raw };
+    if let Some(content) = WebAssets::get(path) {
+        return asset_response(path, content);
+    }
+    if path.starts_with("assets/") || path.rsplit('/').next().is_some_and(|name| name.contains('.')) {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    match WebAssets::get(INDEX) {
+        Some(content) => asset_response(INDEX, content),
+        None => (StatusCode::NOT_FOUND, "Web UI 未构建，请先执行 pnpm --dir web build").into_response(),
+    }
+}
+
+fn serialize_event(event: ServiceEvent) -> (&'static str, Option<String>) {
+    match event {
+        ServiceEvent::Status(data) => ("status", serde_json::to_string(&data).ok()),
+        ServiceEvent::Config(data) => ("config", serde_json::to_string(&data).ok()),
+        ServiceEvent::Cores(data) => ("cores", serde_json::to_string(&data).ok()),
+        ServiceEvent::Nodes(data) => ("nodes", serde_json::to_string(&data).ok()),
+        ServiceEvent::Connections(data) => ("connections", serde_json::to_string(&data).ok()),
+        ServiceEvent::Logs(data) => ("logs", serde_json::to_string(&data).ok()),
+        ServiceEvent::Traffic(data) => ("traffic", serde_json::to_string(&data).ok()),
+        ServiceEvent::Job(data) => ("job", serde_json::to_string(&data).ok()),
+        ServiceEvent::Toast(data) => ("toast", serde_json::to_string(&data).ok()),
+    }
+}
+
+async fn api_snapshot(State(state): State<WebState>) -> Json<Value> {
+    let snapshot = state.service.snapshot().await;
+    Json(serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})))
+}
+
+async fn api_events(
+    State(state): State<WebState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let service = state.service.clone();
+    let initial = serde_json::to_string(&service.snapshot().await)
+        .unwrap_or_else(|_| "{}".to_string());
+    let receiver = service.subscribe();
+    let interval = tokio::time::interval(Duration::from_secs(15));
+    let shutdown = state.shutdown.clone();
+    let state = (Some(initial), receiver, interval, shutdown);
+    let stream = stream::unfold(
+        state,
+        |(mut initial, mut receiver, mut interval, mut shutdown)| async move {
+            if initial.is_none() && *shutdown.borrow() {
+                return None;
+            }
+            if let Some(data) = initial.take() {
+                let event = Event::default().event("snapshot").data(data);
+                return Some((
+                    Ok::<_, Infallible>(event),
+                    (initial, receiver, interval, shutdown),
+                ));
+            }
+            loop {
+                tokio::select! {
+                    result = receiver.recv() => {
+                        match result {
+                            Ok(message) => {
+                                let (name, data) = serialize_event(message);
+                                if let Some(data) = data {
+                                    let event = Event::default().event(name).data(data);
+                                    return Some((Ok(event), (initial, receiver, interval, shutdown)));
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let event = Event::default().comment("keep-alive");
+                        return Some((Ok(event), (initial, receiver, interval, shutdown)));
+                    }
+                    _ = shutdown.changed() => return None,
+                }
+            }
+        },
+    );
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn api_core_start(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
+    api_ok(state.service.start_core().await)
+}
+
+async fn api_core_stop(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
+    api_ok(state.service.stop_core().await)
+}
+
+#[derive(Deserialize)]
+struct NamePayload {
+    name: String,
+}
+
+async fn api_node_select(
+    State(state): State<WebState>,
+    payload: Result<Json<NamePayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.select_node(&payload.name).await)
+}
+
+#[derive(Deserialize)]
+struct NodeTestPayload {
+    name: Option<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn api_node_test(
+    State(state): State<WebState>,
+    payload: Result<Json<NodeTestPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    if payload.all {
+        api_ok(state.service.test_all().await)
+    } else if let Some(name) = payload.name {
+        api_ok(state.service.test_node(&name).await)
+    } else {
+        Err(ApiError(AppError::bad_request(
+            "请指定节点名称，或使用 all: true 测速全部节点",
+        )))
+    }
+}
+
+#[derive(Deserialize)]
+struct UrlPayload {
+    url: String,
+}
+
+async fn api_subscription_import(
+    State(state): State<WebState>,
+    payload: Result<Json<UrlPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.import_subscription(&payload.url).await)
+}
+
+async fn api_subscription_refresh(
+    State(state): State<WebState>,
+) -> Result<Json<Value>, ApiError> {
+    api_ok(state.service.refresh_subscription().await)
+}
+
+#[derive(Deserialize)]
+struct RulesPayload {
+    rules: Vec<String>,
+}
+
+async fn api_rules_set(
+    State(state): State<WebState>,
+    payload: Result<Json<RulesPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.set_rules(payload.rules).await)
+}
+
+async fn api_rules_reset(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
+    api_ok(state.service.reset_rules().await)
+}
+
+async fn api_config_patch(
+    State(state): State<WebState>,
+    payload: Result<Json<ConfigPatch>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.patch_config(payload).await)
+}
+
+#[derive(Deserialize)]
+struct KindPayload {
+    kind: String,
+}
+
+async fn api_core_use(
+    State(state): State<WebState>,
+    payload: Result<Json<KindPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.set_core_kind(&payload.kind).await)
+}
+
+#[derive(Deserialize)]
+struct InstallPayload {
+    target: String,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn api_core_install(
+    State(state): State<WebState>,
+    payload: Result<Json<InstallPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    let job = state
+        .service
+        .start_download_job(&payload.target, payload.force)
+        .map_err(ApiError)?;
+    Ok(Json(json!({ "ok": true, "job": job })))
+}
+
+async fn api_check_updates(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
+    api_ok(state.service.check_updates().await)
+}
+
+#[derive(Deserialize)]
+struct MirrorUrlPayload {
+    url: String,
+}
+
+async fn api_mirror_add(
+    State(state): State<WebState>,
+    payload: Result<Json<MirrorUrlPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.add_mirror(&payload.url))
+}
+
+#[derive(Deserialize)]
+struct MirrorTargetPayload {
+    target: String,
+}
+
+async fn api_mirror_remove(
+    State(state): State<WebState>,
+    payload: Result<Json<MirrorTargetPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.remove_mirror(&payload.target))
+}
+
+#[derive(Deserialize)]
+struct MirrorModePayload {
+    mode: String,
+}
+
+async fn api_mirror_mode(
+    State(state): State<WebState>,
+    payload: Result<Json<MirrorModePayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.set_mirror_mode(&payload.mode))
+}
+
+async fn api_mirror_probe(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
+    api_ok(state.service.probe_mirrors().await)
+}
+
+#[derive(Deserialize, Default)]
+struct GeoInstallPayload {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn api_geo_install(
+    State(state): State<WebState>,
+    payload: Result<Json<GeoInstallPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    let job = state
+        .service
+        .start_download_job("geo", payload.force)
+        .map_err(ApiError)?;
+    Ok(Json(json!({ "ok": true, "job": job })))
+}
+
+async fn api_job_cancel(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let job = state.service.cancel_job(&id).map_err(ApiError)?;
+    Ok(Json(json!({ "ok": true, "job": job })))
+}
+
+fn build_router(state: WebState) -> Router {
+    let api = Router::new()
+        .route("/snapshot", get(api_snapshot))
+        .route("/events", get(api_events))
+        .route("/core/start", post(api_core_start))
+        .route("/core/stop", post(api_core_stop))
+        .route("/nodes/select", post(api_node_select))
+        .route("/nodes/test", post(api_node_test))
+        .route("/subscription/import", post(api_subscription_import))
+        .route("/subscription/refresh", post(api_subscription_refresh))
+        .route("/rules", put(api_rules_set))
+        .route("/rules/reset", post(api_rules_reset))
+        .route("/config", put(api_config_patch))
+        .route("/cores/use", post(api_core_use))
+        .route("/cores/install", post(api_core_install))
+        .route("/cores/check-updates", post(api_check_updates))
+        .route("/mirrors", post(api_mirror_add))
+        .route("/mirrors/remove", post(api_mirror_remove))
+        .route("/mirrors/mode", put(api_mirror_mode))
+        .route("/mirrors/probe", post(api_mirror_probe))
+        .route("/geo/install", post(api_geo_install))
+        .route("/jobs/{id}/cancel", post(api_job_cancel))
+        .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+    Router::new()
+        .nest("/api/v1", api)
+        .fallback(get(static_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), host_guard))
+        .with_state(state)
+}
+
+async fn wait_shutdown(owner: u32) {
+    let shutdown = crate::cli::shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if crate::daemon::take_request(&paths::web_stop_request_path(), owner) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub async fn run_web_server(
+    core: Arc<MihomoCore>,
+    store: Arc<std::sync::Mutex<Store>>,
+    port: u16,
+) -> AppResult<()> {
+    let _lock = WebLock::acquire(&paths::web_lock_path())?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                AppError::conflict(format!(
+                    "Web 端口 {port} 已被占用；可关闭占用程序或使用 --web-port 指定其他端口"
+                ))
+            } else {
+                AppError::internal(format!("Web 端口 {port} 启动失败：{error}"))
+            }
+        })?;
+    let service = ControlService::new(core.clone(), store, Some(port));
+    service.start_collector();
+    core.attach_live_monitor();
+    if !crate::core::geo::is_ready(&paths::runtime_dir()) {
+        crate::core::geo::spawn_prepare(&paths::runtime_dir(), core.clone());
+    }
+    let token = launch::generate_token();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut shutdown_watch = shutdown_rx.clone();
+    let state = WebState {
+        service,
+        token: Arc::new(token.clone()),
+        port,
+        shutdown: shutdown_rx,
+    };
+    let owner = std::process::id();
+    let info = WebInfo {
+        pid: owner,
+        port,
+        started_at: crate::store::now_iso(),
+        log_path: paths::web_log_path().display().to_string(),
+        url: format!("http://127.0.0.1:{port}/"),
+        token,
+    };
+    launch::write_info(&info)?;
+    println!("[vpn-cc] Web 控制台已启动：{}（PID {owner}）", info.url);
+    let app = build_router(state);
+    let trigger = async move {
+        wait_shutdown(owner).await;
+        let _ = shutdown_tx.send(true);
+    };
+    let server = async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(trigger)
+            .await
+    };
+    tokio::pin!(server);
+    let served = loop {
+        tokio::select! {
+            result = &mut server => break result,
+            result = shutdown_watch.changed() => {
+                if result.is_err() || *shutdown_watch.borrow() {
+                    match tokio::time::timeout(Duration::from_secs(6), &mut server).await {
+                        Ok(result) => break result,
+                        Err(_) => {
+                            eprintln!("[vpn-cc] Web 服务关闭超时，已强制结束");
+                            break Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    };
+    launch::clear_info(owner);
+    launch::cleanup_request();
+    if core.owns_core_process() {
+        if let Err(error) = core.shutdown().await {
+            eprintln!("[vpn-cc] Web 服务退出清理失败：{}", error.message);
+        }
+    }
+    served.map_err(|error| AppError::internal(format!("Web 服务运行失败：{error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_tokens_in_constant_length() {
+        assert!(token_matches("abcdef", "abcdef"));
+        assert!(!token_matches("abcdef", "abcdeg"));
+        assert!(!token_matches("abc", "abcdef"));
+    }
+
+    #[test]
+    fn restricts_hosts_and_origins_to_loopback() {
+        assert!(host_allowed("127.0.0.1:7891", 7891));
+        assert!(host_allowed("localhost:7891", 7891));
+        assert!(host_allowed("[::1]:7891", 7891));
+        assert!(!host_allowed("evil.example:7891", 7891));
+        assert!(!host_allowed("127.0.0.1:9999", 7891));
+        assert!(origin_allowed("http://127.0.0.1:7891", 7891));
+        assert!(origin_allowed("http://localhost:7891/", 7891));
+        assert!(!origin_allowed("http://evil.example:7891", 7891));
+        assert!(!origin_allowed("null", 7891));
+    }
+}

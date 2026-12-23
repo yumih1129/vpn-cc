@@ -395,6 +395,26 @@ pub fn daemon_log_path() -> PathBuf {
     data_directory().join("logs").join("daemon.log")
 }
 
+pub fn default_web_port() -> u16 {
+    7891
+}
+
+pub fn web_path() -> PathBuf {
+    runtime_dir().join("web.json")
+}
+
+pub fn web_lock_path() -> PathBuf {
+    runtime_dir().join("web.lock")
+}
+
+pub fn web_stop_request_path() -> PathBuf {
+    runtime_dir().join("web.stop.request")
+}
+
+pub fn web_log_path() -> PathBuf {
+    data_directory().join("logs").join("web.log")
+}
+
 pub fn stop_request_path() -> PathBuf {
     runtime_dir().join("stop.request")
 }

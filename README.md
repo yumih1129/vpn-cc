@@ -6,7 +6,7 @@
     <img alt="rust" src="https://img.shields.io/badge/rust-1.88%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
   </p>
-  <p><b>终端里的本地代理控制台</b> —— 一个可执行文件，管理订阅、节点、分流与流量，附带完整命令行。</p>
+  <p><b>本地代理控制台</b> —— 一个可执行文件，内置浏览器 Web 控制台与终端 TUI，管理订阅、节点、分流与流量，附带完整命令行。</p>
 </div>
 
 ## 特性
@@ -17,6 +17,7 @@
 - **实时看流量** —— 上下行速率、累计总量、活动连接与进程，只统计经过代理节点的流量。
 - **系统代理自动接管** —— 启动时写入，停止或退出时还原；不支持的环境自动降级。
 - **界面与命令行同一份设置** —— 一处修改，另一处立即可见。
+- **Web 控制台** —— 默认运行 `vpn-cc` 启动后台 Web 服务并打开系统浏览器；前端资源编译期嵌入单一可执行文件，无需额外部署静态目录。
 
 ## 界面预览
 
@@ -34,9 +35,10 @@
 
 <img src="assets/illustrations/flow.svg" alt="三步上手：装核心、导订阅、开代理" width="100%">
 
-1. **装核心** —— `vpn-cc core install`，或在界面「5 核心管理」选中后按 `Enter`
-2. **导订阅** —— `vpn-cc subscription import <订阅地址>`，或在界面「4 订阅管理」填写地址
-3. **开代理** —— `vpn-cc start`（后台：`vpn-cc start --daemon`），或在界面按 `s`
+1. **运行控制台** —— 直接运行 `vpn-cc` 会启动后台 Web 服务并打开浏览器（默认 `http://127.0.0.1:7891`）；也可使用 `vpn-cc tui` 打开终端界面
+2. **装核心** —— 在 Web「核心管理」中安装，或执行 `vpn-cc core install`
+3. **导订阅** —— 在 Web「订阅管理」填写地址，或执行 `vpn-cc subscription import <订阅地址>`
+4. **开代理** —— 在 Web 顶部点击「启动核心」，或执行 `vpn-cc start`（后台：`vpn-cc start --daemon`；TUI 中按 `s`）
 
 首次运行会在可执行文件同级建好空骨架：
 
@@ -66,7 +68,29 @@ bin/   core/   config/.env   data/runtime/
 | 节点测速 | 控制 API | 临时实例端到端探测 | 控制 API |
 | 规则类型 | 全部 | 部分（其余忽略并提示） | 部分（其余忽略并提示） |
 
+## Web 控制台
+
+默认命令已切换为 Web 方式：
+
+```bash
+vpn-cc                    # 后台启动 Web 服务（默认 127.0.0.1:7891）并打开默认浏览器
+vpn-cc web                # 同上，可附加参数
+vpn-cc web --web-port 8787 --no-open
+vpn-cc web status         # 查看 Web 后台服务 PID、访问地址与日志
+vpn-cc web stop           # 停止 Web 后台服务
+vpn-cc tui                # 仍可打开终端 TUI
+```
+
+- Web 服务默认只监听 `127.0.0.1:7891`，启动后生成一次性访问令牌（token），访问地址形如 `http://127.0.0.1:7891/?token=...`；请保留该地址，`vpn-cc web status` 可重新查看。
+- Web 服务为后台进程，关闭浏览器标签页不会停止服务；停止 Web 服务使用 `vpn-cc web stop`，停止核心仍使用 `vpn-cc stop` 或页面按钮。若核心由该 Web 服务启动，停止 Web 服务时会一并停止核心并还原系统代理；连接已运行的后台守护核心时不会影响原守护进程。
+- 只有 Web 启动方式会监听 Web 端口；`vpn-cc tui`、`vpn-cc status`、`vpn-cc node ...` 等 CLI 命令不会启动 Web 端口。
+- Web 页面覆盖运行总览、代理节点、连接监控、订阅管理、核心管理五个视图，功能与 TUI / CLI 共用同一份 `data/settings.json`、核心进程与守护逻辑。
+- 后台守护核心运行时（`vpn-cc start --daemon`），Web 控制台作为独立控制进程连接现有核心，不会重复启动核心。
+- 源码构建 Web UI 需要 Node.js 20+ 与 pnpm（或 npm）；发布产物仍为单一可执行文件，前端静态资源在 release 编译时嵌入二进制。
+
 ## 界面操作
+
+以下为 TUI 操作说明（`vpn-cc tui`）。
 
 全局按键：
 
@@ -100,8 +124,10 @@ bin/   core/   config/.env   data/runtime/
 
 | 命令 | 说明 |
 | --- | --- |
-| `vpn-cc` / `vpn-cc tui` | 打开界面 |
-| `vpn-cc start [--daemon]` | 启动核心并常驻：默认前台（`Ctrl+C` 停止并还原），`--daemon`（`-d`）转后台守护 |
+| `vpn-cc` / `vpn-cc web` | 后台启动 Web 控制台并打开默认浏览器（默认端口 `7891`，支持 `--web-port <端口>`、`--no-open`） |
+| `vpn-cc web status` / `vpn-cc web stop` | 查看 / 停止后台 Web 控制台 |
+| `vpn-cc tui` | 打开终端 TUI 界面（不启动 Web 端口） |
+| `vpn-cc start [--daemon]` | 启动核心并常驻：默认前台（`Ctrl+C` 停止并还原），`--daemon`（`-d`）转后台守护（不启动 Web 端口） |
 | `vpn-cc stop` | 停止核心并还原系统代理（前台 / 后台托管均可） |
 | `vpn-cc status` | 运行状态总览（含运行方式：前台 / 后台守护） |
 | `vpn-cc connections`（别名 `conn`） | 活动连接 |
@@ -138,6 +164,7 @@ vpn-cc stop             # 通知守护进程停止核心并还原系统代理
 ```
 
 - 守护进程日志：`data/logs/daemon.log`，运行信息：`data/runtime/daemon.json`
+- Web 后台服务日志：`data/logs/web.log`，运行信息：`data/runtime/web.json`
 - 同一数据目录只允许一个后台守护；已在运行时 `start --daemon` 会直接提示 PID
 - 后台运行时仍可打开界面查看：启动即以当前运行状态、节点、连接、速率与最新日志初始化；退出界面仅关闭界面，不停止代理
 - 后台运行期间修改配置（模式、规则、订阅）由守护进程自动重载核心
@@ -199,13 +226,21 @@ mv vpn-cc-0.2.2-macos-arm64 vpn-cc
 
 ### 从源码构建
 
-需要 Rust 1.88 及以上（`rust-toolchain.toml` 指定 stable）。产物落在 `build/`，由 `.cargo/config.toml` 指定。
+需要 Rust 1.88 及以上（`rust-toolchain.toml` 指定 stable），以及构建 Web UI 所需的 Node.js 20+ 与 pnpm（或 npm）。产物落在 `build/`，由 `.cargo/config.toml` 指定。
 
 ```bash
+bash scripts/build-web.sh        # 构建 Web UI → web/dist（PowerShell: .\scripts\build-web.ps1）
 cargo build --release
 bash scripts/package-mac.sh      # macOS  → dist/vpn-cc
 bash scripts/package-linux.sh    # Linux  → dist/vpn-cc
 scripts\package.ps1              # Windows → dist\vpn-cc.exe（scripts\package.cmd 等价）
+```
+
+打包脚本会先检测本项目正在运行的 vpn-cc / Web 后台服务并自动停止：Windows 优先调用 `web stop` / `stop`，Unix 发送 SIGTERM 并等待退出，超时后强制终止；若仍无法停止则中止打包。随后脚本自动执行 Web UI 构建（`web/dist`），再执行 `cargo build --release` 将前端资源嵌入可执行文件；最终发布物仍是单一文件，无需随包携带前端静态目录。开发 Web 界面时可分别运行：
+
+```bash
+cargo run -- __web-serve --web-port 7891   # 仅启动后端 API/SSE
+cd web && pnpm dev                          # Vite 开发服务器，代理 /api 到 7891
 ```
 
 打包脚本默认输出 `vpn-cc`（Windows 为 `vpn-cc.exe`）；也可传入输出名直接得到 Release 附件名（Windows 自动补 `.exe`）：
@@ -232,7 +267,9 @@ scripts\package.cmd vpn-cc-0.2.2-windows-x64
 
 ## 注意事项
 
-- 界面不会自动启动核心：按 `s`，或执行 `vpn-cc start`。
+- `vpn-cc` 默认启动的是 Web 后台服务，不会自动启动核心；需要在 Web 页面点击启动或执行 `vpn-cc start`。原终端界面通过 `vpn-cc tui` 打开。
+- Web 端口默认 `7891`，仅 Web 启动方式监听；TUI 与普通 CLI 命令不会占用该端口。
+- 界面不会自动启动核心：按 `s`（TUI），点击「启动核心」（Web），或执行 `vpn-cc start`。
 - 退出即停：`q` 或 `Ctrl+C` 会停止核心并还原系统代理；核心由后台守护托管时退出界面不会停止核心，需 `vpn-cc stop`。
 - 后台守护运行期间修改模式 / 规则 / 订阅由守护进程自动重载核心，无需手动重启。
 - 切换核心类型、修改核心目录、修改监听端口前先停止核心；新端口在下次启动生效。

@@ -158,6 +158,7 @@ struct Session {
 
 pub const HOST_MODE_START: &str = "cli";
 pub const HOST_MODE_DAEMON: &str = "daemon";
+pub const HOST_MODE_WEB: &str = "web";
 
 struct CoreInner {
     state: CoreState,
@@ -607,6 +608,10 @@ impl MihomoCore {
 
     pub fn is_running(&self) -> bool {
         self.lock().state == CoreState::Running || self.live_session().is_some()
+    }
+
+    pub fn owns_core_process(&self) -> bool {
+        self.lock().pid.is_some()
     }
 
     pub fn external_running(&self) -> bool {
