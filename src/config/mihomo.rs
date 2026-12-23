@@ -9,10 +9,22 @@ use crate::config::{
 use crate::error::{AppError, AppResult};
 
 pub(crate) const GEOX_URLS: [(&str, &str); 4] = [
-    ("geoip", "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb"),
-    ("geosite", "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"),
-    ("mmdb", "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb"),
-    ("asn", "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/ASN.mmdb"),
+    (
+        "geoip",
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+    ),
+    (
+        "geosite",
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat",
+    ),
+    (
+        "mmdb",
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb",
+    ),
+    (
+        "asn",
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/ASN.mmdb",
+    ),
 ];
 
 pub struct ConfigOptions {
@@ -39,10 +51,24 @@ fn proxy_to_yaml(proxy: &Proxy) -> AppResult<Value> {
     mapping.insert(text("type"), text(proxy.kind.clone()));
     mapping.insert(text("server"), text(proxy.server.clone()));
     mapping.insert(text("port"), Value::Number(proxy.port.into()));
+    let kind = proxy.kind.trim().to_ascii_lowercase();
+    let implicit_tls = matches!(
+        kind.as_str(),
+        "trojan" | "hysteria2" | "hy2" | "hysteria" | "tuic" | "anytls"
+    );
     for (key, value) in &proxy.options {
+        let mut key = key.clone();
+        if key == "servername" && implicit_tls {
+            key = "sni".to_string();
+        } else if key == "sni" && !implicit_tls {
+            key = "servername".to_string();
+        }
+        if implicit_tls && key == "tls" {
+            continue;
+        }
         let yaml_value = serde_yaml::to_value(value)
             .map_err(|error| AppError::internal(format!("节点字段序列化失败：{error}")))?;
-        mapping.insert(text(key.clone()), yaml_value);
+        mapping.insert(text(key), yaml_value);
     }
     Ok(Value::Mapping(mapping))
 }
@@ -68,7 +94,10 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
     let mut group = Mapping::new();
     group.insert(text("name"), text("PROXY"));
     group.insert(text("type"), text("select"));
-    let mut group_proxies: Vec<Value> = proxies.iter().map(|proxy| text(proxy.name.clone())).collect();
+    let mut group_proxies: Vec<Value> = proxies
+        .iter()
+        .map(|proxy| text(proxy.name.clone()))
+        .collect();
     group_proxies.push(text("DIRECT"));
     group.insert(text("proxies"), Value::Sequence(group_proxies));
 
@@ -106,19 +135,29 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
     root.insert(text("allow-lan"), Value::Bool(options.lan_share));
     root.insert(
         text("bind-address"),
-        text(if options.lan_share { "0.0.0.0" } else { "127.0.0.1" }),
+        text(if options.lan_share {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        }),
     );
     root.insert(text("mode"), text("rule"));
     root.insert(text("log-level"), text("info"));
     root.insert(text("ipv6"), Value::Bool(options.ipv6));
-    root.insert(text("external-controller"), text(format!("127.0.0.1:{controller_port}")));
+    root.insert(
+        text("external-controller"),
+        text(format!("127.0.0.1:{controller_port}")),
+    );
     root.insert(text("secret"), text(options.secret.clone()));
     root.insert(text("unified-delay"), Value::Bool(true));
     root.insert(text("tcp-concurrent"), Value::Bool(true));
     root.insert(text("find-process-mode"), text("always"));
     root.insert(text("geox-url"), Value::Mapping(geo));
     root.insert(text("proxies"), Value::Sequence(proxies_yaml));
-    root.insert(text("proxy-groups"), Value::Sequence(vec![Value::Mapping(group)]));
+    root.insert(
+        text("proxy-groups"),
+        Value::Sequence(vec![Value::Mapping(group)]),
+    );
     if let Some(dns) = dns_mapping(options) {
         root.insert(text("dns"), Value::Mapping(dns));
     }
@@ -164,7 +203,10 @@ fn dns_mapping(options: &ConfigOptions) -> Option<Mapping> {
     mapping.insert(text("enable"), Value::Bool(true));
     mapping.insert(text("ipv6"), Value::Bool(options.ipv6));
     mapping.insert(text("enhanced-mode"), text("redir-host"));
-    mapping.insert(text("default-nameserver"), server_list(&bootstrap_dns(&dns)));
+    mapping.insert(
+        text("default-nameserver"),
+        server_list(&bootstrap_dns(&dns)),
+    );
     mapping.insert(text("nameserver"), server_list(&dns.domestic));
     mapping.insert(text("proxy-server-nameserver"), server_list(&dns.domestic));
     if options.geoip_ready {
@@ -236,7 +278,11 @@ pub fn restrict_file(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        restrict_windows_acl(path);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
     }
@@ -248,8 +294,75 @@ pub fn restrict_dir(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        restrict_windows_acl(path);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::sync::OnceLock;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(|| {
+        let output = std::process::Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let text = crate::console::decode_output(&output.stdout);
+        let sid = text.trim().rsplit(',').next()?.trim().trim_matches('"');
+        (sid.starts_with("S-1-")).then(|| sid.to_string())
+    })
+    .clone()
+}
+
+#[cfg(windows)]
+fn restrict_windows_acl(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static RESTRICTED: OnceLock<Mutex<std::collections::HashMap<String, Option<std::time::SystemTime>>>> =
+        OnceLock::new();
+    let Some(sid) = current_user_sid() else {
+        return;
+    };
+    let created = if path.is_dir() {
+        path.metadata().ok().and_then(|meta| meta.created().ok())
+    } else {
+        None
+    };
+    let key = path.display().to_string();
+    let cache = RESTRICTED.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if guard.get(&key) == Some(&created) {
+            return;
+        }
+    }
+    let suffix = if path.is_dir() { "(OI)(CI)F" } else { "F" };
+    let grant = format!("*{sid}:{suffix}");
+    let system_grant = format!("*S-1-5-18:{suffix}");
+    let output = std::process::Command::new("icacls")
+        .args([
+            &key,
+            "/inheritance:r",
+            "/grant:r",
+            &grant,
+            "/grant:r",
+            &system_grant,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if output.is_ok_and(|output| output.status.success()) {
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(key, created);
+        }
     }
 }

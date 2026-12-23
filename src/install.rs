@@ -248,8 +248,8 @@ pub fn normalize_mirror_prefix(raw: &str) -> Result<String, String> {
     if value.is_empty() {
         return Err("镜像地址不能为空".to_string());
     }
-    if !value.starts_with("https://") && !value.starts_with("http://") {
-        return Err("镜像地址需以 https:// 或 http:// 开头".to_string());
+    if !value.starts_with("https://") {
+        return Err("镜像地址需以 https:// 开头".to_string());
     }
     if value.chars().any(char::is_whitespace) {
         return Err("镜像地址不能包含空白字符".to_string());
@@ -310,8 +310,14 @@ pub(crate) fn mirror_prefixes() -> Vec<String> {
     }
     if raw.is_empty() {
         if let Some((mirrors, _)) = stored_mirrors() {
-            if !mirrors.is_empty() {
-                return mirrors;
+            let secure: Vec<String> = mirrors
+                .into_iter()
+                .filter(|value| {
+                    value.len() > 8 && value[..8].eq_ignore_ascii_case("https://")
+                })
+                .collect();
+            if !secure.is_empty() {
+                return secure;
             }
         }
         return DEFAULT_MIRROR_PREFIXES
@@ -322,6 +328,7 @@ pub(crate) fn mirror_prefixes() -> Vec<String> {
     raw.split(',')
         .map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("direct"))
+        .filter(|value| value.len() > 8 && value[..8].eq_ignore_ascii_case("https://"))
         .map(|value| {
             if value.ends_with('/') {
                 value.to_string()
@@ -999,13 +1006,19 @@ fn extract_zip_entry(
     target: &Path,
     label: &str,
 ) -> AppResult<()> {
-    let mut entry = archive
+    let entry = archive
         .by_index(index)
         .map_err(|error| AppError::internal(format!("无法读取压缩包条目：{error}")))?;
+    let mut limited = entry.take(MAX_ASSET_BYTES as u64 + 1);
     let mut output = fs::File::create(target)
         .map_err(|error| AppError::internal(format!("无法写入 {label}：{error}")))?;
-    std::io::copy(&mut entry, &mut output)
+    let copied = std::io::copy(&mut limited, &mut output)
         .map_err(|error| AppError::internal(format!("解压 {label} 失败：{error}")))?;
+    if copied > MAX_ASSET_BYTES as u64 {
+        drop(output);
+        let _ = fs::remove_file(target);
+        return Err(AppError::internal("解压后的核心文件超过 100 MB 上限，已中止"));
+    }
     output.flush()?;
     Ok(())
 }
@@ -1189,10 +1202,7 @@ mod tests {
             normalize_mirror_prefix("  https://gh-proxy.com ").as_deref(),
             Ok("https://gh-proxy.com/")
         );
-        assert_eq!(
-            normalize_mirror_prefix("http://mirror.example.com/gh/").as_deref(),
-            Ok("http://mirror.example.com/gh/")
-        );
+        assert!(normalize_mirror_prefix("http://mirror.example.com/gh/").is_err());
         assert!(normalize_mirror_prefix("").is_err());
         assert!(normalize_mirror_prefix("ftp://mirror.example.com").is_err());
         assert!(normalize_mirror_prefix("https://").is_err());

@@ -32,7 +32,7 @@ $target = Join-Path $dist $outName
 Copy-Item -Force $exe $target
 
 $old = Join-Path $dist 'vpn.exe'
-if (Test-Path $old) { Remove-Item -Force $old }
+if ($outName -ne 'vpn.exe' -and (Test-Path $old)) { Remove-Item -Force $old }
 
 $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 Write-Host "packaged single executable: $target"

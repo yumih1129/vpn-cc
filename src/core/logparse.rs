@@ -10,6 +10,9 @@ pub struct ParsedLog {
 pub fn parse_line(line: &str, stream_level: &str) -> ParsedLog {
     let cleaned = strip_ansi(line);
     let trimmed = cleaned.trim();
+    if let Some(parsed) = parse_json_log(trimmed, stream_level) {
+        return parsed;
+    }
     if let Some(parsed) = parse_logfmt(trimmed, stream_level) {
         return parsed;
     }
@@ -25,6 +28,67 @@ pub fn parse_line(line: &str, stream_level: &str) -> ParsedLog {
         message: trimmed.to_string(),
         chain: None,
     }
+}
+
+fn parse_json_log(line: &str, stream_level: &str) -> Option<ParsedLog> {
+    if !line.starts_with('{') {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let message = value
+        .get("msg")
+        .or_else(|| value.get("message"))
+        .or_else(|| value.get("log"))
+        .and_then(|item| item.as_str())?
+        .to_string();
+    if message.trim().is_empty() {
+        return None;
+    }
+    let level = value
+        .get("level")
+        .or_else(|| value.get("lvl"))
+        .and_then(|item| item.as_str())
+        .and_then(normalize_level)
+        .unwrap_or_else(|| stream_level.to_string());
+    let timestamp = value
+        .get("time")
+        .or_else(|| value.get("timestamp"))
+        .or_else(|| value.get("ts"))
+        .and_then(|item| item.as_str())
+        .map(|raw| match chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+            Ok(parsed) => parsed.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string(),
+            Err(_) => raw.trim().to_string(),
+        })
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(now_iso);
+    Some(ParsedLog {
+        timestamp,
+        level,
+        message: message.clone(),
+        chain: detect_chain(&message),
+    })
+}
+
+fn local_offset_for(date: &str, time: &str) -> String {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+    if let Ok(guard) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        if let Some((cached_date, offset)) = guard.as_ref() {
+            if cached_date == date {
+                return offset.clone();
+            }
+        }
+    }
+    let offset = NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .and_then(|naive| Local.from_local_datetime(&naive).single())
+        .map(|datetime| datetime.format("%:z").to_string())
+        .unwrap_or_else(|| Local::now().format("%:z").to_string());
+    if let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some((date.to_string(), offset.clone()));
+    }
+    offset
 }
 
 fn strip_ansi(text: &str) -> String {
@@ -94,7 +158,8 @@ pub(crate) fn classify_outbound(raw: &str) -> Option<&'static str> {
         return Some("DIRECT");
     }
     match token.as_str() {
-        "block" | "blackhole" | "reject" | "reject-drop" | "dns" | "pass" | "compatible" => None,
+        "api" | "block" | "blackhole" | "reject" | "reject-drop" | "dns" | "pass"
+        | "compatible" => None,
         _ => Some("PROXY"),
     }
 }
@@ -213,7 +278,9 @@ fn normalize_time(raw: &str) -> Option<String> {
     }
     for pattern in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
         if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, pattern) {
-            return Some(naive.format("%Y-%m-%dT%H:%M:%S.000Z").to_string());
+            let date = naive.format("%Y-%m-%d").to_string();
+            let time = naive.format("%H:%M:%S").to_string();
+            return Some(format!("{date}T{time}.000{}", local_offset_for(&date, &time)));
         }
     }
     None
@@ -361,7 +428,7 @@ fn parse_xray(line: &str, stream_level: &str) -> Option<ParsedLog> {
         return None;
     }
     Some(ParsedLog {
-        timestamp: format!("{date}T{time}.000Z"),
+        timestamp: format!("{date}T{time}.000{}", local_offset_for(&date, time)),
         level,
         message: message.to_string(),
         chain: detect_xray_chain(message),
@@ -446,7 +513,10 @@ fn parse_singbox(line: &str, stream_level: &str) -> Option<ParsedLog> {
     }
     let timestamp = match timezone {
         Some(offset) => format!("{date}T{time}.{millis:03}{offset}"),
-        None => format!("{date}T{time}.{millis:03}Z"),
+        None => format!(
+            "{date}T{time}.{millis:03}{}",
+            local_offset_for(date, time)
+        ),
     };
     Some(ParsedLog {
         timestamp,
@@ -489,7 +559,10 @@ mod tests {
         let access =
             "2026/12/18 17:58:29.123456 from 127.0.0.1:1234 accepted //example.com:443 [http -> proxy]";
         let parsed = parse_line(access, "info");
-        assert_eq!(parsed.timestamp, "2026-12-18T17:58:29.000Z");
+        assert_eq!(
+            parsed.timestamp,
+            format!("2026-12-18T17:58:29.000{}", local_offset_for("2026-12-18", "17:58:29"))
+        );
         assert_eq!(parsed.level, "info");
         assert_eq!(
             parsed.message,
@@ -505,7 +578,10 @@ mod tests {
     fn parses_singbox_lines() {
         let line = "2026-12-18 17:58:29 INFO[0000] router: updated default interface eth0";
         let parsed = parse_line(line, "info");
-        assert_eq!(parsed.timestamp, "2026-12-18T17:58:29.000Z");
+        assert_eq!(
+            parsed.timestamp,
+            format!("2026-12-18T17:58:29.000{}", local_offset_for("2026-12-18", "17:58:29"))
+        );
         assert_eq!(parsed.level, "info");
         assert_eq!(parsed.message, "router: updated default interface eth0");
         let warning = "2026-12-18 17:58:29.518 WARN dns: lookup failed";
@@ -571,6 +647,8 @@ mod tests {
         assert_eq!(parse_line(proxy, "info").chain, Some("PROXY"));
         let block = "2026/12/18 18:25:47.123456 from 127.0.0.1:1234 accepted //ads.example.com:443 [http -> block]";
         assert_eq!(parse_line(block, "info").chain, None);
+        let api = "2026/12/18 18:25:47.123456 from 127.0.0.1:1234 accepted //127.0.0.1:9090 [api -> api]";
+        assert_eq!(parse_line(api, "info").chain, None);
         let error = "2026/12/18 18:25:47 [Warning] failed to dial outbound";
         assert_eq!(parse_line(error, "info").chain, None);
     }
@@ -585,6 +663,16 @@ mod tests {
         assert_eq!(parse_line(inbound, "info").chain, None);
         let block = "2026-12-18 18:25:47.518 INFO[0000] outbound/block[block]: outbound connection to ads.example.com:443";
         assert_eq!(parse_line(block, "info").chain, None);
+    }
+
+    #[test]
+    fn parses_json_log_lines() {
+        let line = r#"{"time":"2026-12-18T17:58:29.853+08:00","level":"warning","msg":"[TCP] 1.2.3.4 --> example.com:443 match Match using DIRECT"}"#;
+        let parsed = parse_line(line, "info");
+        assert_eq!(parsed.timestamp, "2026-12-18T17:58:29.853+08:00");
+        assert_eq!(parsed.level, "warn");
+        assert_eq!(parsed.chain, Some("DIRECT"));
+        assert!(parsed.message.contains("example.com:443"));
     }
 
     #[test]

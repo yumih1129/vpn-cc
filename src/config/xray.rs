@@ -10,6 +10,7 @@ use crate::error::{AppError, AppResult};
 
 pub struct XrayOptions {
     pub mixed_port: u16,
+    pub controller_port: u16,
     pub socks_port: Option<u16>,
     pub proxy_mode: ProxyMode,
     pub rules: Vec<String>,
@@ -314,7 +315,10 @@ fn build_routing(
             continue;
         };
         if kind == "MATCH" {
-            if let Some(target) = parts.get(1).and_then(|raw| target_tag(raw, node_tags, selected)) {
+            if let Some(target) = parts
+                .get(1)
+                .and_then(|raw| target_tag(raw, node_tags, selected))
+            {
                 rules.push(json!({ "type": "field", "network": "tcp,udp", "outboundTag": target }));
                 fallback = true;
             }
@@ -323,8 +327,13 @@ fn build_routing(
         if parts.len() < 3 {
             continue;
         }
-        let payload = parts[1];
-        let Some(target) = target_tag(parts[2], node_tags, selected) else {
+        let (payload, target_raw) = if kind == "DST-PORT" && parts.len() > 3 {
+            (parts[1..parts.len() - 1].join(","), parts[parts.len() - 1])
+        } else {
+            (parts[1].to_string(), parts[2])
+        };
+        let payload = payload.as_str();
+        let Some(target) = target_tag(target_raw, node_tags, selected) else {
             continue;
         };
         let rule = match kind.as_str() {
@@ -450,11 +459,27 @@ pub fn build_probe_config(proxies: &[Proxy], ports: &[u16]) -> AppResult<Value> 
     }))
 }
 
-pub fn create_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayOptions) -> AppResult<Value> {
+pub fn create_xray_config(
+    runtime_dir: &Path,
+    proxies: &[Proxy],
+    options: &XrayOptions,
+) -> AppResult<Value> {
     if proxies.is_empty() {
         return Err(AppError::conflict("请先导入至少一个可用节点"));
     }
     let mixed_port = validate_port(options.mixed_port as u32, "监听端口")?;
+    let controller_port = validate_port(options.controller_port as u32, "核心控制端口")?;
+    if controller_port == mixed_port {
+        return Err(AppError::bad_request("监听端口与控制端口不能相同"));
+    }
+    if let Some(socks_port) = options.socks_port {
+        if socks_port == mixed_port {
+            return Err(AppError::bad_request("监听端口与 SOCKS 端口不能相同"));
+        }
+        if socks_port == controller_port {
+            return Err(AppError::bad_request("SOCKS 端口与控制端口不能相同"));
+        }
+    }
     let mut outbounds: Vec<Value> = Vec::new();
     let mut node_tags: Vec<String> = Vec::new();
     for proxy in proxies {
@@ -473,8 +498,20 @@ pub fn create_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayO
     };
     outbounds.push(json!({ "tag": "DIRECT", "protocol": "freedom", "settings": {} }));
     outbounds.push(json!({ "tag": "REJECT", "protocol": "blackhole", "settings": {} }));
-    let listen = if options.lan_share { "0.0.0.0" } else { "127.0.0.1" };
-    let rules = build_routing(runtime_dir, options, &node_tags, &selected);
+    let listen = if options.lan_share {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    let mut rules = build_routing(runtime_dir, options, &node_tags, &selected);
+    rules.insert(
+        0,
+        json!({
+            "type": "field",
+            "inboundTag": ["api"],
+            "outboundTag": "api"
+        }),
+    );
     let mut inbounds = vec![json!({
         "tag": "http-in",
         "listen": listen,
@@ -495,8 +532,25 @@ pub fn create_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayO
             }));
         }
     }
+    inbounds.push(json!({
+        "tag": "api",
+        "listen": "127.0.0.1",
+        "port": controller_port,
+        "protocol": "dokodemo-door",
+        "settings": { "address": "127.0.0.1" }
+    }));
     let mut root = json!({
         "log": { "loglevel": "warning" },
+        "api": { "tag": "api", "services": ["StatsService"] },
+        "stats": {},
+        "policy": {
+            "system": {
+                "statsInboundUplink": true,
+                "statsInboundDownlink": true,
+                "statsOutboundUplink": true,
+                "statsOutboundDownlink": true
+            }
+        },
         "inbounds": inbounds,
         "outbounds": outbounds,
         "routing": { "domainStrategy": "IPIfNonMatch", "rules": rules }
@@ -507,7 +561,11 @@ pub fn create_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayO
     Ok(root)
 }
 
-pub fn write_xray_config(runtime_dir: &Path, proxies: &[Proxy], options: &XrayOptions) -> AppResult<PathBuf> {
+pub fn write_xray_config(
+    runtime_dir: &Path,
+    proxies: &[Proxy],
+    options: &XrayOptions,
+) -> AppResult<PathBuf> {
     let config = create_xray_config(runtime_dir, proxies, options)?;
     let content = serde_json::to_string_pretty(&config)
         .map_err(|error| AppError::internal(format!("运行配置序列化失败：{error}")))?;
@@ -540,6 +598,7 @@ mod tests {
     fn options(mode: ProxyMode, socks_port: Option<u16>) -> XrayOptions {
         XrayOptions {
             mixed_port: 7890,
+            controller_port: 9090,
             socks_port,
             proxy_mode: mode,
             rules: Vec::new(),
@@ -554,7 +613,11 @@ mod tests {
     #[test]
     fn httpupgrade_nodes_are_skipped_instead_of_breaking_startup() {
         let proxies = vec![
-            proxy("ws", "vless", &[("uuid", json!("id")), ("network", json!("ws"))]),
+            proxy(
+                "ws",
+                "vless",
+                &[("uuid", json!("id")), ("network", json!("ws"))],
+            ),
             proxy(
                 "upgrade",
                 "vless",
@@ -606,13 +669,21 @@ mod tests {
             "trojan",
             &[("password", json!("pw")), ("tls", json!(true))],
         )];
-        let config =
-            create_xray_config(Path::new("."), &proxies, &options(ProxyMode::Rule, Some(7891)))
-                .expect("生成 xray 配置");
+        let config = create_xray_config(
+            Path::new("."),
+            &proxies,
+            &options(ProxyMode::Rule, Some(7891)),
+        )
+        .expect("生成 xray 配置");
         let inbounds = config["inbounds"].as_array().expect("入站列表");
-        assert_eq!(inbounds.len(), 2);
-        assert_eq!(inbounds[1]["protocol"], "socks");
-        assert_eq!(inbounds[1]["port"], 7891);
+        assert_eq!(inbounds.len(), 3);
+        let socks = inbounds
+            .iter()
+            .find(|inbound| inbound["tag"] == "socks-in")
+            .expect("socks 入站");
+        assert_eq!(socks["protocol"], "socks");
+        assert_eq!(socks["port"], 7891);
+        assert!(inbounds.iter().any(|inbound| inbound["tag"] == "api"));
     }
 
     #[test]
@@ -624,7 +695,10 @@ mod tests {
                 ("uuid", json!("id")),
                 ("network", json!("h2")),
                 ("tls", json!(true)),
-                ("h2-opts", json!({ "path": "/h2", "host": ["cdn.example.com"] })),
+                (
+                    "h2-opts",
+                    json!({ "path": "/h2", "host": ["cdn.example.com"] }),
+                ),
             ],
         )];
         let config = create_xray_config(Path::new("."), &proxies, &options(ProxyMode::Rule, None))

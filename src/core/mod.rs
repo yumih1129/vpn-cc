@@ -42,7 +42,6 @@ static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 const LOG_MESSAGE_LIMIT: usize = 600;
 const READY_TIMEOUT_SECONDS: u64 = 30;
 const MAX_CONNECTIONS: usize = 150;
-const XRAY_CONN_TTL: Duration = Duration::from_secs(60);
 const UNKNOWN_PROCESS: &str = "未知进程";
 const TEST_CONCURRENCY: usize = 8;
 
@@ -79,6 +78,8 @@ pub struct CoreStatus {
     pub proxy_address: String,
     pub proxy_mode: ProxyMode,
     pub system_proxy: SystemProxyStatus,
+    pub restart_pending: bool,
+    pub crash_restarts: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -104,12 +105,24 @@ pub struct ConnectionRow {
     pub start: String,
 }
 
-#[derive(Clone, Debug, Serialize, Default)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connections {
     pub connections: Vec<ConnectionRow>,
     pub upload_total: u64,
     pub download_total: u64,
+    pub bytes_known: bool,
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self {
+            connections: Vec::new(),
+            upload_total: 0,
+            download_total: 0,
+            bytes_known: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -161,7 +174,13 @@ struct CoreInner {
     proxy_download_total: u64,
     xray_conns: VecDeque<XrayConn>,
     xray_seq: u64,
+    xray_upload_total: u64,
+    xray_download_total: u64,
     host_mode: String,
+    crash_restarts: u32,
+    crash_window_start: Option<Instant>,
+    crash_restart_gen: u64,
+    crash_restart_pending: bool,
 }
 
 struct XrayConn {
@@ -187,7 +206,13 @@ impl Default for CoreInner {
             proxy_download_total: 0,
             xray_conns: VecDeque::new(),
             xray_seq: 0,
+            xray_upload_total: 0,
+            xray_download_total: 0,
             host_mode: "tui".to_string(),
+            crash_restarts: 0,
+            crash_window_start: None,
+            crash_restart_gen: 0,
+            crash_restart_pending: false,
         }
     }
 }
@@ -234,7 +259,9 @@ impl MihomoCore {
     }
 
     fn lock(&self) -> MutexGuard<'_, CoreInner> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
@@ -246,7 +273,6 @@ impl MihomoCore {
             self.add_log(&format!("系统代理还原失败：{}", error.message), "error");
         }
     }
-
 
     pub fn core_kind(&self) -> CoreKind {
         let store = lock_store(&self.store);
@@ -284,33 +310,48 @@ impl MihomoCore {
         } else {
             None
         };
-        let inner = self.lock();
-        let store = lock_store(&self.store);
-        let settings = store.settings();
-        let state = if live.is_some() {
-            CoreState::Running
-        } else {
-            inner.state
-        };
-        let pid = live.as_ref().map(|session| session.pid).or(inner.pid);
-        let version = if inner.version.is_empty() {
-            live.as_ref()
-                .map(|session| session.version.clone())
-                .unwrap_or_default()
-        } else {
-            inner.version.clone()
+        let (state, busy, pid, version, last_error, mixed_port, proxy_mode, restart_pending, crash_restarts) = {
+            let inner = self.lock();
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            let state = if live.is_some() {
+                CoreState::Running
+            } else {
+                inner.state
+            };
+            let pid = live.as_ref().map(|session| session.pid).or(inner.pid);
+            let version = if inner.version.is_empty() {
+                live.as_ref()
+                    .map(|session| session.version.clone())
+                    .unwrap_or_default()
+            } else {
+                inner.version.clone()
+            };
+            (
+                state,
+                inner.busy,
+                pid,
+                version,
+                inner.last_error.clone(),
+                settings.mixed_port,
+                settings.proxy_mode,
+                inner.crash_restart_pending,
+                inner.crash_restarts,
+            )
         };
         CoreStatus {
             state,
             running: state == CoreState::Running,
-            busy: inner.busy,
+            busy,
             pid,
             version,
-            last_error: inner.last_error.clone(),
-            mixed_port: settings.mixed_port,
-            proxy_address: format!("127.0.0.1:{}", settings.mixed_port),
-            proxy_mode: settings.proxy_mode,
+            last_error,
+            mixed_port,
+            proxy_address: format!("127.0.0.1:{mixed_port}"),
+            proxy_mode,
             system_proxy: self.system_proxy.status(),
+            restart_pending,
+            crash_restarts,
         }
     }
 
@@ -330,6 +371,11 @@ impl MihomoCore {
     pub fn add_process_log(&self, line: &str, stream_level: &str) {
         let parsed = logparse::parse_line(line, stream_level);
         if parsed.message.starts_with("from ") {
+            if let Some(access) = logparse::parse_xray_access(&parsed.message) {
+                if self.is_xray_internal_access(&access) {
+                    return;
+                }
+            }
             self.record_xray_access(&parsed.message, &parsed.timestamp);
         }
         self.push_log(LogEntry {
@@ -340,6 +386,28 @@ impl MihomoCore {
         });
     }
 
+    fn xray_conn_ttl(&self) -> Duration {
+        let minutes = {
+            let store = lock_store(&self.store);
+            store.settings().xray_conn_minutes
+        };
+        Duration::from_secs(u64::from(minutes.max(1)) * 60)
+    }
+
+    fn is_xray_internal_access(&self, access: &logparse::XrayAccess) -> bool {
+        if self.core_kind() != CoreKind::Xray {
+            return false;
+        }
+        if access.outbound.trim().eq_ignore_ascii_case("api") {
+            return true;
+        }
+        let local_host = matches!(
+            access.host.trim_matches(|ch| ch == '[' || ch == ']'),
+            "127.0.0.1" | "localhost" | "::1"
+        );
+        local_host && access.port.trim() == self.controller_port.to_string()
+    }
+
     fn record_xray_access(&self, message: &str, timestamp: &str) {
         if self.core_kind() != CoreKind::Xray {
             return;
@@ -347,7 +415,11 @@ impl MihomoCore {
         let Some(access) = logparse::parse_xray_access(message) else {
             return;
         };
+        if self.is_xray_internal_access(&access) {
+            return;
+        }
         let source_port = access.source_port;
+        let ttl = self.xray_conn_ttl();
         let mut inner = self.lock();
         inner.xray_seq += 1;
         let Some(row) = xray_access_row(inner.xray_seq, access, timestamp) else {
@@ -363,7 +435,7 @@ impl MihomoCore {
             || inner
                 .xray_conns
                 .back()
-                .is_some_and(|conn| now.duration_since(conn.at) > XRAY_CONN_TTL)
+                .is_some_and(|conn| now.duration_since(conn.at) > ttl)
         {
             inner.xray_conns.pop_back();
         }
@@ -371,7 +443,10 @@ impl MihomoCore {
 
     fn push_log(&self, entry: LogEntry) {
         {
-            let mut logs = self.logs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut logs = self
+                .logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             logs.push_front(entry.clone());
             while logs.len() > MAX_LOGS {
                 logs.pop_back();
@@ -397,10 +472,11 @@ impl MihomoCore {
     fn append_log_file(&self, entry: &LogEntry) {
         use std::io::Write;
         let path = self.logs_file_path();
-        let existed = path.is_file();
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.len() > MAX_LOG_FILE_BYTES {
-                let _ = std::fs::rename(&path, path.with_extension("log.1"));
+                let rotated = path.with_extension("log.1");
+                let _ = std::fs::remove_file(&rotated);
+                let _ = std::fs::rename(&path, &rotated);
             }
         }
         let Ok(mut file) = std::fs::OpenOptions::new()
@@ -410,7 +486,11 @@ impl MihomoCore {
         else {
             return;
         };
-        if !existed {
+        let fresh = file
+            .metadata()
+            .map(|meta| meta.len() == 0)
+            .unwrap_or(true);
+        if fresh {
             crate::config::mihomo::restrict_file(&path);
         }
         let line = format!("{}\t{}\t{}\n", entry.timestamp, entry.level, entry.message);
@@ -582,7 +662,9 @@ impl MihomoCore {
             inner.secret.clone()
         };
         let secret = if secret.is_empty() {
-            self.read_session().map(|session| session.secret).unwrap_or_default()
+            self.read_session()
+                .map(|session| session.secret)
+                .unwrap_or_default()
         } else {
             secret
         };
@@ -614,7 +696,11 @@ impl MihomoCore {
     fn ensure_node(&self, name: &str) -> AppResult<()> {
         let exists = {
             let store = lock_store(&self.store);
-            store.settings().proxies.iter().any(|proxy| proxy.name == name)
+            store
+                .settings()
+                .proxies
+                .iter()
+                .any(|proxy| proxy.name == name)
         };
         if exists {
             Ok(())
@@ -633,6 +719,8 @@ impl MihomoCore {
                 return Ok(());
             }
             inner.busy = true;
+            inner.crash_restart_gen = inner.crash_restart_gen.wrapping_add(1);
+            inner.crash_restart_pending = false;
             inner.state = CoreState::Starting;
             inner.last_error.clear();
         }
@@ -675,7 +763,10 @@ impl MihomoCore {
             }
         }
         if let Some(pid) = self.historical_pid() {
-            self.add_log(&format!("检测到历史启动的核心（PID {pid}），先停止后重启"), "info");
+            self.add_log(
+                &format!("检测到历史启动的核心（PID {pid}），先停止后重启"),
+                "info",
+            );
             self.stop_child().await;
             if let Err(error) = self.system_proxy.disable().await {
                 self.add_log(&format!("系统代理还原失败：{}", error.message), "error");
@@ -708,9 +799,7 @@ impl MihomoCore {
         crate::config::check_dns_for(kind, &dns)?;
         let executable = self.resolve_core_path()?;
         assert_port_free(mixed_port)?;
-        if kind != CoreKind::Xray {
-            assert_port_free(self.controller_port)?;
-        }
+        assert_port_free(self.controller_port)?;
         let xray_socks_port = if kind == CoreKind::Xray {
             next_free_port(mixed_port)
         } else {
@@ -751,19 +840,41 @@ impl MihomoCore {
         }
         let mut xray_assets: Option<PathBuf> = None;
         if kind == CoreKind::Xray && mode == ProxyMode::Rule {
-            match geo::prepare_xray_assets(&self.runtime_dir, self).await {
-                Ok(dir) => xray_assets = Some(dir),
-                Err(error) => {
-                    let geosite_skipped = rules.iter().filter(|rule| is_geosite_rule(rule)).count();
-                    let geoip_skipped = rules.iter().filter(|rule| is_geoip_rule(rule)).count();
-                    self.add_log(
-                        &format!(
-                            "xray Geo 数据准备失败：{}；本次启动临时忽略 {geosite_skipped} 条 GEOSITE 与 {geoip_skipped} 条 GEOIP 规则",
-                            error.message
-                        ),
-                        "warn",
-                    );
+            if geo::xray_assets_ready(&self.runtime_dir) {
+                match geo::prepare_xray_assets(&self.runtime_dir, self).await {
+                    Ok(dir) => xray_assets = Some(dir),
+                    Err(error) => {
+                        let geosite_skipped =
+                            rules.iter().filter(|rule| is_geosite_rule(rule)).count();
+                        let geoip_skipped = rules.iter().filter(|rule| is_geoip_rule(rule)).count();
+                        self.add_log(
+                            &format!(
+                                "xray Geo 数据准备失败：{}；本次启动临时忽略 {geosite_skipped} 条 GEOSITE 与 {geoip_skipped} 条 GEOIP 规则",
+                                error.message
+                            ),
+                            "warn",
+                        );
+                    }
                 }
+            } else {
+                let dir = self.runtime_dir.clone();
+                let core = self.clone();
+                tokio::spawn(async move {
+                    match geo::prepare_xray_assets(&dir, &core).await {
+                        Ok(_) => core.add_log(
+                            "xray Geo 数据已就绪，重启核心后 GEOSITE / GEOIP 规则生效",
+                            "info",
+                        ),
+                        Err(error) => core.add_log(
+                            &format!("xray Geo 数据后台准备失败：{}", error.message),
+                            "warn",
+                        ),
+                    }
+                });
+                self.add_log(
+                    "xray Geo 数据缺失，已在后台下载；本次启动暂时忽略 GEOSITE / GEOIP 规则",
+                    "warn",
+                );
             }
         }
         let xray_ready = xray_assets.is_some();
@@ -807,6 +918,7 @@ impl MihomoCore {
                 &proxies,
                 &XrayOptions {
                     mixed_port,
+                    controller_port: self.controller_port,
                     socks_port: xray_socks_port,
                     proxy_mode: mode,
                     rules,
@@ -858,6 +970,8 @@ impl MihomoCore {
             inner.pid = Some(pid);
             inner.kill_tx = Some(kill_tx);
             inner.xray_conns.clear();
+            inner.xray_upload_total = 0;
+            inner.xray_download_total = 0;
         }
         let (host_mode, version) = {
             let inner = self.lock();
@@ -927,7 +1041,9 @@ impl MihomoCore {
                 "warn",
             ),
         }
-        if kind != CoreKind::Xray {
+        if kind == CoreKind::Xray {
+            self.start_xray_stats(executable);
+        } else {
             self.start_traffic(&secret);
         }
         self.emit_status();
@@ -1007,8 +1123,8 @@ impl MihomoCore {
         Err(AppError::gateway_timeout(message))
     }
 
-    async fn handle_exit(&self, code: i32) {
-        let (was_running, unexpected, exited_pid);
+    async fn handle_exit(self: &Arc<Self>, code: i32) {
+        let (was_running, unexpected, exited_pid, crash_generation);
         {
             let mut inner = self.lock();
             exited_pid = inner.pid.take();
@@ -1019,6 +1135,10 @@ impl MihomoCore {
             was_running = inner.state == CoreState::Running;
             unexpected = !matches!(inner.state, CoreState::Stopping | CoreState::Stopped);
             inner.state = CoreState::Stopped;
+            if unexpected {
+                inner.crash_restart_gen = inner.crash_restart_gen.wrapping_add(1);
+            }
+            crash_generation = inner.crash_restart_gen;
             if unexpected && code != 0 {
                 inner.last_error = format!("核心意外退出（代码 {code}）");
             }
@@ -1035,21 +1155,91 @@ impl MihomoCore {
             }
         }
         self.add_log(
-            &format!("{} 核心已退出（代码 {code}）", self.core_kind().display_name()),
+            &format!(
+                "{} 核心已退出（代码 {code}）",
+                self.core_kind().display_name()
+            ),
             if unexpected { "warn" } else { "info" },
         );
         self.emit_status();
+        if unexpected {
+            self.schedule_crash_restart(crash_generation);
+        }
+    }
+
+    fn schedule_crash_restart(self: &Arc<Self>, generation: u64) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            let delay_secs = {
+                let mut inner = this.lock();
+                if inner.crash_restart_gen != generation {
+                    return;
+                }
+                if inner.state != CoreState::Stopped || inner.busy || inner.pid.is_some() {
+                    return;
+                }
+                let now = Instant::now();
+                if inner.crash_window_start.map_or(true, |start| {
+                    now.duration_since(start) > Duration::from_secs(300)
+                }) {
+                    inner.crash_window_start = Some(now);
+                    inner.crash_restarts = 0;
+                }
+                if inner.crash_restarts >= 5 {
+                    inner.crash_restart_pending = false;
+                    inner.last_error = "核心连续异常退出，已停止自动重启".to_string();
+                    drop(inner);
+                    this.add_log(
+                        "核心连续异常退出，已停止自动重启；请检查日志后手动启动",
+                        "error",
+                    );
+                    this.emit_status();
+                    return;
+                }
+                inner.crash_restarts += 1;
+                inner.crash_restart_pending = true;
+                inner.crash_restarts.min(5)
+            };
+            let wait = Duration::from_secs(u64::from(delay_secs).saturating_mul(2));
+            this.add_log(
+                &format!(
+                    "核心意外退出，将在 {} 秒后尝试自动重启（第 {} 次）",
+                    wait.as_secs(),
+                    delay_secs
+                ),
+                "warn",
+            );
+            tokio::time::sleep(wait).await;
+            let should_start = {
+                let mut inner = this.lock();
+                let allowed = inner.crash_restart_gen == generation
+                    && inner.state == CoreState::Stopped
+                    && !inner.busy
+                    && inner.pid.is_none();
+                if inner.crash_restart_gen == generation {
+                    inner.crash_restart_pending = false;
+                }
+                allowed
+            };
+            if should_start {
+                if let Err(error) = this.start().await {
+                    this.add_log(&format!("自动重启核心失败：{}", error.message), "error");
+                }
+            }
+        });
     }
 
     fn is_core_process_name(&self, name: &str) -> bool {
         let lower = name.trim().trim_matches('"').to_ascii_lowercase();
         let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
         CoreKind::ALL.iter().any(|kind| {
-            self.core_process_names_for(*kind).into_iter().any(|candidate| {
-                let candidate = candidate.trim().trim_matches('"').to_ascii_lowercase();
-                let candidate_stem = candidate.strip_suffix(".exe").unwrap_or(&candidate);
-                !candidate_stem.is_empty() && stem == candidate_stem
-            })
+            self.core_process_names_for(*kind)
+                .into_iter()
+                .any(|candidate| {
+                    let candidate = candidate.trim().trim_matches('"').to_ascii_lowercase();
+                    let candidate_stem = candidate.strip_suffix(".exe").unwrap_or(&candidate);
+                    !candidate_stem.is_empty() && stem == candidate_stem
+                })
         })
     }
 
@@ -1096,11 +1286,14 @@ impl MihomoCore {
             if !process_name(pid).is_some_and(|name| self.is_core_process_name(&name)) {
                 continue;
             }
-            if let Some(exe) = crate::system_proxy::process_path(pid) {
-                let exe = paths::canonical_path(&exe);
-                if !known.contains(&exe) {
-                    continue;
+            match crate::system_proxy::process_path(pid) {
+                Some(exe) => {
+                    let exe = paths::canonical_path(&exe);
+                    if !known.contains(&exe) {
+                        continue;
+                    }
                 }
+                None => continue,
             }
             owners.push(pid);
         }
@@ -1126,7 +1319,16 @@ impl MihomoCore {
             lingering.sort_unstable();
             lingering.dedup();
             if lingering.is_empty() {
-                return Ok(());
+                if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(AppError::internal(format!(
+                        "监听端口 {port} 仍被占用，未能确认核心进程已释放端口"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
             }
             for pid in &lingering {
                 terminate_core(*pid).await;
@@ -1162,6 +1364,8 @@ impl MihomoCore {
                 return Err(AppError::conflict("核心正忙，请稍后重试"));
             }
             inner.busy = true;
+            inner.crash_restart_gen = inner.crash_restart_gen.wrapping_add(1);
+            inner.crash_restart_pending = false;
             if inner.pid.is_some() {
                 inner.state = CoreState::Stopping;
             }
@@ -1320,12 +1524,12 @@ impl MihomoCore {
         )))
     }
 
-    pub async fn shutdown(self: &Arc<Self>) {
+    pub async fn shutdown(self: &Arc<Self>) -> AppResult<()> {
         if self.foreign_owner().is_some() {
             self.cancel_traffic();
-            return;
+            return Ok(());
         }
-        let _ = self.stop().await;
+        self.stop().await
     }
 
     pub async fn set_mode(self: &Arc<Self>, mode: ProxyMode) -> AppResult<ProxyMode> {
@@ -1334,7 +1538,12 @@ impl MihomoCore {
             store.set_proxy_mode(mode)?;
         }
         self.add_log(&format!("代理模式已切换为 {}", mode.label()), "info");
-        let _ = self.restart().await;
+        if let Err(error) = self.restart().await {
+            return Err(AppError::conflict(format!(
+                "设置已保存，但核心重启失败：{}",
+                error.message
+            )));
+        }
         Ok(mode)
     }
 
@@ -1344,7 +1553,12 @@ impl MihomoCore {
             store.set_rules(raw)?
         };
         self.add_log(&format!("分流规则已更新，共 {} 条", rules.len()), "info");
-        let _ = self.restart().await;
+        if let Err(error) = self.restart().await {
+            return Err(AppError::conflict(format!(
+                "规则已保存，但核心重启失败：{}",
+                error.message
+            )));
+        }
         Ok(rules)
     }
 
@@ -1353,8 +1567,16 @@ impl MihomoCore {
             let mut store = lock_store(&self.store);
             store.reset_rules()?
         };
-        self.add_log(&format!("分流规则已重置为默认，共 {} 条", rules.len()), "info");
-        let _ = self.restart().await;
+        self.add_log(
+            &format!("分流规则已重置为默认，共 {} 条", rules.len()),
+            "info",
+        );
+        if let Err(error) = self.restart().await {
+            return Err(AppError::conflict(format!(
+                "规则已重置，但核心重启失败：{}",
+                error.message
+            )));
+        }
         Ok(rules)
     }
 
@@ -1395,8 +1617,12 @@ impl MihomoCore {
                                 let delay = latest
                                     .get("delay")
                                     .and_then(|value| value.as_u64())
-                                    .unwrap_or(0) as u32;
-                                delays.push((node.name.clone(), ((delay > 0).then_some(delay), delay > 0)));
+                                    .unwrap_or(0)
+                                    as u32;
+                                delays.push((
+                                    node.name.clone(),
+                                    ((delay > 0).then_some(delay), delay > 0),
+                                ));
                             }
                         }
                         node.selected = node.name == selected_now;
@@ -1429,7 +1655,11 @@ impl MihomoCore {
             } else {
                 let controller = self.controller()?;
                 controller
-                    .put("/proxies/PROXY", serde_json::json!({ "name": name }), Duration::from_secs(6))
+                    .put(
+                        "/proxies/PROXY",
+                        serde_json::json!({ "name": name }),
+                        Duration::from_secs(6),
+                    )
                     .await?;
             }
         }
@@ -1441,7 +1671,12 @@ impl MihomoCore {
             self.add_log(&format!("已切换节点：{name}"), "info");
         }
         if restart_needed {
-            let _ = Box::pin(self.restart()).await;
+            if let Err(error) = Box::pin(self.restart()).await {
+                return Err(AppError::conflict(format!(
+                    "节点已保存，但核心重启失败：{}",
+                    error.message
+                )));
+            }
         }
         let nodes = self.list_nodes().await;
         let _ = self.events.send(CoreEvent::Nodes(nodes));
@@ -1469,8 +1704,13 @@ impl MihomoCore {
         );
         match controller.get(&path, Duration::from_secs(7)).await {
             Ok(value) => {
-                let delay = value.get("delay").and_then(|item| item.as_u64()).unwrap_or(0) as u32;
-                self.lock().delays.insert(name.to_string(), (Some(delay), true));
+                let delay = value
+                    .get("delay")
+                    .and_then(|item| item.as_u64())
+                    .unwrap_or(0) as u32;
+                self.lock()
+                    .delays
+                    .insert(name.to_string(), (Some(delay), true));
                 Ok(TestResult {
                     name: name.to_string(),
                     delay: Some(delay),
@@ -1558,10 +1798,7 @@ impl MihomoCore {
             let values = match self.xray_probe_batch(&executable, &batch).await {
                 Ok(values) => values,
                 Err(error) => {
-                    self.add_log(
-                        &format!("xray 端到端测速不可用：{}", error.message),
-                        "warn",
-                    );
+                    self.add_log(&format!("xray 端到端测速不可用：{}", error.message), "warn");
                     for proxy in pending[index - batch.len()..].iter() {
                         self.lock().delays.insert(proxy.name.clone(), (None, false));
                         results.push(TestResult {
@@ -1620,31 +1857,27 @@ impl MihomoCore {
             Ok(child) => child,
             Err(error) => {
                 let _ = std::fs::remove_file(&config_path);
-                return Err(AppError::internal(format!("xray 测速实例启动失败：{error}")));
+                return Err(AppError::internal(format!(
+                    "xray 测速实例启动失败：{error}"
+                )));
             }
         };
-        let mut instance = ProbeInstance {
-            child,
-            config_path,
-        };
+        let mut instance = ProbeInstance { child, config_path };
         if !wait_all_ready(&ports, Duration::from_secs(6)).await {
             let _ = instance.child.start_kill();
             let _ = instance.child.wait().await;
-            return Err(AppError::internal("xray 测速实例未能在超时前就绪".to_string()));
+            return Err(AppError::internal(
+                "xray 测速实例未能在超时前就绪".to_string(),
+            ));
         }
         let mut values: Vec<Option<u32>> = vec![None; proxies.len()];
         let targets: Vec<(usize, u16)> = ports.iter().enumerate().map(|(i, p)| (i, *p)).collect();
-        let probes = futures_util::stream::iter(
-            targets
-                .into_iter()
-                .map(|(index, port)| async move {
-                    let delay = probe_through_proxy(port, Duration::from_secs(5))
-                        .await
-                        .ok();
-                    (index, delay)
-                }),
-        )
-        .buffer_unordered(TEST_CONCURRENCY);
+        let probes =
+            futures_util::stream::iter(targets.into_iter().map(|(index, port)| async move {
+                let delay = probe_through_proxy(port, Duration::from_secs(5)).await.ok();
+                (index, delay)
+            }))
+            .buffer_unordered(TEST_CONCURRENCY);
         let collected: Vec<(usize, Option<u32>)> = probes.collect().await;
         for (index, delay) in collected {
             if let Some(slot) = values.get_mut(index) {
@@ -1657,19 +1890,20 @@ impl MihomoCore {
     }
 
     async fn xray_connections(&self) -> Connections {
+        let ttl = self.xray_conn_ttl();
         let now = Instant::now();
-        let (mut rows, pending) = {
+        let (mut rows, pending, upload_total, download_total) = {
             let inner = self.lock();
             let rows: Vec<ConnectionRow> = inner
                 .xray_conns
                 .iter()
-                .filter(|conn| now.duration_since(conn.at) <= XRAY_CONN_TTL)
+                .filter(|conn| now.duration_since(conn.at) <= ttl)
                 .map(|conn| conn.row.clone())
                 .collect();
             let pending: Vec<(usize, u16)> = inner
                 .xray_conns
                 .iter()
-                .filter(|conn| now.duration_since(conn.at) <= XRAY_CONN_TTL)
+                .filter(|conn| now.duration_since(conn.at) <= ttl)
                 .enumerate()
                 .filter_map(|(index, conn)| {
                     if conn.row.process == UNKNOWN_PROCESS {
@@ -1679,7 +1913,12 @@ impl MihomoCore {
                     }
                 })
                 .collect();
-            (rows, pending)
+            (
+                rows,
+                pending,
+                inner.xray_upload_total,
+                inner.xray_download_total,
+            )
         };
         if !pending.is_empty() {
             let ports: Vec<u16> = pending.iter().map(|(_, port)| *port).collect();
@@ -1697,8 +1936,9 @@ impl MihomoCore {
         sort_connections(&mut rows);
         Connections {
             connections: rows,
-            upload_total: 0,
-            download_total: 0,
+            upload_total,
+            download_total,
+            bytes_known: false,
         }
     }
 
@@ -1754,7 +1994,9 @@ impl MihomoCore {
                 inner.proxy_download_total =
                     inner.proxy_download_total.saturating_add(download_delta);
             }
-            inner.proxy_seen.retain(|id, _| proxied.contains(id.as_str()));
+            inner
+                .proxy_seen
+                .retain(|id, _| proxied.contains(id.as_str()));
             (inner.proxy_upload_total, inner.proxy_download_total)
         };
         sort_connections(&mut rows);
@@ -1763,7 +2005,55 @@ impl MihomoCore {
             connections,
             upload_total,
             download_total,
+            bytes_known: true,
         }
+    }
+
+    fn start_xray_stats(self: &Arc<Self>, executable: PathBuf) {
+        self.cancel_traffic();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        self.lock().traffic_cancel = Some(cancel_tx);
+        let core = self.clone();
+        let port = self.controller_port;
+        tokio::spawn(async move {
+            let mut previous: Option<(u64, u64, Instant)> = None;
+            loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                if let Some((up, down)) = query_xray_stats(&executable, port).await {
+                    let now = Instant::now();
+                    let (rate_up, rate_down) = match previous {
+                        Some((prev_up, prev_down, at)) => {
+                            let elapsed = now.duration_since(at).as_secs_f64().max(0.001);
+                            (
+                                (up.saturating_sub(prev_up) as f64 / elapsed).round() as u64,
+                                (down.saturating_sub(prev_down) as f64 / elapsed).round() as u64,
+                            )
+                        }
+                        None => (0, 0),
+                    };
+                    previous = Some((up, down, now));
+                    {
+                        let mut inner = core.lock();
+                        inner.xray_upload_total = up;
+                        inner.xray_download_total = down;
+                    }
+                    let _ = core.events.send(CoreEvent::Traffic {
+                        up: rate_up,
+                        down: rate_down,
+                    });
+                }
+                tokio::select! {
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+            }
+        });
     }
 
     fn start_traffic(&self, secret: &str) {
@@ -1796,7 +2086,9 @@ pub fn parse_core_version(output: &str) -> Option<String> {
         if numeric(major) && numeric(minor) {
             return Some(
                 candidate
-                    .trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '.' && ch != '-')
+                    .trim_end_matches(|ch: char| {
+                        !ch.is_ascii_alphanumeric() && ch != '.' && ch != '-'
+                    })
                     .to_string(),
             );
         }
@@ -1934,18 +2226,86 @@ fn connection_row(item: &serde_json::Value) -> (ConnectionRow, Option<u16>) {
         .unwrap_or_default();
     (
         ConnectionRow {
-            id: item.get("id").and_then(|value| value.as_str()).unwrap_or("").to_string(),
+            id: item
+                .get("id")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string(),
             network,
             host,
             port,
             process,
             chains,
-            upload: item.get("upload").and_then(|value| value.as_u64()).unwrap_or(0),
-            download: item.get("download").and_then(|value| value.as_u64()).unwrap_or(0),
-            start: item.get("start").and_then(|value| value.as_str()).unwrap_or("").to_string(),
+            upload: item
+                .get("upload")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            download: item
+                .get("download")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            start: item
+                .get("start")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string(),
         },
         source_port,
     )
+}
+
+async fn query_xray_stats(executable: &Path, port: u16) -> Option<(u64, u64)> {
+    let mut command = tokio::process::Command::new(executable);
+    command
+        .args([
+            "api",
+            "statsquery",
+            &format!("--server=127.0.0.1:{port}"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = tokio::time::timeout(Duration::from_secs(4), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_xray_stats_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_xray_stats_output(output: &str) -> Option<(u64, u64)> {
+    let value: serde_json::Value = serde_json::from_str(output.trim()).ok()?;
+    let items = value.get("stat")?.as_array()?;
+    let mut up = 0u64;
+    let mut down = 0u64;
+    let mut found = false;
+    for item in items {
+        let Some(name) = item.get("name").and_then(|name| name.as_str()) else {
+            continue;
+        };
+        if !name.starts_with("inbound>>>") || name.starts_with("inbound>>>api>>>") {
+            continue;
+        }
+        let amount = match item.get("value") {
+            Some(serde_json::Value::String(text)) => text.trim().parse::<u64>().unwrap_or(0),
+            Some(serde_json::Value::Number(number)) => number.as_u64().unwrap_or(0),
+            _ => 0,
+        };
+        if name.ends_with(">>>uplink") {
+            up = up.saturating_add(amount);
+            found = true;
+        } else if name.ends_with(">>>downlink") {
+            down = down.saturating_add(amount);
+            found = true;
+        }
+    }
+    found.then_some((up, down))
 }
 
 fn assert_port_free(port: u16) -> AppResult<()> {
@@ -2001,8 +2361,7 @@ async fn wait_all_ready(ports: &[u16], timeout: Duration) -> bool {
     loop {
         let mut all = true;
         for port in ports {
-            let limit =
-                deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+            let limit = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
             let probe = tokio::time::timeout_at(
                 limit,
                 tokio::net::TcpStream::connect(("127.0.0.1", *port)),
@@ -2052,7 +2411,10 @@ async fn probe_through_proxy(port: u16, timeout: Duration) -> AppResult<u32> {
             break;
         }
         filled += read;
-        if buffer[..filled].windows(4).any(|window| window == b"\r\n\r\n") {
+        if buffer[..filled]
+            .windows(4)
+            .any(|window| window == b"\r\n\r\n")
+        {
             break;
         }
         if filled >= buffer.len() {
@@ -2089,6 +2451,23 @@ mod tests {
     }
 
     #[test]
+    fn sums_xray_stats_inbound_traffic_only() {
+        let output = r#"{
+            "stat": [
+                {"name":"inbound>>>http-in>>>traffic>>>uplink","value":"100"},
+                {"name":"inbound>>>http-in>>>traffic>>>downlink","value":200},
+                {"name":"inbound>>>socks-in>>>traffic>>>uplink","value":"50"},
+                {"name":"inbound>>>socks-in>>>traffic>>>downlink"},
+                {"name":"inbound>>>api>>>traffic>>>uplink","value":"999"},
+                {"name":"outbound>>>direct>>>traffic>>>uplink","value":"888"}
+            ]
+        }"#;
+        let (up, down) = parse_xray_stats_output(output).expect("解析 xray 统计");
+        assert_eq!(up, 150);
+        assert_eq!(down, 200);
+    }
+
+    #[test]
     fn parses_core_versions_by_kind() {
         assert_eq!(
             parse_core_version("Mihomo Meta v1.19.34 darwin arm64 with go1.26.11").as_deref(),
@@ -2112,8 +2491,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let script = dir.join("fake-core");
-        std::fs::write(&script, "#!/bin/sh
-echo 'sing-box version 9.9.9'\n").expect("写入脚本");
+        std::fs::write(
+            &script,
+            "#!/bin/sh
+echo 'sing-box version 9.9.9'\n",
+        )
+        .expect("写入脚本");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2124,7 +2507,9 @@ echo 'sing-box version 9.9.9'\n").expect("写入脚本");
             let probed = probe_version(CoreKind::SingBox, &script).await;
             assert_eq!(probed.as_deref(), Some("9.9.9"));
         }
-        assert!(probe_version(CoreKind::Mihomo, &dir.join("missing")).await.is_none());
+        assert!(probe_version(CoreKind::Mihomo, &dir.join("missing"))
+            .await
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

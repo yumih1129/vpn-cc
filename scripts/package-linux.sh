@@ -25,6 +25,11 @@ case "$name" in
     ;;
 esac
 
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "package-linux.sh runs on Linux only (current: $(uname -s))" >&2
+  exit 1
+fi
+
 if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
   echo "cargo/rustc not found; install the Rust toolchain first (see README: 安装)" >&2
   exit 1
@@ -49,7 +54,7 @@ target="$dist/$name"
 cp -f "$exe" "$target"
 chmod 755 "$target"
 
-if [ -f "$dist/vpn" ]; then
+if [ "$name" != "vpn" ] && [ -f "$dist/vpn" ]; then
   rm -f "$dist/vpn"
 fi
 

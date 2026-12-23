@@ -19,7 +19,11 @@ pub(super) fn spawn_core(
     let mut command = tokio::process::Command::new(executable);
     match kind {
         CoreKind::Mihomo => {
-            command.arg("-d").arg(runtime_dir).arg("-f").arg(config_path);
+            command
+                .arg("-d")
+                .arg(runtime_dir)
+                .arg("-f")
+                .arg(config_path);
         }
         CoreKind::Xray | CoreKind::SingBox => {
             command
@@ -58,16 +62,19 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
+        let mut reader = BufReader::new(reader);
+        let mut buffer = Vec::new();
         loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
+            buffer.clear();
+            match reader.read_until(b'\n', &mut buffer).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buffer);
                     let text = line.trim();
                     if !text.is_empty() {
                         core.add_process_log(text, if warn { "warn" } else { "info" });
                     }
                 }
-                Ok(None) => break,
                 Err(_) => break,
             }
         }

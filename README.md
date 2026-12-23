@@ -3,7 +3,7 @@
   <p>
     <img alt="version" src="https://img.shields.io/badge/version-0.2.2-38bdf8?style=flat-square">
     <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
-    <img alt="rust" src="https://img.shields.io/badge/rust-1.80%2B-fbbf24?style=flat-square">
+    <img alt="rust" src="https://img.shields.io/badge/rust-1.88%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
   </p>
   <p><b>终端里的本地代理控制台</b> —— 一个可执行文件，管理订阅、节点、分流与流量，附带完整命令行。</p>
@@ -60,9 +60,9 @@ bin/   core/   config/.env   data/runtime/
 | 能力 | mihomo（默认） | xray | sing-box |
 | --- | --- | --- | --- |
 | 全局 / 规则模式 | ✓ | ✓ | ✓ |
-| 控制接口 | 有 | 无 | Clash API |
+| 控制接口 | 有 | Stats API | Clash API |
 | 切换出口 | 热切换 | 重启核心 | 热切换 |
-| 连接监控 | 实时 | 最近 60 秒 | 实时 |
+| 连接监控 | 实时 | 最近 N 分钟（默认 5，可配置），单连接流量显示 —，总量通过 Stats API 统计 | 实时 |
 | 节点测速 | 控制 API | 临时实例端到端探测 | 控制 API |
 | 规则类型 | 全部 | 部分（其余忽略并提示） | 部分（其余忽略并提示） |
 
@@ -108,7 +108,7 @@ bin/   core/   config/.env   data/runtime/
 | `vpn-cc logs` | 运行日志 |
 | `vpn-cc subscription`（别名 `sub`） | `import <地址>` 导入、`refresh` 刷新、`show` 摘要 |
 | `vpn-cc node` | `list` 列表、`use <名称>` 切换、`test [名称] [--all]` 测速 |
-| `vpn-cc config` | `show` 摘要、`mode [global\|rule]`、`port [端口]`、`refresh-minutes [15\|30\|60]`（别名 `refresh`） |
+| `vpn-cc config` | `show` 摘要、`mode [global\|rule]`、`port [端口]`、`refresh-minutes [15\|30\|60]`（别名 `refresh`）、`xray-conn-minutes [1–60]` |
 | `vpn-cc rules` | `show` 查看、`set [文件]` 写入（省略或 `-` 读标准输入）、`reset` 重置为默认 |
 | `vpn-cc core` | `install [类型…] [--force]`、`use <类型>`、`path`、`version`、`dir [路径]` |
 | `vpn-cc geo` | `install [geosite\|mmdb\|geoip\|all] [--force]`、`status` |
@@ -199,7 +199,7 @@ mv vpn-cc-0.2.2-macos-arm64 vpn-cc
 
 ### 从源码构建
 
-需要 Rust 1.80 及以上（`rust-toolchain.toml` 指定 stable）。产物落在 `build/`，由 `.cargo/config.toml` 指定。
+需要 Rust 1.88 及以上（`rust-toolchain.toml` 指定 stable）。产物落在 `build/`，由 `.cargo/config.toml` 指定。
 
 ```bash
 cargo build --release
@@ -237,7 +237,7 @@ scripts\package.cmd vpn-cc-0.2.2-windows-x64
 - 后台守护运行期间修改模式 / 规则 / 订阅由守护进程自动重载核心，无需手动重启。
 - 切换核心类型、修改核心目录、修改监听端口前先停止核心；新端口在下次启动生效。
 - 规则代理依赖 Geo 数据，首次在后台自动下载；缺失时对应的 `GEOSITE` / `GEOIP` 规则临时不生效。
-- xray 无控制接口：切换节点与修改规则会重启核心，连接列表只覆盖最近 60 秒。
+- xray 无连接控制接口：切换节点与修改规则会重启核心；连接列表来自访问日志，默认保留最近 5 分钟（`vpn-cc config xray-conn-minutes` 可调 1–60 分钟），单连接流量未知显示为 —，累计流量与速率通过 Xray Stats API 统计。
 - 同一数据目录同时只允许一个核心实例运行。
 - 界面与命令行共用 `data/settings.json`，另一进程修改后界面会自动重载设置。
 - 系统代理接管失败（如 Linux 非 GNOME 桌面、macOS 无修改网络服务权限）只记录日志，不阻断代理运行；可手动把系统代理指向本地监听端口。

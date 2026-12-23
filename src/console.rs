@@ -71,6 +71,11 @@ mod platform {
             return decode_utf8_with_fallback(bytes, fallback);
         }
         if primary != 0 && is_dbcs_code_page(primary) {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                if text.chars().any(|ch| !ch.is_ascii() && is_cjk_char(ch)) {
+                    return text.to_string();
+                }
+            }
             if let Some(text) = decode_code_page_checked(primary, bytes) {
                 return text;
             }
@@ -159,6 +164,18 @@ mod platform {
         code_page != 65001 && cp_info(code_page).is_some_and(|info| info.max_char_size > 1)
     }
 
+    fn is_cjk_char(ch: char) -> bool {
+        matches!(
+            ch as u32,
+            0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xF900..=0xFAFF
+                | 0x20000..=0x3FFFD
+                | 0x3000..=0x303F
+                | 0xFF00..=0xFFEF
+        )
+    }
+
     fn code_page_default_char(code_page: u32) -> Option<char> {
         let info = cp_info(code_page)?;
         let byte = info.default_char[0];
@@ -212,14 +229,22 @@ mod platform {
             return None;
         }
         let len = bytes.len().min(i32::MAX as usize) as i32;
-        let needed =
-            unsafe { MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, ptr::null_mut(), 0) };
+        let needed = unsafe {
+            MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, ptr::null_mut(), 0)
+        };
         if needed <= 0 {
             return None;
         }
         let mut wide = vec![0u16; needed as usize];
         let written = unsafe {
-            MultiByteToWideChar(code_page, flags, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+            MultiByteToWideChar(
+                code_page,
+                flags,
+                bytes.as_ptr(),
+                len,
+                wide.as_mut_ptr(),
+                needed,
+            )
         };
         if written <= 0 {
             return None;
@@ -232,9 +257,7 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     pub(super) fn decode(bytes: &[u8]) -> String {
-        let bytes = bytes
-            .strip_prefix(&[0xEF, 0xBB, 0xBF])
-            .unwrap_or(bytes);
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         String::from_utf8_lossy(bytes).into_owned()
     }
 }
@@ -313,10 +336,7 @@ mod tests {
             "路径",
             "单字节代码页下无 BOM 的 UTF-8 输出应优先按 UTF-8 解码"
         );
-        assert_eq!(
-            platform::decode_with_code_pages(&[0x82], 437, 437),
-            "é"
-        );
+        assert_eq!(platform::decode_with_code_pages(&[0x82], 437, 437), "é");
     }
 
     #[cfg(windows)]

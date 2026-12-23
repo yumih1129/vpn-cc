@@ -38,6 +38,37 @@ fn options(mode: ProxyMode, rules: Vec<String>) -> ConfigOptions {
 }
 
 #[test]
+fn mihomo_trojan_uses_sni_and_hysteria2_uses_sni() {
+    let mut options_map = BTreeMap::new();
+    options_map.insert(
+        "servername".to_string(),
+        serde_json::Value::String("cdn.example.com".to_string()),
+    );
+    options_map.insert(
+        "password".to_string(),
+        serde_json::Value::String("pass".to_string()),
+    );
+    options_map.insert("tls".to_string(), serde_json::Value::Bool(true));
+    let proxy = Proxy {
+        name: "T".to_string(),
+        kind: "trojan".to_string(),
+        server: "1.2.3.4".to_string(),
+        port: 443,
+        options: options_map,
+    };
+    let config = create_mihomo_config(&[proxy], &options(ProxyMode::Global, Vec::new()))
+        .expect("生成 mihomo 配置");
+    let proxies = config["proxies"].as_sequence().expect("proxies");
+    let trojan = proxies[0].as_mapping().expect("节点");
+    let key = serde_yaml::Value::String("sni".to_string());
+    assert_eq!(
+        trojan.get(&key).and_then(|value| value.as_str()),
+        Some("cdn.example.com")
+    );
+    assert!(!trojan.contains_key(serde_yaml::Value::String("servername".to_string())));
+}
+
+#[test]
 fn geo_rules_are_filtered_by_type() {
     let mut opts = options(ProxyMode::Rule, Vec::new());
     opts.geosite_ready = false;
@@ -50,10 +81,7 @@ fn geo_rules_are_filtered_by_type() {
         .collect();
     assert!(rules.iter().all(|rule| !rule.starts_with("GEOSITE,")));
     assert!(rules.iter().any(|rule| rule.starts_with("GEOIP,")));
-    assert_eq!(
-        rules.last().map(|rule| rule.as_str()),
-        Some("MATCH,PROXY")
-    );
+    assert_eq!(rules.last().map(|rule| rule.as_str()), Some("MATCH,PROXY"));
 
     opts.geosite_ready = true;
     opts.geoip_ready = false;
@@ -70,18 +98,24 @@ fn geo_rules_are_filtered_by_type() {
 
 #[test]
 fn generates_minimal_local_only_config() {
-    let yaml = serialize_mihomo_config(&[sample_proxy("节点 A")], &options(ProxyMode::Global, Vec::new()))
-        .expect("配置生成");
+    let yaml = serialize_mihomo_config(
+        &[sample_proxy("节点 A")],
+        &options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("配置生成");
     let value: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("YAML 解析");
     assert_eq!(value["allow-lan"], serde_yaml::Value::Bool(false));
     assert_eq!(value["bind-address"].as_str(), Some("127.0.0.1"));
     assert_eq!(value["mixed-port"].as_u64(), Some(7890));
-    assert_eq!(value["external-controller"].as_str(), Some("127.0.0.1:9090"));
     assert_eq!(
-        value["proxy-groups"][0]["name"].as_str(),
-        Some("PROXY")
+        value["external-controller"].as_str(),
+        Some("127.0.0.1:9090")
     );
-    assert_eq!(value["rules"].as_sequence().map(|rules| rules.len()), Some(1));
+    assert_eq!(value["proxy-groups"][0]["name"].as_str(), Some("PROXY"));
+    assert_eq!(
+        value["rules"].as_sequence().map(|rules| rules.len()),
+        Some(1)
+    );
     assert!(!yaml.to_lowercase().contains("subscription"));
 }
 
@@ -92,20 +126,29 @@ fn rule_mode_uses_defaults_and_custom_rules() {
             .expect("默认规则");
     let rules = default_config["rules"].as_sequence().expect("规则列表");
     assert_eq!(rules.len(), 20);
-    assert_eq!(rules.last().and_then(|rule| rule.as_str()), Some("MATCH,PROXY"));
+    assert_eq!(
+        rules.last().and_then(|rule| rule.as_str()),
+        Some("MATCH,PROXY")
+    );
 
     let custom = create_mihomo_config(
         &[sample_proxy("A")],
-        &options(ProxyMode::Rule, vec!["IP-CIDR,10.0.0.0/8,DIRECT".to_string()]),
+        &options(
+            ProxyMode::Rule,
+            vec!["IP-CIDR,10.0.0.0/8,DIRECT".to_string()],
+        ),
     )
     .expect("自定义规则");
-    assert_eq!(custom["rules"][0].as_str(), Some("IP-CIDR,10.0.0.0/8,DIRECT"));
+    assert_eq!(
+        custom["rules"][0].as_str(),
+        Some("IP-CIDR,10.0.0.0/8,DIRECT")
+    );
 }
 
 #[test]
 fn normalizes_and_rejects_rules() {
-    let normalized = normalize_rules(&["  domain-suffix , example.com , proxy ".to_string()])
-        .expect("合法规则");
+    let normalized =
+        normalize_rules(&["  domain-suffix , example.com , proxy ".to_string()]).expect("合法规则");
     assert_eq!(
         normalized,
         vec!["DOMAIN-SUFFIX,example.com,PROXY", "MATCH,PROXY"]
@@ -220,7 +263,9 @@ fn singbox_rule_mode_translates_geosite_and_geoip() {
         "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs"
     );
     assert!(
-        rule_sets.iter().all(|set| set["http_client"] == "direct-http"),
+        rule_sets
+            .iter()
+            .all(|set| set["http_client"] == "direct-http"),
         "远程规则集应通过直连的 http_client 拉取"
     );
     assert_eq!(config["http_clients"][0]["tag"], "direct-http");
@@ -271,7 +316,10 @@ fn singbox_global_mode_has_no_rules() {
         &singbox_options(ProxyMode::Global, Vec::new()),
     )
     .expect("生成 sing-box 全局代理配置");
-    assert!(config["route"]["rules"].as_array().expect("规则列表").is_empty());
+    assert!(config["route"]["rules"]
+        .as_array()
+        .expect("规则列表")
+        .is_empty());
     assert!(config["route"]["rule_set"]
         .as_array()
         .expect("rule_set 列表")
@@ -282,6 +330,7 @@ fn singbox_global_mode_has_no_rules() {
 fn xray_options(mode: ProxyMode, rules: Vec<String>) -> XrayOptions {
     XrayOptions {
         mixed_port: 7890,
+        controller_port: 9090,
         socks_port: Some(7891),
         proxy_mode: mode,
         rules,
@@ -305,7 +354,12 @@ fn xray_rule_mode_translates_geosite_and_geoip() {
     )
     .expect("生成 xray 规则代理配置");
     let rules = config["routing"]["rules"].as_array().expect("规则列表");
-    for name in ["geosite:private", "geosite:apple-cn", "geosite:google-cn", "geosite:cn"] {
+    for name in [
+        "geosite:private",
+        "geosite:apple-cn",
+        "geosite:google-cn",
+        "geosite:cn",
+    ] {
         assert!(
             rules
                 .iter()
@@ -329,8 +383,7 @@ fn xray_rule_mode_translates_geosite_and_geoip() {
     let mut degraded = xray_options(ProxyMode::Rule, Vec::new());
     degraded.geosite_ready = false;
     degraded.geoip_ready = false;
-    let config = create_xray_config(&dir, &[singbox_proxy("A")], &degraded)
-        .expect("生成降级配置");
+    let config = create_xray_config(&dir, &[singbox_proxy("A")], &degraded).expect("生成降级配置");
     let rules = config["routing"]["rules"].as_array().expect("规则列表");
     assert!(
         rules
@@ -376,8 +429,9 @@ fn xray_global_mode_routes_all_traffic_to_node() {
     )
     .expect("生成 xray 全局代理配置");
     let rules = config["routing"]["rules"].as_array().expect("规则列表");
-    assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0]["outboundTag"], "A");
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0]["outboundTag"], "api");
+    assert_eq!(rules[1]["outboundTag"], "A");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -406,11 +460,15 @@ fn rule_support_lists_match_translators() {
         if *kind == "MATCH" {
             assert_eq!(
                 translated.len(),
-                1,
-                "MATCH 规则应只产生一条兜底规则：{kind}"
+                2,
+                "MATCH 规则应只产生 API 与兜底规则：{kind}"
             );
             assert_eq!(
-                translated[0]["outboundTag"], "A",
+                translated[0]["outboundTag"], "api",
+                "首条规则应为 API 入站"
+            );
+            assert_eq!(
+                translated[1]["outboundTag"], "A",
                 "MATCH,PROXY 应走所选节点"
             );
         } else {
@@ -419,7 +477,9 @@ fn rule_support_lists_match_translators() {
                 "xray 未翻译规则：{kind}（应包含该规则 + 兜底规则）"
             );
             assert!(
-                translated.iter().any(|rule| rule["outboundTag"] == "DIRECT"),
+                translated
+                    .iter()
+                    .any(|rule| rule["outboundTag"] == "DIRECT"),
                 "xray 未把 {kind} 翻译为指向 DIRECT 的规则"
             );
         }
@@ -461,10 +521,7 @@ fn rule_support_lists_match_translators() {
     ];
     assert_eq!(
         xray::unsupported_rule_kinds(&leftover),
-        vec![
-            ("RULE-SET".to_string(), 1),
-            ("PROCESS-NAME".to_string(), 1),
-        ],
+        vec![("RULE-SET".to_string(), 1), ("PROCESS-NAME".to_string(), 1),],
         "xray 应报告不支持的规则类型并计数"
     );
     assert_eq!(
@@ -484,8 +541,11 @@ fn lan_share_exposes_proxy_on_all_interfaces() {
     let config = create_mihomo_config(&[sample_proxy("A")], &mihomo).expect("生成局域网共享配置");
     assert_eq!(config["allow-lan"], serde_yaml::Value::Bool(true));
     assert_eq!(config["bind-address"].as_str(), Some("0.0.0.0"));
-    let disabled = create_mihomo_config(&[sample_proxy("A")], &options(ProxyMode::Global, Vec::new()))
-        .expect("生成默认配置");
+    let disabled = create_mihomo_config(
+        &[sample_proxy("A")],
+        &options(ProxyMode::Global, Vec::new()),
+    )
+    .expect("生成默认配置");
     assert_eq!(disabled["allow-lan"], serde_yaml::Value::Bool(false));
     assert_eq!(disabled["bind-address"].as_str(), Some("127.0.0.1"));
 
@@ -494,12 +554,22 @@ fn lan_share_exposes_proxy_on_all_interfaces() {
     std::fs::create_dir_all(&dir).expect("创建临时目录");
     let mut xray = xray_options(ProxyMode::Global, Vec::new());
     xray.lan_share = true;
-    let config = create_xray_config(&dir, &[singbox_proxy("A")], &xray).expect("生成 xray 局域网配置");
+    let config =
+        create_xray_config(&dir, &[singbox_proxy("A")], &xray).expect("生成 xray 局域网配置");
     let inbounds = config["inbounds"].as_array().expect("入站列表");
-    assert!(!inbounds.is_empty());
+    assert!(inbounds.len() >= 2);
     assert!(
-        inbounds.iter().all(|inbound| inbound["listen"] == "0.0.0.0"),
-        "xray 入站应监听 0.0.0.0：{inbounds:?}"
+        inbounds
+            .iter()
+            .filter(|inbound| inbound["tag"] != "api")
+            .all(|inbound| inbound["listen"] == "0.0.0.0"),
+        "xray 代理入站应监听 0.0.0.0：{inbounds:?}"
+    );
+    assert!(
+        inbounds
+            .iter()
+            .any(|inbound| inbound["tag"] == "api" && inbound["listen"] == "127.0.0.1"),
+        "xray API 入站应仅监听本机"
     );
 
     let mut singbox = singbox_options(ProxyMode::Global, Vec::new());
@@ -518,26 +588,17 @@ fn lan_share_exposes_proxy_on_all_interfaces() {
 
 #[test]
 fn rejects_match_rule_before_the_last_entry() {
-    assert!(normalize_rules(&[
-        "MATCH,PROXY".to_string(),
-        "DOMAIN,a.com,DIRECT".to_string()
-    ])
-    .is_err());
-    assert!(normalize_rules(&[
-        "MATCH,PROXY".to_string(),
-        "MATCH,DIRECT".to_string()
-    ])
-    .is_err());
+    assert!(
+        normalize_rules(&["MATCH,PROXY".to_string(), "DOMAIN,a.com,DIRECT".to_string()]).is_err()
+    );
+    assert!(normalize_rules(&["MATCH,PROXY".to_string(), "MATCH,DIRECT".to_string()]).is_err());
     assert_eq!(
         normalize_rules(&["DOMAIN,a.com,DIRECT".to_string()]).expect("补齐兜底"),
         vec!["DOMAIN,a.com,DIRECT", "MATCH,PROXY"]
     );
     assert_eq!(
         effective_rules(
-            &[
-                "MATCH,PROXY".to_string(),
-                "DOMAIN,a.com,DIRECT".to_string()
-            ],
+            &["MATCH,PROXY".to_string(), "DOMAIN,a.com,DIRECT".to_string()],
             false
         ),
         vec!["DOMAIN,a.com,DIRECT", "MATCH,PROXY"],
@@ -576,9 +637,7 @@ fn detects_geo_rules_nested_in_logical_rules() {
         "正则载荷中的 (GEOSITE, 不应被误判为 GEOSITE 子规则"
     );
     assert!(
-        is_geosite_rule(
-            "AND,((OR,((GEOSITE,cn),(DOMAIN,a.com))),(NETWORK,tcp)),PROXY"
-        ),
+        is_geosite_rule("AND,((OR,((GEOSITE,cn),(DOMAIN,a.com))),(NETWORK,tcp)),PROXY"),
         "嵌套逻辑规则内的 GEOSITE 应被识别"
     );
 }
@@ -611,7 +670,8 @@ fn singbox_port_range_and_node_match_target() {
             "MATCH,A".to_string(),
         ],
     );
-    let config = create_singbox_config(&[singbox_proxy("A")], &singbox).expect("生成 sing-box 配置");
+    let config =
+        create_singbox_config(&[singbox_proxy("A")], &singbox).expect("生成 sing-box 配置");
     let rules = config["route"]["rules"].as_array().expect("路由规则");
     let range = rules
         .iter()

@@ -9,9 +9,9 @@ use crate::config::{
     default_rules, normalize_dns_servers, normalize_rules, public_proxy, validate_port, DnsOptions,
     Proxy, ProxyMode, PublicNode, SkippedNode,
 };
+use crate::core::CoreKind;
 use crate::error::{AppError, AppResult};
 use crate::subscription::SubResult;
-use crate::core::CoreKind;
 
 pub fn now_iso() -> String {
     chrono::Local::now()
@@ -21,6 +21,8 @@ pub fn now_iso() -> String {
 
 pub const REFRESH_MINUTE_OPTIONS: [u32; 3] = [15, 30, 60];
 pub const DEFAULT_REFRESH_MINUTES: u32 = 30;
+pub const DEFAULT_XRAY_CONN_MINUTES: u32 = 5;
+pub const MAX_XRAY_CONN_MINUTES: u32 = 60;
 pub const SETTINGS_VERSION: u32 = 2;
 
 pub fn refresh_period_label(minutes: u32) -> String {
@@ -49,6 +51,7 @@ pub struct Settings {
     pub skipped: Vec<SkippedNode>,
     pub core_type: CoreKind,
     pub refresh_minutes: u32,
+    pub xray_conn_minutes: u32,
     pub mirrors: Vec<String>,
     pub mirror_mode: crate::install::MirrorMode,
 }
@@ -71,6 +74,7 @@ impl Default for Settings {
             skipped: Vec::new(),
             core_type: CoreKind::default(),
             refresh_minutes: DEFAULT_REFRESH_MINUTES,
+            xray_conn_minutes: DEFAULT_XRAY_CONN_MINUTES,
             mirrors: crate::install::default_mirrors(),
             mirror_mode: crate::install::MirrorMode::default(),
         }
@@ -89,6 +93,22 @@ pub struct SubscriptionSummary {
 pub struct Store {
     settings: Settings,
     file_path: PathBuf,
+    warning: Option<String>,
+    saved_digest: std::sync::Mutex<Option<[u8; 32]>>,
+    existed_on_disk: std::sync::atomic::AtomicBool,
+}
+
+fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&Sha256::digest(bytes));
+    digest
+}
+
+pub fn backup_path_for(file_path: &Path) -> PathBuf {
+    let mut name = file_path.as_os_str().to_os_string();
+    name.push(".bak");
+    PathBuf::from(name)
 }
 
 impl Store {
@@ -103,6 +123,9 @@ impl Store {
         let mut store = Self {
             settings: Settings::default(),
             file_path: file_path.clone(),
+            warning: None,
+            saved_digest: std::sync::Mutex::new(None),
+            existed_on_disk: std::sync::atomic::AtomicBool::new(false),
         };
         if file_path != legacy_path
             && !legacy_path.as_os_str().is_empty()
@@ -115,10 +138,17 @@ impl Store {
                 })?;
                 restrict_dir(parent);
             }
-            let _ = fs::copy(&legacy_path, &file_path);
+            let content = fs::read_to_string(&legacy_path)
+                .map_err(|error| AppError::internal(format!("迁移旧设置文件失败：{error}")))?;
+            atomic_write_text(&file_path, &content, true)
+                .map_err(|error| AppError::internal(format!("迁移旧设置文件失败：{}", error.message)))?;
         }
         store.read()?;
         Ok(store)
+    }
+
+    pub fn take_warning(&mut self) -> Option<String> {
+        self.warning.take()
     }
 
     pub fn in_directory(dir: &Path) -> AppResult<Self> {
@@ -130,15 +160,53 @@ impl Store {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.settings = Settings::default();
+                if let Ok(mut digest) = self.saved_digest.lock() {
+                    *digest = None;
+                }
+                self.existed_on_disk
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
         };
-        let parsed: Settings = serde_json::from_str(&content).map_err(|_| {
-            AppError::internal(
-                "本地设置文件已损坏；请备份数据目录中的 settings.json 后重试",
-            )
-        })?;
+        let parsed: Settings = match serde_json::from_str(&content) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let corrupt = self.corrupt_path();
+                let _ = fs::rename(&self.file_path, &corrupt);
+                let backup_path = backup_path_for(&self.file_path);
+                let recovered = fs::read_to_string(&backup_path)
+                    .ok()
+                    .and_then(|body| serde_json::from_str::<Settings>(&body).ok());
+                self.warning = Some(match recovered {
+                    Some(settings) => {
+                        self.settings = settings;
+                        format!(
+                            "本地设置文件已损坏，已隔离为 {} 并从备份恢复：{}",
+                            corrupt.display(),
+                            backup_path.display()
+                        )
+                    }
+                    None => {
+                        self.settings = Settings::default();
+                        format!(
+                            "本地设置文件已损坏，已隔离为 {} 并重置为默认设置",
+                            corrupt.display()
+                        )
+                    }
+                });
+                self.settings.version = SETTINGS_VERSION;
+                if let Ok(mut digest) = self.saved_digest.lock() {
+                    *digest = None;
+                }
+                self.existed_on_disk.store(
+                    self.file_path.is_file(),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                let _ = self.save();
+                return Ok(());
+            }
+        };
         let mut settings = parsed;
         if settings.rules.is_empty() {
             settings.rules = default_rules();
@@ -148,6 +216,9 @@ impl Store {
         }
         if !REFRESH_MINUTE_OPTIONS.contains(&settings.refresh_minutes) {
             settings.refresh_minutes = DEFAULT_REFRESH_MINUTES;
+        }
+        if settings.xray_conn_minutes == 0 || settings.xray_conn_minutes > MAX_XRAY_CONN_MINUTES {
+            settings.xray_conn_minutes = DEFAULT_XRAY_CONN_MINUTES;
         }
         let mut migrated = false;
         if crate::install::is_prior_default_mirrors(&settings.mirrors) {
@@ -184,8 +255,18 @@ impl Store {
             }
             settings.version = SETTINGS_VERSION;
             migrated = true;
+        } else if settings.version > SETTINGS_VERSION {
+            self.warning = Some(format!(
+                "设置文件版本（{}）高于当前程序支持的版本（{}），已按兼容模式读取",
+                settings.version, SETTINGS_VERSION
+            ));
         }
         self.settings = settings;
+        self.existed_on_disk
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut digest) = self.saved_digest.lock() {
+            *digest = Some(digest_bytes(content.as_bytes()));
+        }
         if migrated {
             self.save()?;
         }
@@ -214,7 +295,47 @@ impl Store {
     }
 
     pub fn save(&self) -> AppResult<()> {
-        atomic_write_json(&self.file_path, &self.settings)
+        let _lock = SaveLock::acquire(&self.file_path)?;
+        let existed = self
+            .existed_on_disk
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if !existed && self.file_path.is_file() {
+            return Err(AppError::conflict(
+                "设置文件已被其他进程创建或修改，请先刷新后重试",
+            ));
+        }
+        if existed && self.file_path.is_file() {
+            let disk = fs::read(&self.file_path).unwrap_or_default();
+            let disk_digest = digest_bytes(&disk);
+            let base = self
+                .saved_digest
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(base) = *base {
+                if base != disk_digest {
+                    return Err(AppError::conflict(
+                        "设置文件已被其他进程修改，请先刷新后重试",
+                    ));
+                }
+            }
+            drop(base);
+            let _ = fs::copy(&self.file_path, backup_path_for(&self.file_path));
+        }
+        let body = json_body(&self.settings)?;
+        atomic_write_text(&self.file_path, &body, true)?;
+        self.existed_on_disk
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut digest) = self.saved_digest.lock() {
+            *digest = Some(digest_bytes(body.as_bytes()));
+        }
+        Ok(())
+    }
+
+    fn corrupt_path(&self) -> PathBuf {
+        let stamp = chrono::Local::now().format("%Y%m%d%H%M%S%.3f");
+        let mut name = self.file_path.as_os_str().to_os_string();
+        name.push(format!(".corrupt-{stamp}"));
+        PathBuf::from(name)
     }
 
     pub fn set_subscription(&mut self, url: &str, result: &SubResult) -> AppResult<()> {
@@ -306,11 +427,22 @@ impl Store {
         self.save()
     }
 
+    pub fn set_xray_conn_minutes(&mut self, minutes: u32) -> AppResult<()> {
+        if minutes == 0 || minutes > MAX_XRAY_CONN_MINUTES {
+            return Err(AppError::conflict(format!(
+                "Xray 连接保留时间仅支持 1–{} 分钟",
+                MAX_XRAY_CONN_MINUTES
+            )));
+        }
+        self.settings.xray_conn_minutes = minutes;
+        self.save()
+    }
+
     pub fn set_mirrors(&mut self, mirrors: &[String]) -> AppResult<Vec<String>> {
         let mut normalized: Vec<String> = Vec::new();
         for raw in mirrors {
-            let prefix = crate::install::normalize_mirror_prefix(raw)
-                .map_err(AppError::conflict)?;
+            let prefix =
+                crate::install::normalize_mirror_prefix(raw).map_err(AppError::conflict)?;
             if !normalized.iter().any(|item| item == &prefix) {
                 normalized.push(prefix);
             }
@@ -358,7 +490,9 @@ impl Store {
 }
 
 pub fn lock_store(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
-    store.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -399,17 +533,107 @@ pub fn replace_file(temporary: &Path, target: &Path) -> AppResult<()> {
 }
 
 pub fn atomic_write_text(file_path: &Path, body: &str, private: bool) -> AppResult<()> {
+    use std::io::Write;
     if let Some(parent) = file_path.parent() {
         fs::create_dir_all(parent)?;
         restrict_dir(parent);
     }
     let temporary = temp_path_for(file_path);
-    fs::write(&temporary, body)?;
+    {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temporary)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+    }
     if private {
+        #[cfg(not(windows))]
         restrict_file(&temporary);
     }
     replace_file(&temporary, file_path)?;
+    if private {
+        #[cfg(windows)]
+        restrict_file(file_path);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = file_path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
+}
+
+struct SaveLock {
+    path: PathBuf,
+}
+
+impl SaveLock {
+    fn acquire(target: &Path) -> AppResult<Self> {
+        let mut name = target.as_os_str().to_os_string();
+        name.push(".lock");
+        let path = PathBuf::from(name);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut attempt = 0u32;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = file.write_all(std::process::id().to_string().as_bytes());
+                    let _ = file.sync_all();
+                    drop(file);
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt = attempt.saturating_add(1);
+                    let check_holder = attempt == 1 || attempt % 25 == 0;
+                    let holder = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok());
+                    let stale = match holder {
+                        Some(pid) if pid != std::process::id() && check_holder => {
+                            !crate::system_proxy::process_is_running(pid)
+                        }
+                        Some(pid) if pid != std::process::id() => false,
+                        _ => fs::metadata(&path)
+                            .ok()
+                            .and_then(|meta| meta.modified().ok())
+                            .and_then(|time| time.elapsed().ok())
+                            .is_some_and(|elapsed| {
+                                elapsed > std::time::Duration::from_secs(30)
+                            }),
+                    };
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(AppError::conflict(
+                            "设置文件正被其他 vpn-cc 进程写入，请稍后重试",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        let mine = std::process::id().to_string();
+        let current = fs::read_to_string(&self.path).unwrap_or_default();
+        if current.trim() == mine {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn json_body<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {

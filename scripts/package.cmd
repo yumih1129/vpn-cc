@@ -59,7 +59,7 @@ if not exist build\release\vpn-cc.exe (
 )
 copy /Y build\release\vpn-cc.exe "dist\%NAME%" >nul
 
-if exist dist\vpn.exe del /f dist\vpn.exe
+if /I not "%NAME%"=="vpn.exe" if exist dist\vpn.exe del /f dist\vpn.exe
 
 echo packaged single executable: %cd%\dist\%NAME%
 echo first run initializes empty bin/, config/ and data/ next to the exe

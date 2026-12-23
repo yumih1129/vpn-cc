@@ -7,9 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
 use crate::config::{ProxyMode, PublicNode};
-use crate::core::{
-    Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore,
-};
+use crate::core::{Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore};
 use crate::editor;
 use crate::error::AppResult;
 use crate::paths;
@@ -109,7 +107,10 @@ impl SubscriptionField {
     ];
 
     pub fn index(self) -> usize {
-        Self::ALL.iter().position(|field| *field == self).unwrap_or(0)
+        Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0)
     }
 
     pub fn next(self) -> Self {
@@ -142,7 +143,10 @@ impl CoreField {
     ];
 
     pub fn index(self) -> usize {
-        Self::ALL.iter().position(|field| *field == self).unwrap_or(0)
+        Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0)
     }
 
     pub fn next(self) -> Self {
@@ -344,6 +348,7 @@ pub struct BackgroundResult {
     pub install_done: bool,
     pub install_failed: Option<(InstallTarget, String)>,
     pub update_versions: Option<Vec<(InstallTarget, Option<String>)>>,
+    pub rules_saved: bool,
 }
 
 pub type BackgroundFuture = Pin<Box<dyn Future<Output = BackgroundResult> + Send>>;
@@ -379,6 +384,8 @@ pub struct App {
     pub status_filter: StatusFilter,
     pub sort: SortMode,
     pub conns: Connections,
+    pub conn_selected: usize,
+    pub conn_table: TableState,
     pub logs: VecDeque<LogEntry>,
     pub traffic_down: VecDeque<u64>,
     pub traffic_up: VecDeque<u64>,
@@ -394,6 +401,7 @@ pub struct App {
     pub subscription_editing: bool,
     pub rules_text: String,
     pub rules_editing: bool,
+    rules_pending_save: Option<String>,
     pub rules_cursor: usize,
     pub rules_goal_column: Option<usize>,
     pub rules_scroll: usize,
@@ -447,6 +455,8 @@ impl App {
             status_filter: StatusFilter::All,
             sort: SortMode::Default,
             conns: Connections::default(),
+            conn_selected: 0,
+            conn_table: TableState::default(),
             logs: VecDeque::new(),
             traffic_down: VecDeque::new(),
             traffic_up: VecDeque::new(),
@@ -462,6 +472,7 @@ impl App {
             subscription_editing: false,
             rules_text: String::new(),
             rules_editing: false,
+            rules_pending_save: None,
             rules_cursor: 0,
             rules_goal_column: None,
             rules_scroll: 0,
@@ -506,10 +517,7 @@ impl App {
         self.invalidate_lan();
         self.sync_texts();
         self.logs = if self.core.external_running() {
-            self.core
-                .tail_log_file(MAX_LOG_LINES)
-                .into_iter()
-                .collect()
+            self.core.tail_log_file(MAX_LOG_LINES).into_iter().collect()
         } else {
             self.core.logs().into_iter().collect()
         };
@@ -527,8 +535,7 @@ impl App {
 
     pub fn lan_due(&self) -> bool {
         const TTL: std::time::Duration = std::time::Duration::from_secs(30);
-        self.lan_stale
-            || self.lan_checked_at.map_or(true, |at| at.elapsed() >= TTL)
+        self.lan_stale || self.lan_checked_at.map_or(true, |at| at.elapsed() >= TTL)
     }
 
     pub fn begin_lan(&mut self) {
@@ -544,7 +551,10 @@ impl App {
                 paths::core_dir().join(settings.core_type.file_name()),
             )
         };
-        (port, Some(self.core.resolve_core_path().unwrap_or(fallback)))
+        (
+            port,
+            Some(self.core.resolve_core_path().unwrap_or(fallback)),
+        )
     }
 
     pub fn apply_lan(&mut self, snapshot: crate::lan::LanSnapshot) {
@@ -593,6 +603,23 @@ impl App {
         if let Some(failed) = result.install_failed {
             self.install_failed = Some(failed);
         }
+        if result.rules_saved {
+            let current = self.rules_text.clone();
+            match self.rules_pending_save.take() {
+                Some(snapshot) if snapshot == current => {
+                    self.rules_editing = false;
+                }
+                Some(_) => {
+                    self.push_toast(
+                        ToastLevel::Info,
+                        "规则已保存，但编辑内容在保存期间已修改，未退出编辑".to_string(),
+                    );
+                }
+                None => {
+                    self.rules_editing = false;
+                }
+            }
+        }
         self.refresh_local();
         self.sync_texts();
         if settings_saved {
@@ -628,10 +655,8 @@ impl App {
                     },
                 );
             } else {
-                self.update_state.insert(
-                    target,
-                    UpdateState::UpToDate(current),
-                );
+                self.update_state
+                    .insert(target, UpdateState::UpToDate(current));
             }
         }
         if newer.is_empty() {
@@ -663,6 +688,11 @@ impl App {
 
     pub fn apply_conns(&mut self, conns: Connections) {
         self.conns = conns;
+        if self.conns.connections.is_empty() {
+            self.conn_selected = 0;
+        } else {
+            self.conn_selected = self.conn_selected.min(self.conns.connections.len() - 1);
+        }
     }
 
     pub async fn sync_core(&mut self) {
@@ -813,8 +843,7 @@ impl App {
     }
 
     fn apply_config_env_changes(&mut self) -> bool {
-        let Some((stamp, core_dir, mihomo_path)) =
-            Self::snapshot_env_files(&self.config_env_files)
+        let Some((stamp, core_dir, mihomo_path)) = Self::snapshot_env_files(&self.config_env_files)
         else {
             return false;
         };
@@ -873,9 +902,33 @@ impl App {
                     let store = lock_store(&self.store);
                     store.settings().core_type
                 };
-                let result = lock_store(&self.store).reload();
-                self.store_stamp = Some(stamp);
+                let (result, warning) = {
+                    let mut store = lock_store(&self.store);
+                    let result = store.reload();
+                    let warning = store.take_warning();
+                    (result, warning)
+                };
+                let corrupted = warning
+                    .as_deref()
+                    .is_some_and(|text| text.contains("已损坏"));
+                if corrupted {
+                    self.store_stamp = self.store_file_stamp();
+                } else {
+                    self.store_stamp = Some(stamp);
+                }
                 match result {
+                    Ok(()) if corrupted => {
+                        self.sync_texts();
+                        self.refresh_local();
+                        self.invalidate_lan();
+                        self.reset_core_runtime_state();
+                        self.core_stamp = None;
+                        self.core_probe_at = None;
+                        self.push_toast(
+                            ToastLevel::Error,
+                            format!("设置自动重载失败：{}", warning.unwrap_or_default()),
+                        );
+                    }
                     Ok(()) => {
                         let core_kind_changed = {
                             let store = lock_store(&self.store);
@@ -929,6 +982,23 @@ impl App {
     }
 
     pub fn push_toast(&mut self, level: ToastLevel, message: String) {
+        if level == ToastLevel::Error {
+            let duplicate = self
+                .logs
+                .front()
+                .is_some_and(|entry| entry.level == "error" && entry.message == message);
+            if !duplicate {
+                self.logs.push_front(LogEntry {
+                    timestamp: crate::store::now_iso(),
+                    level: "error".to_string(),
+                    message: message.clone(),
+                    chain: None,
+                });
+                while self.logs.len() > MAX_LOG_LINES {
+                    self.logs.pop_back();
+                }
+            }
+        }
         self.toast = Some(Toast {
             message,
             level,
@@ -977,7 +1047,8 @@ impl App {
             .filter(|(_, node)| {
                 let matches_search = needle.is_empty()
                     || node.name.to_lowercase().contains(&needle)
-                    || node.server.to_lowercase().contains(&needle);
+                    || node.server.to_lowercase().contains(&needle)
+                    || node.kind.to_lowercase().contains(&needle);
                 let matches_protocol =
                     self.protocol_filter == "all" || node.kind == self.protocol_filter;
                 matches_search && matches_protocol && self.status_filter.matches(node.alive)
@@ -1108,6 +1179,11 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            return vec![AppCommand::Quit];
+        }
         if let Some(action) = self.confirm {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -1162,11 +1238,34 @@ impl App {
             _ => {}
         }
         match self.view {
-            View::Overview | View::Connections => Vec::new(),
+            View::Overview => Vec::new(),
+            View::Connections => self.handle_connections_key(key),
             View::Nodes => self.handle_nodes_key(key),
             View::Subscription => self.handle_subscription_key(key),
             View::Core => self.handle_core_key(key),
         }
+    }
+
+    fn handle_connections_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        let len = self.conns.connections.len();
+        if len == 0 {
+            self.conn_selected = 0;
+            return Vec::new();
+        }
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.conn_selected = (self.conn_selected + 1).min(len - 1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.conn_selected = self.conn_selected.saturating_sub(1);
+            }
+            KeyCode::Home => self.conn_selected = 0,
+            KeyCode::End => self.conn_selected = len - 1,
+            KeyCode::PageDown => self.conn_selected = (self.conn_selected + 10).min(len - 1),
+            KeyCode::PageUp => self.conn_selected = self.conn_selected.saturating_sub(10),
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn handle_subscription_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
@@ -1213,7 +1312,7 @@ impl App {
                         .collect();
                     match crate::config::normalize_rules(&rules) {
                         Ok(_) => {
-                            self.rules_editing = false;
+                            self.rules_pending_save = Some(self.rules_text.clone());
                             return vec![AppCommand::SaveRules(rules)];
                         }
                         Err(error) => {
@@ -1245,6 +1344,7 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.rules_editing = false;
+                self.rules_pending_save = None;
                 self.rules_text = self.saved_rules_text();
                 self.rules_cursor = editor::char_len(&self.rules_text);
                 self.rules_goal_column = None;
@@ -1592,7 +1692,10 @@ impl App {
                             self.cdn_selected = index.min(rows.saturating_sub(1));
                             self.push_toast(
                                 ToastLevel::Success,
-                                format!("已删除 CDN 镜像：{}", crate::install::mirror_label(&removed)),
+                                format!(
+                                    "已删除 CDN 镜像：{}",
+                                    crate::install::mirror_label(&removed)
+                                ),
                             );
                         }
                         Err(message) => self.push_toast(ToastLevel::Error, message),
@@ -1645,18 +1748,13 @@ impl App {
                         Some(UpdateState::UpToDate(_)) => {
                             format!("{} 已安装且为最新版本，无需重新下载", target.label())
                         }
-                        Some(UpdateState::NoVersion) => format!(
-                            "{} 已安装（无版本号）；按 u 可重新下载",
-                            target.label()
-                        ),
-                        _ if target == InstallTarget::Geo => format!(
-                            "{} 已安装（无版本号）；按 u 可重新下载",
-                            target.label()
-                        ),
-                        _ => format!(
-                            "{} 已安装，无需重新下载；按 u 检查新版本",
-                            target.label()
-                        ),
+                        Some(UpdateState::NoVersion) => {
+                            format!("{} 已安装（无版本号）；按 u 可重新下载", target.label())
+                        }
+                        _ if target == InstallTarget::Geo => {
+                            format!("{} 已安装（无版本号）；按 u 可重新下载", target.label())
+                        }
+                        _ => format!("{} 已安装，无需重新下载；按 u 检查新版本", target.label()),
                     };
                     self.push_toast(ToastLevel::Info, hint);
                     return Vec::new();
@@ -1689,7 +1787,10 @@ impl App {
                     return Vec::new();
                 }
                 if self.update_state.is_empty()
-                    || self.update_state.values().any(|state| *state == UpdateState::Checking)
+                    || self
+                        .update_state
+                        .values()
+                        .any(|state| *state == UpdateState::Checking)
                 {
                     return vec![AppCommand::CheckUpdates];
                 }
@@ -1697,10 +1798,7 @@ impl App {
                     Some(UpdateState::Newer { current, latest }) => {
                         self.push_toast(
                             ToastLevel::Info,
-                            format!(
-                                "正在更新 {}：{current} → {latest}",
-                                target.label()
-                            ),
+                            format!("正在更新 {}：{current} → {latest}", target.label()),
                         );
                         return vec![AppCommand::InstallCore(target)];
                     }
@@ -1718,10 +1816,9 @@ impl App {
                     Some(UpdateState::Unavailable(message)) => {
                         self.push_toast(ToastLevel::Error, message)
                     }
-                    Some(UpdateState::Checking) => self.push_toast(
-                        ToastLevel::Info,
-                        "正在检查最新版本，请稍候…".to_string(),
-                    ),
+                    Some(UpdateState::Checking) => {
+                        self.push_toast(ToastLevel::Info, "正在检查最新版本，请稍候…".to_string())
+                    }
                     None => self.push_toast(
                         ToastLevel::Info,
                         format!("{} 未安装，按 Enter 下载", target.label()),
@@ -1770,9 +1867,7 @@ impl App {
         };
         let result = {
             let mut store = lock_store(&self.store);
-            store
-                .set_mirror_mode(next)
-                .map_err(|error| error.message)
+            store.set_mirror_mode(next).map_err(|error| error.message)
         };
         match result {
             Ok(()) => {
@@ -1807,8 +1902,8 @@ impl App {
                 match result {
                     Ok(saved) => {
                         self.sync_store_stamp();
-                        let normalized =
-                            crate::install::normalize_mirror_prefix(&edit.input).unwrap_or_default();
+                        let normalized = crate::install::normalize_mirror_prefix(&edit.input)
+                            .unwrap_or_default();
                         let saved_index = saved
                             .iter()
                             .position(|prefix| prefix == &normalized)
@@ -1918,7 +2013,8 @@ impl App {
             KeyCode::Enter => {
                 self.port_editing = false;
                 let raw = self.port_input.trim().to_string();
-                match crate::config::validate_port(raw.parse::<u32>().unwrap_or(0), "监听端口") {
+                match crate::config::validate_port(raw.parse::<u32>().unwrap_or(0), "监听端口")
+                {
                     Ok(port) => return vec![AppCommand::SetProxyPort(port)],
                     Err(error) => self.push_toast(ToastLevel::Error, error.message),
                 }
@@ -1976,7 +2072,9 @@ impl App {
             }
             AppCommand::SelectNode(name) => {
                 self.push_toast(ToastLevel::Info, format!("正在切换节点：{name}"));
-                return Ok(CommandOutcome::Background(background_select_node(core, name)));
+                return Ok(CommandOutcome::Background(background_select_node(
+                    core, name,
+                )));
             }
             AppCommand::TestNode(name) => {
                 self.push_toast(ToastLevel::Info, format!("正在测速：{name}"));
@@ -1989,7 +2087,9 @@ impl App {
             AppCommand::ImportSubscription(url) => {
                 self.push_toast(ToastLevel::Info, "正在抓取订阅…".to_string());
                 let store = self.store.clone();
-                return Ok(CommandOutcome::Background(background_import(core, store, url)));
+                return Ok(CommandOutcome::Background(background_import(
+                    core, store, url,
+                )));
             }
             AppCommand::RefreshSubscription(url) => {
                 self.push_toast(ToastLevel::Info, "正在刷新订阅…".to_string());
@@ -2000,7 +2100,9 @@ impl App {
             }
             AppCommand::SetMode(mode) => {
                 let store = self.store.clone();
-                return Ok(CommandOutcome::Background(background_set_mode(core, mode, store)));
+                return Ok(CommandOutcome::Background(background_set_mode(
+                    core, mode, store,
+                )));
             }
             AppCommand::SetRefreshMinutes(minutes) => {
                 let result = {
@@ -2021,7 +2123,9 @@ impl App {
                 }
             }
             AppCommand::SaveRules(rules) => {
-                return Ok(CommandOutcome::Background(background_save_rules(core, rules)));
+                return Ok(CommandOutcome::Background(background_save_rules(
+                    core, rules,
+                )));
             }
             AppCommand::ResetRules => {
                 return Ok(CommandOutcome::Background(background_reset_rules(core)));
@@ -2140,7 +2244,9 @@ impl App {
                 self.mirror_probe
                     .insert(String::new(), MirrorProbeState::Probing);
                 self.push_toast(ToastLevel::Info, "正在探测 CDN 镜像延迟…".to_string());
-                return Ok(CommandOutcome::Background(background_probe_mirrors(mirrors)));
+                return Ok(CommandOutcome::Background(background_probe_mirrors(
+                    mirrors,
+                )));
             }
             AppCommand::SetCoreDir(value) => match paths::save_core_dir(&value) {
                 Ok(()) => {
@@ -2194,6 +2300,7 @@ fn background_result(
         install_done: false,
         install_failed: None,
         update_versions: None,
+        rules_saved: false,
     }
 }
 
@@ -2229,7 +2336,8 @@ pub fn background_bootstrap(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> 
         } else {
             let ready = {
                 let guard = lock_store(&store);
-                !guard.settings().subscription_url.is_empty() && !guard.settings().proxies.is_empty()
+                !guard.settings().subscription_url.is_empty()
+                    && !guard.settings().proxies.is_empty()
             };
             let can_start =
                 core.status().state == CoreState::Stopped && core.resolve_core_path().is_ok();
@@ -2254,6 +2362,7 @@ pub fn background_probe_version(core: Arc<MihomoCore>) -> BackgroundFuture {
             install_done: false,
             install_failed: None,
             update_versions: None,
+            rules_saved: false,
         }
     })
 }
@@ -2271,6 +2380,7 @@ pub fn background_detect_platform() -> BackgroundFuture {
             install_done: false,
             install_failed: None,
             update_versions: None,
+            rules_saved: false,
         }
     })
 }
@@ -2288,6 +2398,7 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
             install_done: false,
             install_failed: None,
             update_versions: None,
+            rules_saved: false,
         }
     })
 }
@@ -2302,9 +2413,7 @@ pub fn background_check_updates() -> BackgroundFuture {
                         .into_iter()
                         .find(|path| path.is_file());
                     let version = match executable {
-                        Some(executable) => {
-                            crate::core::probe_version(kind, &executable).await
-                        }
+                        Some(executable) => crate::core::probe_version(kind, &executable).await,
                         None => None,
                     };
                     versions.push((target, version));
@@ -2323,6 +2432,7 @@ pub fn background_check_updates() -> BackgroundFuture {
             install_done: false,
             install_failed: None,
             update_versions: Some(versions),
+            rules_saved: false,
         }
     })
 }
@@ -2403,11 +2513,9 @@ fn background_refresh() -> BackgroundFuture {
 fn background_select_node(core: Arc<MihomoCore>, name: String) -> BackgroundFuture {
     Box::pin(async move {
         match core.select_node(&name, true).await {
-            Ok(()) => background_result_saved(
-                ToastLevel::Success,
-                format!("已切换节点：{name}"),
-                true,
-            ),
+            Ok(()) => {
+                background_result_saved(ToastLevel::Success, format!("已切换节点：{name}"), true)
+            }
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
     })
@@ -2473,11 +2581,15 @@ fn background_set_mode(
 fn background_save_rules(core: Arc<MihomoCore>, rules: Vec<String>) -> BackgroundFuture {
     Box::pin(async move {
         match core.set_rules(&rules).await {
-            Ok(saved) => background_result_saved(
-                ToastLevel::Success,
-                format!("分流规则已保存，共 {} 条", saved.len()),
-                false,
-            ),
+            Ok(saved) => {
+                let mut result = background_result_saved(
+                    ToastLevel::Success,
+                    format!("分流规则已保存，共 {} 条", saved.len()),
+                    true,
+                );
+                result.rules_saved = true;
+                result
+            }
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
     })
@@ -2486,11 +2598,15 @@ fn background_save_rules(core: Arc<MihomoCore>, rules: Vec<String>) -> Backgroun
 fn background_reset_rules(core: Arc<MihomoCore>) -> BackgroundFuture {
     Box::pin(async move {
         match core.reset_rules().await {
-            Ok(saved) => background_result_saved(
-                ToastLevel::Success,
-                format!("分流规则已重置为默认，共 {} 条", saved.len()),
-                false,
-            ),
+            Ok(saved) => {
+                let mut result = background_result_saved(
+                    ToastLevel::Success,
+                    format!("分流规则已重置为默认，共 {} 条", saved.len()),
+                    true,
+                );
+                result.rules_saved = true;
+                result
+            }
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
     })
@@ -2604,8 +2720,7 @@ mod tests {
         std::fs::write(&high, "CORE_DIR=/high\nMIHOMO_PATH=/hm\n").expect("写入高优先级环境文件");
         std::fs::write(&low, "CORE_DIR=/low\n").expect("写入低优先级环境文件");
         let files = vec![high.clone(), low.clone()];
-        let (stamp, core_dir, mihomo_path) =
-            App::snapshot_env_files(&files).expect("读取环境文件");
+        let (stamp, core_dir, mihomo_path) = App::snapshot_env_files(&files).expect("读取环境文件");
         assert_eq!(core_dir.as_deref(), Some("/high"));
         assert_eq!(mihomo_path.as_deref(), Some("/hm"));
 

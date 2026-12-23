@@ -32,10 +32,10 @@ pub enum SingBoxSchema {
 impl SingBoxSchema {
     pub fn from_version(version: Option<&str>) -> AppResult<Self> {
         let Some(raw) = version.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(Self::V14);
+            return Ok(Self::V12);
         };
         let Some((major, minor)) = parse_major_minor(raw) else {
-            return Ok(Self::V14);
+            return Ok(Self::V12);
         };
         match (major, minor) {
             (major, minor) if (major, minor) >= (1, 14) => Ok(Self::V14),
@@ -50,8 +50,16 @@ impl SingBoxSchema {
 fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
     let text = raw.trim_start_matches(|ch: char| !ch.is_ascii_digit());
     let mut parts = text.split('.');
-    let major = parts.next()?.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>();
-    let minor = parts.next()?.chars().take_while(|ch| ch.is_ascii_digit()).collect::<String>();
+    let major = parts
+        .next()?
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>();
+    let minor = parts
+        .next()?
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>();
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
@@ -88,6 +96,12 @@ fn opt_bool(proxy: &Proxy, key: &str) -> bool {
         .get(key)
         .and_then(|value| value.as_bool())
         .unwrap_or(false)
+}
+
+fn parse_mbps(raw: &str) -> Option<u64> {
+    raw.split(|ch: char| !ch.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|part| part.parse::<u64>().ok())
 }
 
 fn ws_opts(proxy: &Proxy) -> (String, Option<String>) {
@@ -281,6 +295,52 @@ fn build_outbound(proxy: &Proxy) -> Option<Value> {
             out.insert("type".to_string(), json!("trojan"));
             out.insert("password".to_string(), json!(opt_str(proxy, "password")?));
         }
+        "hysteria2" | "hy2" => {
+            out.insert("type".to_string(), json!("hysteria2"));
+            out.insert(
+                "password".to_string(),
+                json!(opt_str(proxy, "password").unwrap_or_default()),
+            );
+            if let Some(obfs) = opt_str(proxy, "obfs") {
+                let mut block = Map::new();
+                block.insert("type".to_string(), json!(obfs));
+                if let Some(password) = opt_str(proxy, "obfs-password") {
+                    block.insert("password".to_string(), json!(password));
+                }
+                out.insert("obfs".to_string(), Value::Object(block));
+            }
+            if let Some(up) = opt_str(proxy, "up").and_then(|value| parse_mbps(&value)) {
+                out.insert("up_mbps".to_string(), json!(up));
+            }
+            if let Some(down) = opt_str(proxy, "down").and_then(|value| parse_mbps(&value)) {
+                out.insert("down_mbps".to_string(), json!(down));
+            }
+            if let Some(ports) = opt_str(proxy, "ports") {
+                let ranges: Vec<String> = ports
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|token| !token.is_empty())
+                    .map(|token| {
+                        if let Some((start, end)) = token.split_once('-') {
+                            format!("{}:{}", start.trim(), end.trim())
+                        } else {
+                            token.to_string()
+                        }
+                    })
+                    .collect();
+                if !ranges.is_empty() {
+                    out.insert("server_ports".to_string(), json!(ranges));
+                }
+            }
+            if let Some(interval) = opt_str(proxy, "hop-interval").filter(|value| !value.is_empty()) {
+                let normalized = if interval.ends_with('s') {
+                    interval
+                } else {
+                    format!("{interval}s")
+                };
+                out.insert("hop_interval".to_string(), json!(normalized));
+            }
+        }
         "socks5" | "socks" => {
             out.insert("type".to_string(), json!("socks"));
             out.insert("version".to_string(), json!("5"));
@@ -319,8 +379,10 @@ const GEOIP_RULE_SET_BASE: &str = "https://fastly.jsdelivr.net/gh/SagerNet/sing-
 fn rule_set_file(prefix: &str, name: &str) -> (String, String) {
     let lower = name.trim().to_ascii_lowercase();
     let mapped = match lower.strip_suffix("-cn") {
-        Some(base) if !base.is_empty() => format!("{base}@cn"),
-        _ => lower,
+        Some(base) if !base.is_empty() && !base.contains('!') && !base.contains('@') => {
+            format!("{base}@cn")
+        }
+        _ => lower.clone(),
     };
     let file = format!("{prefix}-{mapped}.srs");
     let base = if prefix == "geosite" {
@@ -328,7 +390,10 @@ fn rule_set_file(prefix: &str, name: &str) -> (String, String) {
     } else {
         GEOIP_RULE_SET_BASE
     };
-    (file.trim_end_matches(".srs").to_string(), format!("{base}/{file}"))
+    (
+        file.trim_end_matches(".srs").to_string(),
+        format!("{base}/{file}"),
+    )
 }
 
 enum RulePolicy {
@@ -374,6 +439,34 @@ fn push_rule_set(
 
 fn port_match(payload: &str) -> Value {
     let text = payload.trim();
+    if text.contains(',') {
+        let mut ports: Vec<u16> = Vec::new();
+        let mut ranges: Vec<String> = Vec::new();
+        for token in text
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            if let Some((start, end)) = token.split_once('-') {
+                ranges.push(format!("{}:{}", start.trim(), end.trim()));
+            } else if token.contains(':') {
+                ranges.push(token.to_string());
+            } else if let Ok(port) = token.parse::<u16>() {
+                ports.push(port);
+            }
+        }
+        if ranges.is_empty() && !ports.is_empty() {
+            return json!({ "port": ports });
+        }
+        if !ports.is_empty() {
+            for port in ports {
+                ranges.push(format!("{port}:{port}"));
+            }
+        }
+        if !ranges.is_empty() {
+            return json!({ "port_range": ranges });
+        }
+    }
     if let Some((start, end)) = text.split_once('-') {
         let range = format!("{}:{}", start.trim(), end.trim());
         return json!({ "port_range": [range] });
@@ -424,8 +517,16 @@ fn build_route(
         if parts.len() < 3 {
             continue;
         }
-        let payload = parts[1].as_str();
-        let Some(policy) = target_policy(&parts[2], node_tags) else {
+        let (payload_owned, policy_raw) = if kind == "DST-PORT" && parts.len() > 3 {
+            (
+                parts[1..parts.len() - 1].join(","),
+                parts[parts.len() - 1].as_str(),
+            )
+        } else {
+            (parts[1].clone(), parts[2].as_str())
+        };
+        let payload = payload_owned.as_str();
+        let Some(policy) = target_policy(policy_raw, node_tags) else {
             continue;
         };
         let mut rule = match kind.as_str() {
@@ -541,7 +642,10 @@ fn build_dns(dns: &DnsOptions, rule_set_tags: &[String], schema: SingBoxSchema) 
             }));
         }
         if let Some(tag) = domestic_tags.first() {
-            if rule_set_tags.iter().any(|existing| existing == "geosite-cn") {
+            if rule_set_tags
+                .iter()
+                .any(|existing| existing == "geosite-cn")
+            {
                 rules.push(json!({
                     "rule_set": ["geosite-cn"],
                     "action": "route",

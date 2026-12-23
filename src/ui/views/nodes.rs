@@ -9,13 +9,31 @@ use crate::ui::cursor;
 use crate::ui::layout::display_width;
 use crate::ui::widgets::{self, table};
 
-const FILTERS_WIDTH: usize = 19 + 15 + 14 + 12 + 3;
+const TABLE_WIDTHS: [Constraint; 6] = [
+    Constraint::Percentage(31),
+    Constraint::Percentage(8),
+    Constraint::Percentage(29),
+    Constraint::Percentage(12),
+    Constraint::Percentage(10),
+    Constraint::Percentage(10),
+];
+const OTHER_FILTERS_WIDTH: usize = 15 + 14 + 12 + 3;
+
+fn node_column_width(area_width: u16, has_selection: bool) -> u16 {
+    let table_inner = area_width.saturating_sub(2);
+    let selection_width = if has_selection { 1 } else { 0 };
+    let columns_area = table_inner.saturating_sub(selection_width);
+    let widths = Layout::horizontal(TABLE_WIDTHS)
+        .spacing(1)
+        .split(Rect::new(0, 0, columns_area, 1));
+    widths[0].width
+}
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme;
     let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).split(area);
     let filtered = app.filtered_nodes();
-    condition_box(frame, chunks[0], app, filtered.len());
+    condition_box(frame, chunks[0], app, !filtered.is_empty());
 
     let rows: Vec<Row> = filtered
         .iter()
@@ -59,31 +77,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(31),
-            Constraint::Percentage(8),
-            Constraint::Percentage(29),
-            Constraint::Percentage(12),
-            Constraint::Percentage(10),
-            Constraint::Percentage(10),
-        ],
-    )
-    .header(table::header(&["节点", "协议", "服务器", "传输 / TLS", "延迟", "状态"]))
-    .block(
-        Block::bordered()
-            .title(" 节点列表 ")
-            .border_style(Style::default().fg(theme.border))
-            .style(Style::default().bg(theme.surface)),
-    )
-    .row_highlight_style(
-        Style::default()
-            .bg(theme.highlight_bg)
-            .fg(theme.fg)
-            .add_modifier(Modifier::BOLD),
-    )
-    .highlight_symbol("›");
+    let table = Table::new(rows, TABLE_WIDTHS)
+        .header(table::header(&["节点", "协议", "服务器", "传输 / TLS", "延迟", "状态"]))
+        .block(
+            Block::bordered()
+                .title(" 节点列表 ")
+                .border_style(Style::default().fg(theme.border))
+                .style(Style::default().bg(theme.surface)),
+        )
+        .row_highlight_style(
+            Style::default()
+                .bg(theme.highlight_bg)
+                .fg(theme.fg)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("›");
 
     let selected = if filtered.is_empty() {
         None
@@ -94,7 +102,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_stateful_widget(table, chunks[1], &mut app.node_table);
 }
 
-fn condition_box(frame: &mut Frame, area: Rect, app: &App, _shown: usize) {
+fn condition_box(frame: &mut Frame, area: Rect, app: &App, has_selection: bool) {
     let theme = app.theme;
     let block = Block::bordered()
         .title(" 搜索条件 ")
@@ -114,7 +122,9 @@ fn condition_box(frame: &mut Frame, area: Rect, app: &App, _shown: usize) {
     let total = app.nodes.len();
     let detail = format!("可用 {alive} 个 · 共 {total} 个");
     let compact = format!("{alive} / {total}");
-    let detail_visible = inner.width as usize >= FILTERS_WIDTH + 1 + display_width(&detail);
+    let node_width = node_column_width(area.width, has_selection);
+    let filters_width = node_width as usize + OTHER_FILTERS_WIDTH;
+    let detail_visible = inner.width as usize >= filters_width + 1 + display_width(&detail);
     let right_width = if detail_visible {
         display_width(&detail)
     } else {
@@ -127,7 +137,7 @@ fn condition_box(frame: &mut Frame, area: Rect, app: &App, _shown: usize) {
     .spacing(1)
     .split(inner);
     let columns = Layout::horizontal([
-        Constraint::Length(19),
+        Constraint::Length(node_width),
         Constraint::Length(15),
         Constraint::Length(14),
         Constraint::Length(12),

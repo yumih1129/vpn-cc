@@ -65,16 +65,23 @@ fn add_transport(proxy: &mut Proxy, params: &Params, host: &str) -> AppResult<()
         .unwrap_or("tcp")
         .to_ascii_lowercase();
     if !TRANSPORTS.contains(&network.as_str()) {
-        return Err(AppError::bad_request(format!("不支持的传输方式：{network}")));
+        return Err(AppError::bad_request(format!(
+            "不支持的传输方式：{network}"
+        )));
     }
     if network != "tcp" {
-        proxy.options.insert("network".to_string(), json_text(network.clone()));
+        proxy
+            .options
+            .insert("network".to_string(), json_text(network.clone()));
     }
     let transport_path = params
         .get("path")
         .filter(|value| !value.is_empty())
         .or_else(|| params.get("serviceName"));
-    let transport_host = params.get("host").filter(|value| !value.is_empty()).unwrap_or(host);
+    let transport_host = params
+        .get("host")
+        .filter(|value| !value.is_empty())
+        .unwrap_or(host);
     if network == "ws" {
         let mut opts = serde_json::Map::new();
         if let Some(path) = transport_path {
@@ -159,15 +166,13 @@ fn add_tls(proxy: &mut Proxy, params: &Params, security: &str) {
         .get("allowInsecure")
         .map(boolean_param)
         .unwrap_or(false)
-        || params
-            .get("insecure")
-            .map(boolean_param)
-            .unwrap_or(false)
+        || params.get("insecure").map(boolean_param).unwrap_or(false)
         || params.get("allow_insecure") == Some("1");
     if insecure {
-        proxy
-            .options
-            .insert("skip-cert-verify".to_string(), serde_json::Value::Bool(true));
+        proxy.options.insert(
+            "skip-cert-verify".to_string(),
+            serde_json::Value::Bool(true),
+        );
     }
     if let Some(fingerprint) = params
         .get("fp")
@@ -199,9 +204,10 @@ fn add_tls(proxy: &mut Proxy, params: &Params, security: &str) {
         if let Some(short_id) = params.get("sid").filter(|value| !value.is_empty()) {
             reality.insert("short-id".to_string(), json_text(short_id));
         }
-        proxy
-            .options
-            .insert("reality-opts".to_string(), serde_json::Value::Object(reality));
+        proxy.options.insert(
+            "reality-opts".to_string(),
+            serde_json::Value::Object(reality),
+        );
     }
 }
 
@@ -238,7 +244,10 @@ fn parse_ss(line: &str) -> AppResult<Proxy> {
     }
     let url = Url::parse(&normalized).map_err(|_| AppError::bad_request("SS 节点链接无效"))?;
     let username = super::decode_percent(url.username());
-    let password = url.password().map(super::decode_percent).unwrap_or_default();
+    let password = url
+        .password()
+        .map(super::decode_percent)
+        .unwrap_or_default();
     let mut credentials = format!("{username}:{password}");
     if password.is_empty() {
         if let Some(decoded) = decode_base64(&username) {
@@ -347,7 +356,8 @@ fn json_port(value: &serde_json::Value) -> u16 {
 }
 
 fn parse_vmess(line: &str) -> AppResult<Proxy> {
-    let payload = line.get(8..).unwrap_or("");
+    let raw = line.get(8..).unwrap_or("");
+    let payload = raw.split('#').next().unwrap_or(raw);
     let decoded = decode_base64(payload)
         .ok_or_else(|| AppError::bad_request("VMess 节点不是有效的 Base64 JSON"))?;
     let value: serde_json::Value = serde_json::from_str(&decoded)
@@ -482,9 +492,17 @@ fn parse_hysteria2(line: &str) -> AppResult<Proxy> {
         }
         _ => line.to_string(),
     };
-    let url = Url::parse(&normalized).map_err(|_| AppError::bad_request("Hysteria2 节点链接无效"))?;
+    let url =
+        Url::parse(&normalized).map_err(|_| AppError::bad_request("Hysteria2 节点链接无效"))?;
     let params = Params::from_url(&url);
-    let password = super::decode_percent(url.username());
+    let mut password = super::decode_percent(url.username());
+    if password.is_empty() {
+        password = params
+            .get("auth")
+            .or_else(|| params.get("auth_str"))
+            .unwrap_or("")
+            .to_string();
+    }
     if password.is_empty() {
         return Err(AppError::bad_request("Hysteria2 节点缺少认证信息"));
     }
@@ -496,12 +514,18 @@ fn parse_hysteria2(line: &str) -> AppResult<Proxy> {
         options.insert("servername".to_string(), json_text(sni));
     }
     if params.get("insecure").map(boolean_param).unwrap_or(false) {
-        options.insert("skip-cert-verify".to_string(), serde_json::Value::Bool(true));
+        options.insert(
+            "skip-cert-verify".to_string(),
+            serde_json::Value::Bool(true),
+        );
     }
     if let Some(obfs) = params.get("obfs").filter(|value| !value.is_empty()) {
         options.insert("obfs".to_string(), json_text(obfs));
     }
-    if let Some(obfs_password) = params.get("obfs-password").filter(|value| !value.is_empty()) {
+    if let Some(obfs_password) = params
+        .get("obfs-password")
+        .filter(|value| !value.is_empty())
+    {
         options.insert("obfs-password".to_string(), json_text(obfs_password));
     }
     if let Some(up) = params.get("up").filter(|value| !value.is_empty()) {
@@ -509,6 +533,13 @@ fn parse_hysteria2(line: &str) -> AppResult<Proxy> {
     }
     if let Some(down) = params.get("down").filter(|value| !value.is_empty()) {
         options.insert("down".to_string(), json_text(down));
+    }
+    if let Some(ports) = params
+        .get("mport")
+        .or_else(|| params.get("ports"))
+        .filter(|value| !value.is_empty())
+    {
+        options.insert("ports".to_string(), json_text(ports));
     }
     normalize_common(Proxy {
         name: name_from_url(&url, format!("{host}:{port}")),
@@ -525,8 +556,8 @@ mod tests {
 
     fn vmess_link(payload: serde_json::Value) -> String {
         use base64::Engine;
-        let encoded = base64::engine::general_purpose::STANDARD
-            .encode(payload.to_string().as_bytes());
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(payload.to_string().as_bytes());
         format!("vmess://{encoded}")
     }
 
@@ -574,7 +605,10 @@ mod tests {
         let link = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&net=httpupgrade&host=cdn.example.com&path=%2Fws#n";
         let proxy = parse_share_link(link).expect("解析 httpupgrade 节点");
         assert_eq!(proxy.network(), "httpupgrade");
-        let opts = proxy.options.get("http-upgrade-opts").expect("http-upgrade-opts");
+        let opts = proxy
+            .options
+            .get("http-upgrade-opts")
+            .expect("http-upgrade-opts");
         assert_eq!(opts["path"], "/ws");
         assert_eq!(opts["headers"]["Host"], "cdn.example.com");
     }

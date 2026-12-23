@@ -49,8 +49,7 @@ fn view_panel(frame: &mut Frame, area: Rect, app: &mut App) {
     let hint_width = display_width(&hint);
     let columns = (inner.width as usize).max(1);
     let hint_rows = hint_width.div_ceil(columns).clamp(1, 3) as u16;
-    let rows =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(hint_rows)]).split(inner);
+    let rows = Layout::vertical([Constraint::Min(3), Constraint::Length(hint_rows)]).split(inner);
     match app.view {
         View::Overview => views::overview::render(frame, rows[0], app),
         View::Nodes => views::nodes::render(frame, rows[0], app),
@@ -124,9 +123,25 @@ fn sidebar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 pub(crate) fn display_width(text: &str) -> usize {
-    text.chars()
-        .map(|ch| if is_wide_char(ch) { 2 } else { 1 })
-        .sum()
+    text.chars().map(char_width).sum()
+}
+
+pub(crate) fn char_width(ch: char) -> usize {
+    if is_zero_width_char(ch) {
+        0
+    } else if is_wide_char(ch) {
+        2
+    } else {
+        1
+    }
+}
+
+pub(crate) fn is_zero_width_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200B..=0x200F | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F | 0xFEFF
+    )
 }
 
 pub(crate) fn is_wide_char(ch: char) -> bool {
@@ -143,6 +158,8 @@ pub(crate) fn is_wide_char(ch: char) -> bool {
             | 0xFE30..=0xFE4F
             | 0xFF00..=0xFF60
             | 0xFFE0..=0xFFE6
+            | 0x1F200..=0x1F2FF
+            | 0x1F300..=0x1FAFF
             | 0x20000..=0x3FFFD
     )
 }
@@ -170,9 +187,7 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(" 代理模式：", Style::default().fg(theme.muted)),
             Span::styled(
                 status.proxy_mode.label(),
-                Style::default()
-                    .fg(mode_color)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
@@ -186,10 +201,7 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
         ]),
         Line::from(vec![
             Span::styled(" 本地代理：", Style::default().fg(theme.muted)),
-            Span::styled(
-                status.proxy_address.clone(),
-                Style::default().fg(theme.fg),
-            ),
+            Span::styled(status.proxy_address.clone(), Style::default().fg(theme.fg)),
         ]),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
@@ -204,9 +216,7 @@ fn view_hint(app: &App) -> &'static str {
             crate::app::CoreField::Download => {
                 return "↑↓ 选择 Enter 下载 u 检查/更新 Esc 取消下载"
             }
-            crate::app::CoreField::Lan => {
-                return "←→/Enter 切换局域共享 r 刷新状态"
-            }
+            crate::app::CoreField::Lan => return "←→/Enter 切换局域共享 r 刷新状态",
             _ => {}
         }
     }

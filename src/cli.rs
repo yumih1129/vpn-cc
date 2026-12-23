@@ -120,6 +120,11 @@ pub enum ConfigCommand {
         /// 分钟数；省略时为查看
         value: Option<u32>,
     },
+    /// 查看或设置 Xray 连接保留时间：1–60（分钟）
+    XrayConnMinutes {
+        /// 分钟数；省略时为查看
+        value: Option<u32>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -433,9 +438,6 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
                         Err(message) => eprintln!("[daemon] 重新读取设置失败：{message}"),
                     }
                 }
-                if core.status().state == CoreState::Stopped {
-                    return;
-                }
             }
         }
     }
@@ -594,6 +596,7 @@ fn config_summary(store: &Arc<Mutex<Store>>) -> Value {
             "port": settings.mixed_port,
             "address": format!("127.0.0.1:{}", settings.mixed_port),
             "refreshMinutes": settings.refresh_minutes,
+            "xrayConnMinutes": settings.xray_conn_minutes,
         },
         "cdn": {
             "mode": settings.mirror_mode.code(),
@@ -657,6 +660,9 @@ pub async fn run(cli: Cli) -> AppResult<()> {
         Some(&root),
         Some(&paths::data_directory()),
     )?));
+    if let Some(warning) = lock_store(&store).take_warning() {
+        eprintln!("[vpn-cc] {warning}");
+    }
     if let Some(port) = cli.port {
         lock_store(&store).set_mixed_port(port)?;
     }
@@ -788,10 +794,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     .unwrap_or_else(|| "—".to_string())
             );
             let run_mode_text = match &daemon {
-                Some(info) => format!(
-                    "后台守护（PID {}，日志文件 {}）",
-                    info.pid, info.log_path
-                ),
+                Some(info) => format!("后台守护（PID {}，日志文件 {}）", info.pid, info.log_path),
                 None if status.running => "前台运行".to_string(),
                 None => "未运行".to_string(),
             };
@@ -864,6 +867,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     "active": connections.connections.len(),
                     "downloadTotal": connections.download_total,
                     "uploadTotal": connections.upload_total,
+                    "bytesKnown": connections.bytes_known,
                     "connections": connections
                         .connections
                         .iter()
@@ -892,14 +896,19 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 ui_bytes(connections.upload_total)
             );
             for row in connections.connections {
+                let (download, upload) = if connections.bytes_known {
+                    (ui_bytes(row.download), ui_bytes(row.upload))
+                } else {
+                    ("—".to_string(), "—".to_string())
+                };
                 println!(
                     "{}:{}  {}  [{}]  ↓{} ↑{}",
                     row.host,
                     row.port,
                     row.process,
                     row.chains.join(" → "),
-                    ui_bytes(row.download),
-                    ui_bytes(row.upload)
+                    download,
+                    upload
                 );
             }
             Ok(())
@@ -956,10 +965,12 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     summary["proxy"]["modeLabel"].as_str().unwrap_or("—"),
                     summary["proxy"]["mode"].as_str().unwrap_or("—")
                 );
-                let refresh_minutes = summary["proxy"]["refreshMinutes"]
-                    .as_u64()
-                    .unwrap_or(0) as u32;
+                let refresh_minutes =
+                    summary["proxy"]["refreshMinutes"].as_u64().unwrap_or(0) as u32;
                 println!("测速刷新周期：{}", refresh_period_label(refresh_minutes));
+                let xray_conn_minutes =
+                    summary["proxy"]["xrayConnMinutes"].as_u64().unwrap_or(0) as u32;
+                println!("Xray 连接保留：{xray_conn_minutes} 分钟");
                 println!(
                     "CDN 模式：{}（{}）",
                     summary["cdn"]["modeLabel"].as_str().unwrap_or("—"),
@@ -1058,6 +1069,29 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         print_json(&json!({ "ok": true, "refreshMinutes": minutes }));
                     } else {
                         println!("测速刷新周期已设置为 {}", refresh_period_label(minutes));
+                    }
+                    Ok(())
+                }
+            },
+            ConfigCommand::XrayConnMinutes { value } => match value {
+                None => {
+                    let minutes = {
+                        let guard = lock_store(&store);
+                        guard.settings().xray_conn_minutes
+                    };
+                    if json {
+                        print_json(&json!({ "xrayConnMinutes": minutes }));
+                    } else {
+                        println!("Xray 连接保留：{minutes} 分钟");
+                    }
+                    Ok(())
+                }
+                Some(minutes) => {
+                    lock_store(&store).set_xray_conn_minutes(minutes)?;
+                    if json {
+                        print_json(&json!({ "ok": true, "xrayConnMinutes": minutes }));
+                    } else {
+                        println!("Xray 连接保留已设置为 {minutes} 分钟");
                     }
                     Ok(())
                 }
@@ -1276,17 +1310,18 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         (_, Some(false)) => "超时".to_string(),
                         _ => "—".to_string(),
                     };
+                    let network = if node.tls {
+                        format!("{}/TLS", node.network)
+                    } else {
+                        node.network.clone()
+                    };
                     println!(
-                        "{marker} {:<28} {:<10} {}:{}  {:<8} {:>10}",
-                        node.name,
-                        node.kind,
+                        "{marker} {} {} {}:{}  {} {:>10}",
+                        pad_display(&node.name, 28),
+                        pad_display(&node.kind, 10),
                         node.server,
                         node.port,
-                        if node.tls {
-                            format!("{}/TLS", node.network)
-                        } else {
-                            node.network.clone()
-                        },
+                        pad_display(&network, 8),
                         delay
                     );
                 }
@@ -1757,6 +1792,15 @@ pub async fn run(cli: Cli) -> AppResult<()> {
 
 fn ui_bytes(value: u64) -> String {
     crate::ui::widgets::format_bytes(value)
+}
+
+fn pad_display(text: &str, width: usize) -> String {
+    let current = crate::ui::layout::display_width(text);
+    if current >= width {
+        text.to_string()
+    } else {
+        format!("{text}{}", " ".repeat(width - current))
+    }
 }
 
 #[cfg(test)]

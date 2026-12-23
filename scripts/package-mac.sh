@@ -76,7 +76,7 @@ fi
 
 xattr -d com.apple.quarantine "$target" >/dev/null 2>&1 || true
 
-if [ -f "$dist/vpn" ]; then
+if [ "$name" != "vpn" ] && [ -f "$dist/vpn" ]; then
   rm -f "$dist/vpn"
 fi
 

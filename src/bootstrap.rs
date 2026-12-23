@@ -14,7 +14,11 @@ MIHOMO_PATH=\n\
 # 可选：核心目录（相对 exe 目录或绝对路径，默认 exe 同级 core/）\n\
 CORE_DIR=\n\
 # 可选：覆盖数据目录（默认为 exe 同级 data/）\n\
-RELAYSCOPE_DATA_DIR=\n";
+RELAYSCOPE_DATA_DIR=\n\
+# 可选：自定义 CDN 镜像前缀（逗号分隔）\n\
+CORE_MIRROR=\n\
+# 可选：CDN 模式（mixed / direct / mirror）\n\
+CORE_MIRROR_MODE=\n";
 
 #[derive(Clone, Debug)]
 pub struct InitReport {
@@ -44,7 +48,7 @@ pub fn initialize_layout(root: &Path, data_dir: &Path) -> AppResult<InitReport> 
 
     let config_file = config_dir.join(".env");
     if !config_file.is_file() {
-        fs::write(&config_file, CONFIG_TEMPLATE)?;
+        crate::store::atomic_write_text(&config_file, CONFIG_TEMPLATE, true)?;
         restrict_file(&config_file);
     }
 
@@ -54,7 +58,7 @@ pub fn initialize_layout(root: &Path, data_dir: &Path) -> AppResult<InitReport> 
     }
 
     let marker_body = format!("version=1\ninitializedAt={}\n", now_iso());
-    fs::write(&marker, marker_body)?;
+    crate::store::atomic_write_text(&marker, &marker_body, true)?;
     restrict_file(&marker);
 
     Ok(InitReport {

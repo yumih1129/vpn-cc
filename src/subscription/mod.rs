@@ -39,9 +39,10 @@ pub fn decode_base64(value: &str) -> Option<String> {
             other => other,
         })
         .collect();
-    if normalized.is_empty() || !normalized
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '=')
+    if normalized.is_empty()
+        || !normalized
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '=')
     {
         return None;
     }
@@ -79,10 +80,8 @@ pub fn decode_percent(value: &str) -> String {
 }
 
 pub fn unique_names(proxies: &mut [Proxy]) {
-    let mut used: std::collections::HashSet<String> = RESERVED_NAMES
-        .iter()
-        .map(|name| name.to_string())
-        .collect();
+    let mut used: std::collections::HashSet<String> =
+        RESERVED_NAMES.iter().map(|name| name.to_string()).collect();
     for proxy in proxies.iter_mut() {
         let base = proxy.name.clone();
         let mut candidate = base.clone();
@@ -164,9 +163,66 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
     })
 }
 
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| is_blocked_ip(std::net::IpAddr::V4(mapped)))
+        }
+    }
+}
+
+fn is_blocked_host(parsed: &url::Url) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    is_blocked_ip(ip)
+}
+
+async fn ensure_public_subscription_host(parsed: &url::Url) -> AppResult<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    if is_blocked_host(parsed) {
+        return Err(AppError::bad_request("订阅地址不能指向本机或内网地址"));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Ok(());
+    };
+    if host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let Some(port) = parsed.port_or_known_default() else {
+        return Ok(());
+    };
+    let lookup = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await;
+    if let Ok(Ok(addrs)) = lookup {
+        if addrs.into_iter().any(|addr| is_blocked_ip(addr.ip())) {
+            return Err(AppError::bad_request("订阅地址解析到本机或内网地址"));
+        }
+    }
+    Ok(())
+}
+
 fn subscription_client(proxy_port: Option<u16>) -> AppResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(FETCH_TIMEOUT_SECONDS));
     if let Some(port) = proxy_port {
         let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).map_err(|error| {
@@ -185,26 +241,53 @@ fn subscription_client(proxy_port: Option<u16>) -> AppResult<reqwest::Client> {
     })
 }
 
-async fn fetch_with_client(client: reqwest::Client, parsed: url::Url) -> AppResult<SubResult> {
-    let response = client
-        .get(parsed)
-        .header("Accept", "text/yaml, application/yaml, text/plain, application/octet-stream")
-        .header("User-Agent", SUBSCRIPTION_USER_AGENT)
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                AppError::gateway_timeout("请求超时，请检查网络或订阅地址")
-            } else {
-                AppError::bad_gateway(redact(&format!("订阅请求失败：{}", error.without_url())))
+async fn fetch_with_client(client: reqwest::Client, mut parsed: url::Url) -> AppResult<SubResult> {
+    let mut hops = 0usize;
+    let response = loop {
+        let response = client
+            .get(parsed.clone())
+            .header(
+                "Accept",
+                "text/yaml, application/yaml, text/plain, application/octet-stream",
+            )
+            .header("User-Agent", SUBSCRIPTION_USER_AGENT)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    AppError::gateway_timeout("请求超时，请检查网络或订阅地址")
+                } else {
+                    AppError::bad_gateway(redact(&format!("订阅请求失败：{}", error.without_url())))
+                }
+            })?;
+        if response.status().is_redirection() {
+            if hops >= 3 {
+                return Err(AppError::bad_gateway("订阅地址重定向次数过多"));
             }
-        })?;
-    if !response.status().is_success() {
-        return Err(AppError::bad_gateway(format!(
-            "订阅服务器返回 HTTP {}",
-            response.status().as_u16()
-        )));
-    }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| AppError::bad_gateway("订阅地址重定向缺少目标地址"))?;
+            let next = parsed
+                .join(location)
+                .map_err(|_| AppError::bad_gateway("订阅地址重定向目标无效"))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err(AppError::bad_gateway("订阅地址重定向仅支持 HTTP / HTTPS"));
+            }
+            ensure_public_subscription_host(&next).await?;
+            parsed = next;
+            hops += 1;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(AppError::bad_gateway(format!(
+                "订阅服务器返回 HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        break response;
+    };
     if let Some(length) = response.content_length() {
         if length as usize > MAX_SUBSCRIPTION_BYTES {
             return Err(AppError::new("订阅文件超过 5 MB 限制", 413));
@@ -236,6 +319,7 @@ pub async fn fetch_subscription(url: &str, proxy_port: Option<u16>) -> AppResult
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::bad_request("订阅地址仅支持：HTTP / HTTPS"));
     }
+    ensure_public_subscription_host(&parsed).await?;
     let direct_error = match fetch_with_client(subscription_client(None)?, parsed.clone()).await {
         Ok(result) => return Ok(result),
         Err(error) => error,

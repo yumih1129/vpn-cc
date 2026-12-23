@@ -1,5 +1,5 @@
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Cell, Padding, Row, Table};
 use ratatui::Frame;
 
@@ -21,8 +21,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).split(area);
     let summary = [
         widgets::info_grid::InfoCell::new("活动连接", app.conns.connections.len().to_string()),
-        widgets::info_grid::InfoCell::new("累计下载", widgets::format_bytes(app.conns.download_total)),
-        widgets::info_grid::InfoCell::new("累计上传", widgets::format_bytes(app.conns.upload_total)),
+        widgets::info_grid::InfoCell::new(
+            "累计下载",
+            widgets::format_bytes(app.conns.download_total),
+        ),
+        widgets::info_grid::InfoCell::new(
+            "累计上传",
+            widgets::format_bytes(app.conns.upload_total),
+        ),
     ];
     widgets::info_grid::row(frame, chunks[0], theme, &summary);
     let widths = column_widths(area.width);
@@ -42,8 +48,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     &row.chains.join(" → "),
                     widths[3] as usize,
                 )),
-                Cell::from(widgets::format_bytes(row.download)),
-                Cell::from(widgets::format_bytes(row.upload)),
+                Cell::from(if app.conns.bytes_known {
+                    widgets::format_bytes(row.download)
+                } else {
+                    "—".to_string()
+                }),
+                Cell::from(if app.conns.bytes_known {
+                    widgets::format_bytes(row.upload)
+                } else {
+                    "—".to_string()
+                }),
                 Cell::from(widgets::format_time(&row.start)),
             ])
             .style(Style::default().fg(theme.fg))
@@ -66,7 +80,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 .border_style(Style::default().fg(theme.border))
                 .style(Style::default().bg(theme.surface)),
         );
-    frame.render_widget(table, chunks[1]);
+    let table = table.row_highlight_style(
+        Style::default()
+            .bg(theme.highlight_bg)
+            .fg(theme.fg)
+            .add_modifier(Modifier::BOLD),
+    );
+    let selected = if app.conns.connections.is_empty() {
+        None
+    } else {
+        Some(app.conn_selected.min(app.conns.connections.len() - 1))
+    };
+    app.conn_table.select(selected);
+    frame.render_stateful_widget(table, chunks[1], &mut app.conn_table);
 }
 
 fn column_widths(area_width: u16) -> Vec<u16> {

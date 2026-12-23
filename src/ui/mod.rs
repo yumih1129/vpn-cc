@@ -168,7 +168,7 @@ fn terminate_pid(pid: u32) {
     let _ = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .spawn();
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -193,7 +193,8 @@ fn spawn_install(
     let sender = sender.clone();
     tokio::spawn(async move {
         let outcome: Result<(), String> = async {
-            let exe = std::env::current_exe().map_err(|error| format!("无法定位运行文件：{error}"))?;
+            let exe =
+                std::env::current_exe().map_err(|error| format!("无法定位运行文件：{error}"))?;
             INSTALL_CANCELLED.store(false, Ordering::SeqCst);
             let mut command = tokio::process::Command::new(exe);
             command
@@ -293,6 +294,7 @@ fn spawn_install(
             mirror_probe: None,
             install_done: true,
             update_versions: None,
+            rules_saved: false,
         }));
     });
 }
@@ -379,7 +381,14 @@ fn spawn_lan_detect(
 
 pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResult<()> {
     let cursor_glyph = cursor::glyph_fallback();
-    let mut terminal = ratatui::init();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        ratatui::restore();
+        default_hook(info);
+    }));
+    let mut terminal = ratatui::try_init().map_err(|error| {
+        AppError::bad_request(format!("当前环境不支持交互式界面（需要真实终端）：{error}"))
+    })?;
     let cursor_guard = cursor::CursorStyleGuard::enter();
     let mut app = App::new(core.clone(), store.clone());
     app.cursor_glyph_fallback = cursor_glyph;
@@ -605,7 +614,9 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     .await;
     drop(cursor_guard);
     ratatui::restore();
-    let _ = app.core.shutdown().await;
+    if let Err(error) = app.core.shutdown().await {
+        eprintln!("[vpn-cc] 退出清理失败：{}", error.message);
+    }
     outcome
 }
 
@@ -674,7 +685,9 @@ mod tests {
             "线路不可用：超时"
         );
         assert_eq!(
-            concise_install_error("错误：部分核心安装失败：sing-box：下载线路均不可用（5 条线路探测全部失败）"),
+            concise_install_error(
+                "错误：部分核心安装失败：sing-box：下载线路均不可用（5 条线路探测全部失败）"
+            ),
             "下载线路均不可用（5 条线路探测…"
         );
         assert_eq!(

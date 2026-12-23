@@ -17,7 +17,11 @@ fn defaults_and_persistence_round_trip() {
     let mut store = Store::load(None, Some(&dir)).expect("加载默认设置");
     assert_eq!(store.settings().mixed_port, 7890);
     assert_eq!(store.settings().proxy_mode, ProxyMode::Global);
-    assert_eq!(store.settings().refresh_minutes, 30, "默认刷新周期应为 30 分钟");
+    assert_eq!(
+        store.settings().refresh_minutes,
+        30,
+        "默认刷新周期应为 30 分钟"
+    );
     assert_eq!(store.settings().rules.len(), 20);
     assert!(!store.settings().block_ads);
     assert!(!store.settings().ipv6);
@@ -69,7 +73,16 @@ fn migrates_legacy_settings_and_rejects_corrupt_file() {
 
     let corrupt = temp_dir("corrupt");
     fs::write(corrupt.join("settings.json"), "{not json").expect("写入损坏设置");
-    assert!(Store::load(None, Some(&corrupt)).is_err());
+    let mut recovered = Store::load(None, Some(&corrupt)).expect("损坏设置应回退默认值");
+    assert!(recovered.take_warning().is_some(), "应返回损坏恢复告警");
+    assert_eq!(recovered.settings().mixed_port, 7890);
+    assert!(
+        fs::read_dir(&corrupt)
+            .expect("读取目录")
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-")),
+        "损坏设置应隔离保留"
+    );
 
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&external);

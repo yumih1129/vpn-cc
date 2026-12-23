@@ -356,7 +356,18 @@ mod imp {
                 }
             )));
         }
+        notify_environment_change();
         Ok(())
+    }
+
+    fn notify_environment_change() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = "Add-Type -Namespace VpnCc -Name Native -MemberDefinition '[DllImport(\"user32.dll\", CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'; $result = [UIntPtr]::Zero; [VpnCc.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result) | Out-Null";
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     }
 
     pub fn status(exe: &Path) -> AppResult<Status> {
@@ -473,7 +484,8 @@ mod tests {
         let (kind, value) = parse_reg_query(text).expect("解析 Path");
         assert_eq!(kind, "REG_EXPAND_SZ");
         assert_eq!(value, r"C:\Users\me\bin;%USERPROFILE%\tools");
-        let lower = "\r\nHKEY_CURRENT_USER\\Environment\r\n    PATH    REG_EXPAND_SZ    C:\\Tools\r\n";
+        let lower =
+            "\r\nHKEY_CURRENT_USER\\Environment\r\n    PATH    REG_EXPAND_SZ    C:\\Tools\r\n";
         let (kind, value) = parse_reg_query(lower).expect("解析小写 PATH");
         assert_eq!(kind, "REG_EXPAND_SZ");
         assert_eq!(value, r"C:\Tools");

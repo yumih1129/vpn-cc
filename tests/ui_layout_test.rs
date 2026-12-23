@@ -57,7 +57,6 @@ impl Drop for CoreFileGuard {
     }
 }
 
-
 fn render_sized(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("创建测试终端");
     terminal
@@ -97,36 +96,34 @@ fn row_text(terminal: &Terminal<TestBackend>, y: u16) -> String {
         .collect()
 }
 
-fn locate(terminal: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+fn locate_row(terminal: &Terminal<TestBackend>, y: u16, needle: &str) -> Option<u16> {
     let buffer = terminal.backend().buffer();
     let area = buffer.area;
-    let target: Vec<char> = needle
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    for y in 0..area.height {
-        let mut cells: Vec<(char, u16)> = Vec::new();
-        for x in 0..area.width {
-            for ch in buffer[(x, y)].symbol().chars() {
-                if !ch.is_whitespace() {
-                    cells.push((ch, x));
-                }
-            }
-        }
-        if cells.len() < target.len() {
-            continue;
-        }
-        for start in 0..=cells.len() - target.len() {
-            if cells[start..start + target.len()]
-                .iter()
-                .map(|(ch, _)| *ch)
-                .eq(target.iter().copied())
-            {
-                return Some((cells[start].1, y));
+    let target: Vec<char> = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let mut cells: Vec<(char, u16)> = Vec::new();
+    for x in 0..area.width {
+        for ch in buffer[(x, y)].symbol().chars() {
+            if !ch.is_whitespace() {
+                cells.push((ch, x));
             }
         }
     }
-    None
+    if cells.len() < target.len() {
+        return None;
+    }
+    (0..=cells.len() - target.len())
+        .find(|&start| {
+            cells[start..start + target.len()]
+                .iter()
+                .map(|(ch, _)| *ch)
+                .eq(target.iter().copied())
+        })
+        .map(|start| cells[start].1)
+}
+
+fn locate(terminal: &Terminal<TestBackend>, needle: &str) -> Option<(u16, u16)> {
+    let height = terminal.backend().buffer().area.height;
+    (0..height).find_map(|y| locate_row(terminal, y, needle).map(|x| (x, y)))
 }
 
 #[test]
@@ -176,10 +173,7 @@ fn renders_two_column_layout_with_all_panels() {
         !compact_text.contains("Mihomo本地代理控制台"),
         "左上不应显示副标题\n{text}"
     );
-    assert!(
-        !compact_text.contains('█'),
-        "左上不应显示块状 Logo\n{text}"
-    );
+    assert!(!compact_text.contains('█'), "左上不应显示块状 Logo\n{text}");
     {
         let buffer = terminal.backend().buffer();
         let mut left_text = String::new();
@@ -205,11 +199,7 @@ fn renders_two_column_layout_with_all_panels() {
     let cells = terminal.backend().buffer();
     assert_eq!(cells[(2, 1)].symbol(), " ");
     assert_eq!(cells[(2, 2)].symbol(), "V");
-    assert_eq!(
-        cells[(2, 2)].fg,
-        app.theme.accent,
-        "操作台标识应为强调色"
-    );
+    assert_eq!(cells[(2, 2)].fg, app.theme.accent, "操作台标识应为强调色");
     assert_eq!(cells[(2, 3)].symbol(), " ");
     for (expected, y) in [("1", 5u16), ("2", 6), ("3", 7), ("4", 10), ("5", 11)] {
         assert_eq!(
@@ -268,7 +258,11 @@ fn renders_two_column_layout_with_all_panels() {
             "视图框内操作提示缺失：{}",
             view.title()
         );
-        assert!(compact_text.contains("状态"), "状态区缺失：{}", view.title());
+        assert!(
+            compact_text.contains("状态"),
+            "状态区缺失：{}",
+            view.title()
+        );
         if view == View::Subscription {
             for expected in [
                 "订阅地址",
@@ -379,9 +373,7 @@ fn stop_dialog_mentions_daemon_host() {
     let dir = std::env::temp_dir().join(format!("vpn-cc-daemon-dialog-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("创建临时目录");
-    let store = Arc::new(Mutex::new(
-        Store::load(None, Some(&dir)).expect("加载设置"),
-    ));
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
     let core = MihomoCore::new(
         store.clone(),
         CoreOptions {
@@ -484,10 +476,11 @@ fn renders_nodes_condition_box_and_latency_sort() {
     let protocol_x = locate(&wide, "协议：")
         .map(|(x, _)| x)
         .expect("未找到协议列");
+    let (_, header_y) = locate(&wide, "传输/TLS").expect("未找到节点表头");
+    let table_protocol_x = locate_row(&wide, header_y, "协议").expect("未找到表头协议列");
     assert_eq!(
-        protocol_x - node_x,
-        20,
-        "节点列应固定 19 列（含 1 列间距）"
+        protocol_x, table_protocol_x,
+        "搜索条件节点列宽应与节点列表节点列宽一致"
     );
     let buffer = wide.backend().buffer();
     assert_eq!(
@@ -653,7 +646,10 @@ fn aligns_log_messages_after_chain_tags() {
             (pos - row_start).saturating_sub("TCP] ".chars().count())
         })
         .collect();
-    assert_eq!(cols[0], cols[1], "PROXY 与 DIRECT 正文起始列应一致：{cols:?}");
+    assert_eq!(
+        cols[0], cols[1],
+        "PROXY 与 DIRECT 正文起始列应一致：{cols:?}"
+    );
     assert_eq!(
         cols[0] - cols[2],
         9,
@@ -690,6 +686,7 @@ fn renders_connections_columns_and_process_width() {
         }],
         upload_total: 1000,
         download_total: 2000,
+        bytes_known: true,
     };
     app.view = View::Connections;
     let terminal = render_sized(&mut app, 200, 32);
@@ -794,11 +791,7 @@ fn renders_overview_alive_metric_colors() {
     let alive_x = total_x - 4;
     assert_eq!(buffer[(alive_x, y)].symbol(), "2");
     assert_eq!(buffer[(total_x, y)].symbol(), "3");
-    assert_eq!(
-        buffer[(alive_x, y)].fg,
-        app.theme.success,
-        "可用数应为绿色"
-    );
+    assert_eq!(buffer[(alive_x, y)].fg, app.theme.success, "可用数应为绿色");
     assert_eq!(
         buffer[(total_x, y)].fg,
         app.theme.fg,
@@ -813,11 +806,7 @@ fn themes_use_transparent_surfaces() {
     assert_eq!(dark.kind, ThemeKind::Dark);
     assert_eq!(dark.ink, Color::Rgb(0, 0, 0), "暗色反色文字色应为纯黑");
     assert_eq!(dark.surface, Color::Reset, "暗色面板底色应透明");
-    assert_eq!(
-        Theme::light().surface,
-        Color::Reset,
-        "亮色面板底色应透明"
-    );
+    assert_eq!(Theme::light().surface, Color::Reset, "亮色面板底色应透明");
     let Color::Rgb(r, g, b) = dark.highlight_bg else {
         panic!("选中背景应为混合后的 RGB 常量");
     };
@@ -836,10 +825,7 @@ fn themes_use_transparent_surfaces() {
         light.highlight_bg
     );
     assert_ne!(dark.highlight_bg, dark.ink, "选中背景应与反色文字色区分");
-    assert_ne!(
-        dark.highlight_bg, dark.accent,
-        "选中背景不应直接使用强调色"
-    );
+    assert_ne!(dark.highlight_bg, dark.accent, "选中背景不应直接使用强调色");
     assert_ne!(dark.overlay, dark.ink, "暗色弹窗底色应与反色文字色区分");
     assert_ne!(light.overlay, light.ink, "亮色弹窗底色应与反色文字色区分");
 }
@@ -1343,7 +1329,10 @@ fn rules_editor_keeps_editing_when_rules_invalid() {
         matches!(commands.as_slice(), [AppCommand::SaveRules(rules)] if rules.len() == 2),
         "修正后应提交保存命令：{commands:?}"
     );
-    assert!(!app.rules_editing, "保存提交后应退出编辑态");
+    assert!(
+        app.rules_editing,
+        "保存结果返回前应保持编辑态，失败时保留编辑内容"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1463,8 +1452,7 @@ fn app_reloads_settings_changed_by_other_process() {
     assert_eq!(app.rules_text, initial, "轮询前不应直接变化");
     assert!(app.poll_store_changes(), "检测到设置文件变化应重载");
     assert_eq!(
-        app.rules_text,
-        "DOMAIN,external.example,DIRECT\nMATCH,PROXY",
+        app.rules_text, "DOMAIN,external.example,DIRECT\nMATCH,PROXY",
         "重载后应同步新的规则文本"
     );
     assert!(!app.poll_store_changes(), "没有新变化时不应重复重载");
@@ -1588,9 +1576,15 @@ fn switching_core_kind_clears_version_and_update_state() {
     );
     app.execute(AppCommand::SetCoreKind(vpn_cc::core::CoreKind::Xray))
         .expect("切换核心类型");
-    assert!(app.core_version.is_empty(), "内部切换核心类型后应清除旧版本");
+    assert!(
+        app.core_version.is_empty(),
+        "内部切换核心类型后应清除旧版本"
+    );
     assert!(app.core_version_pending, "内部切换核心类型后应重新探测版本");
-    assert!(app.update_state.is_empty(), "内部切换核心类型后应清空更新状态");
+    assert!(
+        app.update_state.is_empty(),
+        "内部切换核心类型后应清空更新状态"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1613,10 +1607,7 @@ fn external_core_file_change_refreshes_runtime_state() {
     app.core_version = "old".to_string();
     app.core_version_pending = false;
     std::fs::write(&core_file, b"v2-updated").expect("替换临时核心");
-    assert!(
-        app.poll_store_changes(),
-        "核心文件变化应触发运行时状态刷新"
-    );
+    assert!(app.poll_store_changes(), "核心文件变化应触发运行时状态刷新");
     assert!(app.core_version.is_empty());
     assert!(app.core_version_pending);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2005,10 +1996,7 @@ fn core_info_block_layout_and_inline_dir_edit() {
             "核心信息缺少：{expected}\n{compact_text}"
         );
     }
-    assert!(
-        !compact_text.contains("核心选择"),
-        "标题应改为「核心信息」"
-    );
+    assert!(!compact_text.contains("核心选择"), "标题应改为「核心信息」");
     let (missing_x, missing_y) = locate(&terminal, "核心文件：—").expect("未找到核心文件占位");
     assert_eq!(
         terminal.backend().buffer()[(missing_x + 10, missing_y)].fg,
@@ -2166,10 +2154,7 @@ fn arrow_keys_cycle_refresh_minutes_directionally() {
 
     app.subscription_focus = SubscriptionField::Mode;
     let mode_left = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-    assert!(
-        mode_left.is_empty(),
-        "全局代理已是第一项，左键不应再切换"
-    );
+    assert!(mode_left.is_empty(), "全局代理已是第一项，左键不应再切换");
     let mode_right = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
     assert_eq!(
         mode_right,
@@ -2451,13 +2436,21 @@ fn cdn_and_core_list_panels_and_keys() {
     for label in ["mihomo", "xray", "sing-box", "Geo数据"] {
         let y = row_after(header_y + 1, label);
         let installed = compact(&row_text(&terminal, y)).contains("✓已安装");
-        let needle = if installed { "✓已安装" } else { "↓未安装" };
+        let needle = if installed {
+            "✓已安装"
+        } else {
+            "↓未安装"
+        };
         assert_eq!(
             x_of(y, needle),
             header_status_x,
             "{label} 的状态列应与表头「状态」对齐"
         );
-        assert_eq!(x_of(y, label), 31, "{label} 的名称列起点应一致（仅 1 列选择列）");
+        assert_eq!(
+            x_of(y, label),
+            31,
+            "{label} 的名称列起点应一致（仅 1 列选择列）"
+        );
         let row = compact(&row_text(&terminal, y));
         if row.contains("✓已安装") {
             assert!(
@@ -2598,10 +2591,7 @@ fn cdn_and_core_list_panels_and_keys() {
         app.list_selected = index;
         app.toast = None;
         let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(
-            commands.is_empty(),
-            "已安装项按 Enter 不应重新下载"
-        );
+        assert!(commands.is_empty(), "已安装项按 Enter 不应重新下载");
         assert!(
             app.toast
                 .as_ref()
@@ -2628,7 +2618,9 @@ fn cdn_and_core_list_panels_and_keys() {
         },
     );
     app.list_selected = 1;
-    if app.target_installed(vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray)) {
+    if app.target_installed(vpn_cc::app::InstallTarget::Core(
+        vpn_cc::core::CoreKind::Xray,
+    )) {
         let terminal = render_sized(&mut app, 120, 40);
         assert!(
             compact(&buffer_text(&terminal)).contains("按u更新→v26.11.9"),
@@ -2660,7 +2652,9 @@ fn cdn_and_core_list_panels_and_keys() {
     if app.target_installed(vpn_cc::app::InstallTarget::Geo) {
         assert_eq!(
             commands,
-            vec![vpn_cc::app::AppCommand::InstallCore(vpn_cc::app::InstallTarget::Geo)],
+            vec![vpn_cc::app::AppCommand::InstallCore(
+                vpn_cc::app::InstallTarget::Geo
+            )],
             "已安装的 Geo 数据按 u 应直接触发重新下载"
         );
         assert!(
@@ -2680,6 +2674,7 @@ fn cdn_and_core_list_panels_and_keys() {
             install_done: false,
             install_failed: None,
             update_versions: Some(vec![(vpn_cc::app::InstallTarget::Geo, None)]),
+            rules_saved: false,
         });
         assert_eq!(
             app.update_state.get(&vpn_cc::app::InstallTarget::Geo),
@@ -2742,7 +2737,9 @@ fn cdn_and_core_list_panels_and_keys() {
     app.cdn_selected = 1;
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
-        app.mirror_edit.as_ref().is_some_and(|edit| !edit.is_new && edit.index == 0),
+        app.mirror_edit
+            .as_ref()
+            .is_some_and(|edit| !edit.is_new && edit.index == 0),
         "在镜像行上按 Enter 应进入编辑"
     );
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -2805,14 +2802,19 @@ fn cdn_and_core_list_panels_and_keys() {
     app.cdn_selected = 1;
 
     app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
-    assert!(app.mirror_edit.as_ref().is_some_and(|edit| edit.is_new), "a 应进入追加镜像编辑");
+    assert!(
+        app.mirror_edit.as_ref().is_some_and(|edit| edit.is_new),
+        "a 应进入追加镜像编辑"
+    );
     for ch in "https://mirror.example.com".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
     }
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(app.mirror_edit.is_none(), "Enter 应结束编辑");
     assert!(
-        app.mirrors().iter().any(|item| item == "https://mirror.example.com/"),
+        app.mirrors()
+            .iter()
+            .any(|item| item == "https://mirror.example.com/"),
         "追加的镜像应规范化并保存：{:?}",
         app.mirrors()
     );
@@ -3024,7 +3026,9 @@ fn proxy_port_cell_edits_right_aligned_and_saves() {
     let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(commands.is_empty(), "非法端口不应提交");
     assert!(
-        app.toast.as_ref().is_some_and(|toast| toast.level == vpn_cc::app::ToastLevel::Error),
+        app.toast
+            .as_ref()
+            .is_some_and(|toast| toast.level == vpn_cc::app::ToastLevel::Error),
         "非法端口应弹出错误提示"
     );
     assert_eq!(
@@ -3039,7 +3043,10 @@ fn proxy_port_cell_edits_right_aligned_and_saves() {
 
     app.core_focus = vpn_cc::app::CoreField::Dir;
     let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(commands.is_empty() && app.core_dir_editing, "Enter 进入核心目录编辑");
+    assert!(
+        commands.is_empty() && app.core_dir_editing,
+        "Enter 进入核心目录编辑"
+    );
     app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
     for ch in "/data/vpn-cores".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
@@ -3047,7 +3054,9 @@ fn proxy_port_cell_edits_right_aligned_and_saves() {
     let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(
         commands,
-        vec![vpn_cc::app::AppCommand::SetCoreDir("/data/vpn-cores".to_string())],
+        vec![vpn_cc::app::AppCommand::SetCoreDir(
+            "/data/vpn-cores".to_string()
+        )],
         "绝对路径应原样提交"
     );
     // 不执行 SetCoreDir：它会改写进程级核心目录并落盘 config/.env，影响同进程其他测试
@@ -3200,10 +3209,7 @@ fn lan_share_block_layout_and_toggle() {
     );
 
     let commands = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-    assert!(
-        commands.is_empty(),
-        "未开启已是最左项，← 不应触发切换"
-    );
+    assert!(commands.is_empty(), "未开启已是最左项，← 不应触发切换");
     let commands = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
     assert_eq!(
         commands,
@@ -3244,10 +3250,7 @@ fn lan_share_block_layout_and_toggle() {
         "开启后监听地址应为 0.0.0.0：{compact_text}"
     );
     let commands = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
-    assert!(
-        commands.is_empty(),
-        "已开启已是最右项，→ 不应触发切换"
-    );
+    assert!(commands.is_empty(), "已开启已是最右项，→ 不应触发切换");
     let commands = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
     assert_eq!(
         commands,

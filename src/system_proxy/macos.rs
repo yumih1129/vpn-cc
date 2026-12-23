@@ -29,13 +29,43 @@ fn parse_proxy(output: &str) -> MacProxy {
     }
 }
 
+fn parse_autoproxy(output: &str) -> MacProxy {
+    let field = |label: &str| {
+        output.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix(label)
+                .map(|value| value.trim().to_string())
+        })
+    };
+    MacProxy {
+        enabled: field("Enabled:")
+            .map(|value| value.eq_ignore_ascii_case("yes"))
+            .unwrap_or(false),
+        server: field("URL:").unwrap_or_default(),
+        port: "0".to_string(),
+    }
+}
+
+async fn require_admin() -> AppResult<()> {
+    let uid = run_command("/usr/bin/id", &["-u"]).await?;
+    if uid.trim() == "0" {
+        Ok(())
+    } else {
+        Err(AppError::internal(
+            "macOS 修改系统代理需要管理员权限，请使用 sudo 运行 vpn-cc",
+        ))
+    }
+}
+
 async fn services() -> AppResult<Vec<String>> {
     let output = run_command(NETWORKSETUP, &["-listallnetworkservices"]).await?;
     Ok(output
         .lines()
-        .skip(1)
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty() && !line.starts_with('*') && !line.contains("disabled"))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.to_ascii_lowercase().contains("asterisk"))
+        .filter(|line| !line.starts_with('*'))
+        .map(str::to_string)
         .collect())
 }
 
@@ -51,6 +81,11 @@ pub(super) async fn capture() -> AppResult<serde_json::Value> {
             let output = run_command(NETWORKSETUP, &[&format!("-{command}"), &service]).await?;
             entry.insert(key.to_string(), serde_json::to_value(parse_proxy(&output))?);
         }
+        let pac_output = run_command(NETWORKSETUP, &["-getautoproxyurl", &service]).await?;
+        entry.insert(
+            "pac".to_string(),
+            serde_json::to_value(parse_autoproxy(&pac_output))?,
+        );
         services_map.insert(service, serde_json::Value::Object(entry));
     }
     Ok(serde_json::Value::Object(services_map))
@@ -78,7 +113,17 @@ pub(super) async fn enable(
     let port_text = port.to_string();
     let socks_text = socks_port.map(|value| value.to_string());
     let mut first_error: Option<AppError> = None;
+    require_admin().await?;
     for service in services().await? {
+        run_ignoring_error(
+            &mut first_error,
+            &[
+                "-setautoproxystate".to_string(),
+                service.clone(),
+                "off".to_string(),
+            ],
+        )
+        .await;
         for command in ["-setwebproxy", "-setsecurewebproxy"] {
             run_ignoring_error(
                 &mut first_error,
@@ -132,7 +177,11 @@ pub(super) async fn restore(snapshot: &serde_json::Value) -> AppResult<()> {
         for (key, setters) in [
             ("http", ("setwebproxy", "setwebproxystate")),
             ("https", ("setsecurewebproxy", "setsecurewebproxystate")),
-            ("socks", ("setsocksfirewallproxy", "setsocksfirewallproxystate")),
+            (
+                "socks",
+                ("setsocksfirewallproxy", "setsocksfirewallproxystate"),
+            ),
+            ("pac", ("setautoproxyurl", "setautoproxystate")),
         ] {
             let Some(previous) = settings
                 .get(key)
@@ -146,8 +195,21 @@ pub(super) async fn restore(snapshot: &serde_json::Value) -> AppResult<()> {
                     format!("-{}", setters.0),
                     service.clone(),
                     previous.server.clone(),
-                    previous.port.clone(),
                 ];
+                if key != "pac" {
+                    args.push(previous.port.clone());
+                }
+            } else {
+                let mut clear = vec![
+                    format!("-{}", setters.0),
+                    service.clone(),
+                    String::new(),
+                ];
+                if key != "pac" {
+                    clear.push("0".to_string());
+                }
+                let refs: Vec<&str> = clear.iter().map(String::as_str).collect();
+                let _ = run_command(NETWORKSETUP, &refs).await;
             }
             let state_args = vec![
                 format!("-{}", setters.1),
@@ -179,7 +241,8 @@ mod tests {
 
     #[test]
     fn parses_networksetup_proxy_output() {
-        let enabled = "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n";
+        let enabled =
+            "Enabled: Yes\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n";
         let parsed = parse_proxy(enabled);
         assert!(parsed.enabled);
         assert_eq!(parsed.server, "127.0.0.1");

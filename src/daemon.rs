@@ -10,13 +10,12 @@ use crate::error::{AppError, AppResult};
 use crate::paths;
 use crate::system_proxy::{process_is_running, process_name};
 
-
 #[cfg(unix)]
 extern "C" {
     fn setsid() -> i32;
 }
 pub const SERVE_SUBCOMMAND: &str = "__serve";
-pub const START_TIMEOUT: Duration = Duration::from_secs(20);
+pub const START_TIMEOUT: Duration = Duration::from_secs(40);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(20);
 pub const FORCE_WAIT: Duration = Duration::from_secs(3);
@@ -113,14 +112,21 @@ impl DaemonLock {
             match OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(mut file) => {
                     let _ = write!(file, "{}", std::process::id());
+                    let _ = file.sync_all();
                     return Ok(Self {
                         path: path.to_path_buf(),
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = std::fs::read_to_string(path)
+                    let mut holder = std::fs::read_to_string(path)
                         .ok()
                         .and_then(|text| text.trim().parse::<u32>().ok());
+                    if holder.is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        holder = std::fs::read_to_string(path)
+                            .ok()
+                            .and_then(|text| text.trim().parse::<u32>().ok());
+                    }
                     if let Some(pid) = holder {
                         if process_is_running(pid) {
                             return Err(AppError::conflict(format!(
@@ -139,7 +145,11 @@ impl DaemonLock {
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let mine = std::process::id().to_string();
+        let current = std::fs::read_to_string(&self.path).unwrap_or_default();
+        if current.trim() == mine {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -154,7 +164,13 @@ fn rotate_log(log_path: &Path) {
     }
     let rotated = log_path.with_extension("log.1");
     let _ = std::fs::remove_file(&rotated);
-    let _ = std::fs::rename(log_path, &rotated);
+    if std::fs::rename(log_path, &rotated).is_err() {
+        if let Ok(content) = std::fs::read(log_path) {
+            if std::fs::write(&rotated, &content).is_ok() {
+                let _ = std::fs::write(log_path, b"");
+            }
+        }
+    }
 }
 
 pub fn spawn_detached(extra_args: &[String], log_path: &Path) -> AppResult<u32> {
@@ -165,7 +181,10 @@ pub fn spawn_detached(extra_args: &[String], log_path: &Path) -> AppResult<u32> 
         std::fs::create_dir_all(parent)?;
     }
     rotate_log(log_path);
-    let log = OpenOptions::new().create(true).append(true).open(log_path)?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
     let stderr = log.try_clone()?;
     let mut command = Command::new(&exe);
     command.args(extra_args);
@@ -233,10 +252,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "vpn-cc-daemon-{tag}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("vpn-cc-daemon-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         dir

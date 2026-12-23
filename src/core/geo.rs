@@ -85,14 +85,20 @@ fn file_ready(runtime_dir: &Path, file: &str) -> bool {
     if !meta.is_file() {
         return false;
     }
-    let Ok(marker) = fs::read_to_string(ready_path(runtime_dir, file)) else {
+    if let Ok(marker) = fs::read_to_string(ready_path(runtime_dir, file)) {
+        if marker
+            .lines()
+            .find_map(|line| line.strip_prefix("bytes="))
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            == Some(meta.len())
+        {
+            return true;
+        }
+    }
+    if meta.len() < MIN_GEO_BYTES {
         return false;
-    };
-    marker
-        .lines()
-        .find_map(|line| line.strip_prefix("bytes="))
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        == Some(meta.len())
+    }
+    validate_geo(file, &path).is_ok()
 }
 
 pub fn status(runtime_dir: &Path) -> GeoStatus {
@@ -167,6 +173,7 @@ fn candidates(file: &str) -> Vec<(String, String)> {
 fn build_client() -> AppResult<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
         .map_err(|error| AppError::internal(format!("无法创建下载客户端：{error}")))
@@ -214,9 +221,7 @@ async fn fetch_to_temp<F: FnMut(u64, Option<u64>)>(
         let Some(chunk) = chunk else {
             break;
         };
-        output.write_all(&chunk)?;
-        written += chunk.len() as u64;
-        if written > MAX_GEO_BYTES {
+        if written.saturating_add(chunk.len() as u64) > MAX_GEO_BYTES {
             drop(output);
             let _ = fs::remove_file(temp);
             return Err(AppError::bad_gateway(format!(
@@ -224,6 +229,8 @@ async fn fetch_to_temp<F: FnMut(u64, Option<u64>)>(
                 MAX_GEO_BYTES / 1048576
             )));
         }
+        output.write_all(&chunk)?;
+        written += chunk.len() as u64;
         on_tick(written, total);
     }
     output.flush()?;
@@ -260,7 +267,10 @@ fn validate_geo(file: &str, path: &Path) -> AppResult<()> {
         handle.seek(SeekFrom::End(-(scan as i64)))?;
         let mut tail = vec![0u8; scan as usize];
         handle.read_exact(&mut tail)?;
-        if !tail.windows(MMDB_MARKER.len()).any(|part| part == MMDB_MARKER) {
+        if !tail
+            .windows(MMDB_MARKER.len())
+            .any(|part| part == MMDB_MARKER)
+        {
             return Err(AppError::bad_gateway(format!(
                 "Geo 数据校验失败：{file} 不是有效的 MMDB 数据"
             )));
@@ -443,6 +453,13 @@ pub async fn install(
     files: &[&'static str],
     force: bool,
 ) -> AppResult<Vec<(&'static str, u64)>> {
+    let _guard = match PREPARE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            println!("[geo] 其他 Geo 下载任务正在进行，等待其完成…");
+            PREPARE_LOCK.lock().await
+        }
+    };
     let client = build_client()?;
     let mut installed: Vec<(&'static str, u64)> = Vec::new();
     for file in files {
@@ -456,11 +473,12 @@ pub async fn install(
         println!("[geo] 正在下载 Geo 数据：{file}");
         let started = Instant::now();
         let mut progress = DownloadProgress::new("geo", file, None);
-        let downloaded = download_to_runtime(&client, file, runtime_dir, false, |written, total| {
-            progress.set_total(total);
-            progress.update(written);
-        })
-        .await;
+        let downloaded =
+            download_to_runtime(&client, file, runtime_dir, false, |written, total| {
+                progress.set_total(total);
+                progress.update(written);
+            })
+            .await;
         let bytes = match downloaded {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -489,6 +507,10 @@ pub fn xray_assets_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(XRAY_ASSET_DIR)
 }
 
+pub fn xray_assets_ready(runtime_dir: &Path) -> bool {
+    file_ready(runtime_dir, GEOSITE_FILE) && file_ready(runtime_dir, GEOIP_FILE)
+}
+
 pub async fn prepare_xray_assets(runtime_dir: &Path, core: &MihomoCore) -> AppResult<PathBuf> {
     let dir = xray_assets_dir(runtime_dir);
     fs::create_dir_all(&dir)?;
@@ -497,7 +519,10 @@ pub async fn prepare_xray_assets(runtime_dir: &Path, core: &MihomoCore) -> AppRe
     if !file_ready(runtime_dir, GEOSITE_FILE) {
         download_background(&client, GEOSITE_FILE, runtime_dir, core).await?;
     }
-    copy_asset(&file_path(runtime_dir, GEOSITE_FILE), &dir.join("geosite.dat"))?;
+    copy_asset(
+        &file_path(runtime_dir, GEOSITE_FILE),
+        &dir.join("geosite.dat"),
+    )?;
     if !file_ready(runtime_dir, GEOIP_FILE) {
         download_background(&client, GEOIP_FILE, runtime_dir, core).await?;
     }

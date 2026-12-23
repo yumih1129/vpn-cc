@@ -61,7 +61,14 @@ impl Controller {
                         .and_then(|message| message.as_str())
                         .map(|message| message.to_string())
                 })
-                .unwrap_or_else(|| format!("核心 API 返回 HTTP {}", status.as_u16()));
+                .unwrap_or_else(|| {
+                    let snippet: String = body.trim().chars().take(200).collect();
+                    if snippet.is_empty() {
+                        format!("核心 API 返回 HTTP {}", status.as_u16())
+                    } else {
+                        format!("核心 API 返回 HTTP {}：{snippet}", status.as_u16())
+                    }
+                });
             return Err(AppError::bad_gateway(redact(&message)));
         }
         if status.as_u16() == 204 {

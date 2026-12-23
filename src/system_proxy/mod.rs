@@ -4,6 +4,8 @@ pub mod windows;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +56,8 @@ pub struct SystemProxyStatus {
     pub supported: bool,
     pub platform: String,
     pub automatic: bool,
+    #[serde(default)]
+    pub stale: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,28 +89,42 @@ impl SystemProxyManager {
     }
 
     pub fn status(&self) -> SystemProxyStatus {
+        let backup = match self.read_backup() {
+            Ok(Some(backup)) if backup.platform == self.platform.as_str() => Some(backup),
+            _ => None,
+        };
+        let has_backup = backup.is_some();
+        let owner_pid = backup.as_ref().map(|item| item.owner_pid).unwrap_or(0);
+        let owner_live = backup
+            .as_ref()
+            .map(|item| process_is_running(item.owner_pid))
+            .unwrap_or(false);
         SystemProxyStatus {
-            enabled: self.enabled.load(Ordering::SeqCst) || self.backup_owner_live(),
-            supported: !matches!(self.platform, Platform::Other),
+            enabled: self.enabled.load(Ordering::SeqCst) || has_backup,
+            supported: platform_supported(self.platform),
             platform: self.platform.as_str().to_string(),
             automatic: true,
-        }
-    }
-
-    fn backup_owner_live(&self) -> bool {
-        match self.read_backup() {
-            Ok(Some(backup)) => {
-                backup.platform == self.platform.as_str() && process_is_running(backup.owner_pid)
-            }
-            _ => false,
+            stale: has_backup && !owner_live && owner_pid != std::process::id(),
         }
     }
 
     fn read_backup(&self) -> AppResult<Option<Backup>> {
         match std::fs::read_to_string(&self.backup_path) {
-            Ok(content) => serde_json::from_str(&content)
-                .map(Some)
-                .map_err(|_| AppError::internal("系统代理备份文件损坏，无法安全修改系统代理")),
+            Ok(content) => match serde_json::from_str(&content) {
+                Ok(backup) => Ok(Some(backup)),
+                Err(_) => {
+                    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+                    let mut name = self.backup_path.as_os_str().to_os_string();
+                    name.push(format!(".corrupt-{stamp}"));
+                    let corrupt = PathBuf::from(name);
+                    let _ = std::fs::rename(&self.backup_path, &corrupt);
+                    eprintln!(
+                        "[vpn-cc] 系统代理备份文件损坏，已隔离为 {}，按无备份继续",
+                        corrupt.display()
+                    );
+                    Ok(None)
+                }
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -370,31 +388,95 @@ fn process_is_zombie(pid: u32) -> bool {
     false
 }
 
-pub fn process_path(pid: u32) -> Option<std::path::PathBuf> {
-    if pid == 0 || cfg!(windows) {
+static LINUX_SUPPORTED: OnceLock<bool> = OnceLock::new();
+
+fn platform_supported(platform: Platform) -> bool {
+    match platform {
+        Platform::Other => false,
+        Platform::Linux => *LINUX_SUPPORTED.get_or_init(|| {
+            std::process::Command::new("gsettings")
+                .arg("list-schemas")
+                .output()
+                .map(|output| {
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout)
+                            .contains("org.gnome.system.proxy")
+                })
+                .unwrap_or(false)
+        }),
+        _ => true,
+    }
+}
+
+#[cfg(windows)]
+fn windows_process_image_path(pid: u32) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn QueryFullProcessImageNameW(
+            process: *mut std::ffi::c_void,
+            flags: u32,
+            buffer: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
         return None;
     }
-    if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-        let text = exe.to_string_lossy();
-        let cleaned = text.trim_end_matches(" (deleted)").trim();
-        if !cleaned.is_empty() {
-            return Some(crate::paths::simplify_path(std::path::PathBuf::from(
-                cleaned,
-            )));
-        }
+    let mut buffer = [0u16; 1024];
+    let mut len = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
+    unsafe {
+        CloseHandle(handle);
     }
-    let pid_text = pid.to_string();
-    let args = ["-o", "comm=", "-p", pid_text.as_str()];
-    let output = ["/bin/ps", "ps"].into_iter().find_map(|program| {
-        std::process::Command::new(program)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-    })?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    text.starts_with('/')
-        .then(|| crate::paths::simplify_path(std::path::PathBuf::from(text)))
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let text = OsString::from_wide(&buffer[..len as usize])
+        .into_string()
+        .ok()?;
+    Some(crate::paths::simplify_path(std::path::PathBuf::from(
+        text,
+    )))
+}
+
+pub fn process_path(pid: u32) -> Option<std::path::PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        return windows_process_image_path(pid);
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            let text = exe.to_string_lossy();
+            let cleaned = text.trim_end_matches(" (deleted)").trim();
+            if !cleaned.is_empty() {
+                return Some(crate::paths::simplify_path(std::path::PathBuf::from(
+                    cleaned,
+                )));
+            }
+        }
+        let pid_text = pid.to_string();
+        let args = ["-o", "comm=", "-p", pid_text.as_str()];
+        let output = ["/bin/ps", "ps"].into_iter().find_map(|program| {
+            std::process::Command::new(program)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        })?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        text.starts_with('/')
+            .then(|| crate::paths::simplify_path(std::path::PathBuf::from(text)))
+    }
 }
 
 pub fn process_name(pid: u32) -> Option<String> {
@@ -441,8 +523,7 @@ pub fn process_matches(pid: u32, names: &[String]) -> bool {
     let lower = name.to_ascii_lowercase();
     names.iter().any(|candidate| {
         let candidate = candidate.trim().to_ascii_lowercase();
-        !candidate.is_empty()
-            && (lower == candidate || lower == format!("{candidate}.exe"))
+        !candidate.is_empty() && (lower == candidate || lower == format!("{candidate}.exe"))
     })
 }
 
@@ -527,15 +608,19 @@ pub(super) async fn run_command(program: &str, args: &[&str]) -> AppResult<Strin
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = command
-        .output()
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
         .await
+        .map_err(|_| AppError::internal(format!("执行 {program} 超时（15 秒）")))?
         .map_err(|error| AppError::internal(format!("无法执行 {program}：{error}")))?;
     if !output.status.success() {
-        let stderr = crate::console::decode_output(&output.stderr).trim().to_string();
+        let stderr = crate::console::decode_output(&output.stderr)
+            .trim()
+            .to_string();
         return Err(AppError::internal(format!("{program} 执行失败：{stderr}")));
     }
-    Ok(crate::console::decode_output(&output.stdout).trim().to_string())
+    Ok(crate::console::decode_output(&output.stdout)
+        .trim()
+        .to_string())
 }
 
 #[cfg(test)]

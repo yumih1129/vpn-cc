@@ -5,7 +5,7 @@ use serde_yaml::{Mapping, Value};
 use crate::config::{validate_port, Proxy, SkippedNode};
 use crate::error::{AppError, AppResult};
 
-const YAML_KEYS: [&str; 38] = [
+const YAML_KEYS: &[&str] = &[
     "name",
     "type",
     "server",
@@ -44,13 +44,46 @@ const YAML_KEYS: [&str; 38] = [
     "mptcp",
     "underlying-proxy",
     "protocol",
+    "packet-encoding",
+    "udp-over-tcp",
+    "xudp",
+    "global-padding",
+    "authenticated-length",
+    "encryption",
+    "public-key",
+    "short-id",
+    "fingerprint",
+    "name-cert-verify",
+    "certificate",
+    "private-key",
+    "hop-interval",
+    "obfs-min-packet-size",
+    "obfs-max-packet-size",
+    "ws-path",
+    "ws-headers",
+    "http-opts",
+    "h2-opts",
+    "udp-mtu",
+    "cwnd",
 ];
 
-const EXTRA_OPTION_KEYS: [&str; 4] = [
-    "protocol-param",
-    "obfs-param",
-    "h2-opts",
-    "http-opts",
+const EXTRA_OPTION_KEYS: &[&str] = &["protocol-param", "obfs-param", "h2-opts", "http-opts"];
+
+const KNOWN_TYPES: &[&str] = &[
+    "ss",
+    "ssr",
+    "vmess",
+    "vless",
+    "trojan",
+    "hysteria",
+    "hysteria2",
+    "snell",
+    "tuic",
+    "wireguard",
+    "anytls",
+    "socks5",
+    "http",
+    "socks",
 ];
 
 pub fn parse_yaml_subscription(
@@ -90,8 +123,10 @@ fn normalize_yaml_proxy(input: &Value) -> AppResult<Proxy> {
     let map = input
         .as_mapping()
         .ok_or_else(|| AppError::bad_request("节点不是有效对象"))?;
-    let name = scalar_string(map, "name").ok_or_else(|| AppError::bad_request("节点缺少名称、类型或服务器"))?;
-    let kind = scalar_string(map, "type").ok_or_else(|| AppError::bad_request("节点缺少名称、类型或服务器"))?;
+    let name = scalar_string(map, "name")
+        .ok_or_else(|| AppError::bad_request("节点缺少名称、类型或服务器"))?;
+    let kind = scalar_string(map, "type")
+        .ok_or_else(|| AppError::bad_request("节点缺少名称、类型或服务器"))?;
     let server = scalar_string(map, "server")
         .ok_or_else(|| AppError::bad_request("节点缺少名称、类型或服务器"))?;
     let port = yaml_port(map.get(Value::String("port".to_string())));
@@ -101,7 +136,9 @@ fn normalize_yaml_proxy(input: &Value) -> AppResult<Proxy> {
             continue;
         }
         if let Some(value) = map.get(Value::String(key.to_string())) {
-            options.insert(key.to_string(), yaml_to_json(value)?);
+            let mut converted = yaml_to_json(value)?;
+            coerce_bool_field(key, &mut converted);
+            options.insert(key.to_string(), converted);
         }
     }
     normalize_common(Proxy {
@@ -116,12 +153,34 @@ fn normalize_yaml_proxy(input: &Value) -> AppResult<Proxy> {
 pub(crate) fn normalize_common(mut proxy: Proxy) -> AppResult<Proxy> {
     proxy.name = proxy.name.trim().to_string();
     proxy.kind = proxy.kind.trim().to_lowercase();
+    match proxy.kind.as_str() {
+        "hy2" => proxy.kind = "hysteria2".to_string(),
+        "shadowsocks" => proxy.kind = "ss".to_string(),
+        _ => {}
+    }
     proxy.server = proxy.server.trim().to_string();
     if proxy.name.is_empty() || proxy.kind.is_empty() || proxy.server.is_empty() {
         return Err(AppError::bad_request("节点缺少名称、类型或服务器"));
     }
-    if proxy.name.contains('\n') || proxy.name.contains('\r') {
+    if proxy.name.chars().any(|ch| ch.is_control()) {
         return Err(AppError::bad_request("节点名称包含非法字符"));
+    }
+    if proxy.name.chars().count() > 128 {
+        return Err(AppError::bad_request("节点名称过长"));
+    }
+    if proxy
+        .server
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+        || proxy.server.chars().count() > 255
+    {
+        return Err(AppError::bad_request("节点服务器地址无效"));
+    }
+    if !KNOWN_TYPES.contains(&proxy.kind.as_str()) {
+        return Err(AppError::bad_request(format!(
+            "不支持的节点类型：{}",
+            proxy.kind
+        )));
     }
     proxy.port = validate_port(proxy.port as u32, "节点端口")?;
     if !proxy.options.contains_key("servername") {
@@ -132,6 +191,22 @@ pub(crate) fn normalize_common(mut proxy: Proxy) -> AppResult<Proxy> {
         proxy.options.remove("sni");
     }
     Ok(proxy)
+}
+
+fn coerce_bool_field(key: &str, value: &mut serde_json::Value) {
+    if !matches!(
+        key,
+        "tls" | "skip-cert-verify" | "udp" | "tfo" | "mptcp" | "udp-over-tcp" | "xudp"
+    ) {
+        return;
+    }
+    if let Some(text) = value.as_str() {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => *value = serde_json::Value::Bool(true),
+            "false" | "0" | "no" | "off" => *value = serde_json::Value::Bool(false),
+            _ => {}
+        }
+    }
 }
 
 fn scalar_string(map: &Mapping, key: &str) -> Option<String> {

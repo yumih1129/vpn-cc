@@ -77,7 +77,10 @@ pub fn platform_data_directory() -> PathBuf {
         return base.join("RelayScope");
     }
     if cfg!(target_os = "macos") {
-        return home.join("Library").join("Application Support").join("RelayScope");
+        return home
+            .join("Library")
+            .join("Application Support")
+            .join("RelayScope");
     }
     let base = env_value("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -143,14 +146,16 @@ static CONFIG_ENV_KEYS: std::sync::OnceLock<std::sync::Mutex<std::collections::H
     std::sync::OnceLock::new();
 
 pub fn mark_env_file_key(key: &str) {
-    let slot = CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let slot =
+        CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     if let Ok(mut guard) = slot.lock() {
         guard.insert(key.to_string());
     }
 }
 
 pub fn env_file_key_loaded(key: &str) -> bool {
-    let slot = CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let slot =
+        CONFIG_ENV_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
     slot.lock().ok().is_some_and(|guard| guard.contains(key))
 }
 
@@ -282,9 +287,15 @@ pub fn normalize_core_dir(raw: &str) -> String {
 }
 
 fn home_directory() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    } else {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+    }
 }
 
 pub fn save_core_dir(raw: &str) -> AppResult<()> {
@@ -357,11 +368,6 @@ pub fn core_candidates(kind: CoreKind) -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join(name));
-        }
-    }
     candidates
 }
 
@@ -421,8 +427,14 @@ mod tests {
     #[test]
     fn resolves_relative_and_absolute_core_dir() {
         let root = Path::new("/opt/vpn-cc");
-        assert_eq!(resolve_core_dir(root, None), PathBuf::from("/opt/vpn-cc/core"));
-        assert_eq!(resolve_core_dir(root, Some("  ")), PathBuf::from("/opt/vpn-cc/core"));
+        assert_eq!(
+            resolve_core_dir(root, None),
+            PathBuf::from("/opt/vpn-cc/core")
+        );
+        assert_eq!(
+            resolve_core_dir(root, Some("  ")),
+            PathBuf::from("/opt/vpn-cc/core")
+        );
         assert_eq!(
             resolve_core_dir(root, Some("cores/xray")),
             PathBuf::from("/opt/vpn-cc/cores/xray")
@@ -431,7 +443,10 @@ mod tests {
             resolve_core_dir(root, Some("/data/vpn/cores")),
             PathBuf::from("/data/vpn/cores")
         );
-        assert_eq!(resolve_core_dir(root, Some("core")), PathBuf::from("/opt/vpn-cc/core"));
+        assert_eq!(
+            resolve_core_dir(root, Some("core")),
+            PathBuf::from("/opt/vpn-cc/core")
+        );
     }
 
     #[test]
@@ -475,7 +490,10 @@ mod tests {
                 Some("/config/mihomo".to_string())
             )
         );
-        let empty_override = vec!["CORE_DIR=\n".to_string(), "CORE_DIR=/root/core\n".to_string()];
+        let empty_override = vec![
+            "CORE_DIR=\n".to_string(),
+            "CORE_DIR=/root/core\n".to_string(),
+        ];
         assert_eq!(
             env_values_from_files(&empty_override),
             (Some("/root/core".to_string()), None),
