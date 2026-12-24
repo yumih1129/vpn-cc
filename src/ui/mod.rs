@@ -499,7 +499,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     if !geo_ready {
         app.push_toast(
             ToastLevel::Info,
-            "Geo 数据缺失：已在后台开始下载".to_string(),
+            "Geo 数据不可用：已在后台开始下载".to_string(),
         );
     }
 
@@ -579,13 +579,9 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         let core = core.clone();
                         let sender = sender.clone();
                         let busy = control_busy.clone();
-                        let action_lock = app.action_lock.clone();
                         let generation = app.background_generation();
                         tokio::spawn(async move {
-                            let stop_result = {
-                                let _guard = action_lock.lock().await;
-                                core.stop().await
-                            };
+                            let stop_result = core.stop().await;
                             let result = match stop_result {
                                 Ok(()) => {
                                     let last_error = core.status().last_error;
@@ -610,9 +606,6 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                     }
                                 }
                                 Err(error) => {
-                                    if error.code == 409 {
-                                        crate::cli::requeue_control_request_if_empty(&paths::stop_request_path(), owner);
-                                    }
                                     let status = core.status();
                                     let message = if status.state == CoreState::Stopped {
                                         let proxy_failed = status.system_proxy.enabled
@@ -883,8 +876,14 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         dirty = true;
                         nodes_refresh_pending = true;
                         if !app.status.running {
+                            core.detach_live_monitor();
+                            app.logs.clear();
+                        } else if core.external_running() {
                             app.logs = core.tail_log_file(200).into_iter().collect();
                         }
+                    }
+                    if app.status.running {
+                        core.attach_live_monitor();
                     }
                     if core.external_running() {
                         external_logs_tick = external_logs_tick.wrapping_add(1);

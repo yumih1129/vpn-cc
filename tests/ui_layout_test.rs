@@ -28,6 +28,27 @@ fn lock_core_layout() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn set_core_executable(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)
+            .expect("读取核心文件权限")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("设置核心文件可执行权限");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn write_core_file(path: &std::path::Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).expect("写入核心文件");
+    set_core_executable(path);
+}
+
 struct CoreFileGuard {
     path: std::path::PathBuf,
     backup: Option<Vec<u8>>,
@@ -49,6 +70,7 @@ impl Drop for CoreFileGuard {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = std::fs::write(&self.path, bytes);
+                set_core_executable(&self.path);
             }
             None => {
                 let _ = std::fs::remove_file(&self.path);
@@ -1596,7 +1618,7 @@ fn external_core_file_change_refreshes_runtime_state() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("创建临时目录");
     let core_file = dir.join("mihomo");
-    std::fs::write(&core_file, b"v1").expect("写入临时核心");
+    write_core_file(&core_file, b"v1");
     let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
     let core = MihomoCore::new(
         store.clone(),
@@ -1608,7 +1630,7 @@ fn external_core_file_change_refreshes_runtime_state() {
     let mut app = App::new(core, store);
     app.core_version = "old".to_string();
     app.core_version_pending = false;
-    std::fs::write(&core_file, b"v2-updated").expect("替换临时核心");
+    write_core_file(&core_file, b"v2-updated");
     assert!(app.poll_store_changes(), "核心文件变化应触发运行时状态刷新");
     assert!(app.core_version.is_empty());
     assert!(app.core_version_pending);
@@ -1991,7 +2013,7 @@ fn core_info_block_layout_and_inline_dir_edit() {
         "监听端口",
         "7890",
         "进程号",
-        "未找到",
+        "未就绪",
     ] {
         assert!(
             compact_text.contains(expected),
@@ -2035,16 +2057,18 @@ fn core_info_block_layout_and_inline_dir_edit() {
     );
 
     std::fs::create_dir_all(&core_dir).expect("创建核心目录");
-    std::fs::write(&core_file, b"stub").expect("写入核心文件");
+    write_core_file(&core_file, b"stub");
     let terminal = render_sized(&mut app, 120, 32);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
-        compact_text.contains("文件状态") && compact_text.contains("已找到"),
-        "找到核心文件后运行状态网格应显示已找到：{compact_text}"
+        compact_text.contains("文件状态") && compact_text.contains("已就绪"),
+        "找到核心文件后运行状态网格应显示已就绪：{compact_text}"
     );
+    let (_, status_y) = locate(&terminal, "文件状态").expect("未找到文件状态标签");
+    let status_row = compact(&row_text(&terminal, status_y));
     assert!(
-        !compact_text.contains("未找到"),
-        "找到核心文件后不应再出现未找到：{compact_text}"
+        !status_row.contains("未就绪"),
+        "找到核心文件后文件状态不应再显示未就绪：{status_row}"
     );
     let relative = core_file
         .strip_prefix(paths::layout_root())
@@ -2072,7 +2096,7 @@ fn core_info_block_layout_and_inline_dir_edit() {
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
         compact_text.contains("核心类型：")
-            && compact_text.contains("状态未找到")
+            && compact_text.contains("状态未就绪")
             && compact_text.contains("端口7890"),
         "72x22 下核心信息与运行状态网格仍应可读（窄屏网格用短标签）：{compact_text}"
     );
@@ -2437,11 +2461,14 @@ fn cdn_and_core_list_panels_and_keys() {
     let header_progress_x = x_of(header_y, "进度");
     for label in ["mihomo", "xray", "sing-box", "Geo数据"] {
         let y = row_after(header_y + 1, label);
-        let installed = compact(&row_text(&terminal, y)).contains("✓已安装");
+        let row = compact(&row_text(&terminal, y));
+        let installed = row.contains("已就绪");
         let needle = if installed {
-            "✓已安装"
+            "已就绪"
+        } else if row.contains("校验失败") {
+            "校验失败"
         } else {
-            "↓未安装"
+            "未就绪"
         };
         assert_eq!(
             x_of(y, needle),
@@ -2453,16 +2480,15 @@ fn cdn_and_core_list_panels_and_keys() {
             31,
             "{label} 的名称列起点应一致（仅 1 列选择列）"
         );
-        let row = compact(&row_text(&terminal, y));
-        if row.contains("✓已安装") {
+        if installed {
             assert!(
                 row.contains("██████████100%"),
-                "{label} 已安装行的进度应为满条 100%：{row}"
+                "{label} 已就绪行的进度应为满条 100%：{row}"
             );
         } else {
             assert!(
                 row.contains("░░░░░░░░░░0%"),
-                "{label} 未安装行的进度应为空条 0%：{row}"
+                "{label} 未就绪行的进度应为空条 0%：{row}"
             );
         }
         let bar = if row.contains("██████████") {
@@ -2529,7 +2555,7 @@ fn cdn_and_core_list_panels_and_keys() {
     );
     assert!(
         !compact_text.contains("线路不可用") && !compact_text.contains("[mihomo]"),
-        "状态列只保留已安装/未安装，不显示下载子命令输出：{compact_text}"
+        "状态列只保留规范文件状态，不显示下载子命令输出：{compact_text}"
     );
     assert!(
         compact_text.contains("Esc取消"),
@@ -2584,7 +2610,7 @@ fn cdn_and_core_list_panels_and_keys() {
             vec![vpn_cc::app::AppCommand::InstallCore(
                 vpn_cc::app::InstallTarget::ALL[index]
             )],
-            "未安装项按 Enter 应触发下载"
+            "未就绪项按 Enter 应触发下载"
         );
     }
     if let Some(index) = (0..vpn_cc::app::InstallTarget::ALL.len())
@@ -2593,12 +2619,12 @@ fn cdn_and_core_list_panels_and_keys() {
         app.list_selected = index;
         app.toast = None;
         let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(commands.is_empty(), "已安装项按 Enter 不应重新下载");
+        assert!(commands.is_empty(), "已就绪项按 Enter 不应重新下载");
         assert!(
             app.toast
                 .as_ref()
-                .is_some_and(|toast| toast.message.contains("已安装")),
-            "已安装项按 Enter 应提示无需重新下载"
+                .is_some_and(|toast| toast.message.contains("已就绪")),
+            "已就绪项按 Enter 应提示无需重新下载"
         );
     }
     app.list_selected = 0;
@@ -2626,7 +2652,7 @@ fn cdn_and_core_list_panels_and_keys() {
         let terminal = render_sized(&mut app, 120, 40);
         assert!(
             compact(&buffer_text(&terminal)).contains("按u更新→v26.11.9"),
-            "有新版本的已安装项选中时应提示按 u 更新"
+            "有新版本的已就绪项选中时应提示按 u 更新"
         );
     }
     let commands = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
@@ -2657,7 +2683,7 @@ fn cdn_and_core_list_panels_and_keys() {
             vec![vpn_cc::app::AppCommand::InstallCore(
                 vpn_cc::app::InstallTarget::Geo
             )],
-            "已安装的 Geo 数据按 u 应直接触发重新下载"
+            "已就绪的 Geo 数据按 u 应直接触发重新下载"
         );
         assert!(
             app.toast
@@ -2686,15 +2712,15 @@ fn cdn_and_core_list_panels_and_keys() {
         let terminal = render_sized(&mut app, 120, 40);
         assert!(
             compact(&buffer_text(&terminal)).contains("按u重新下载（无版本号）"),
-            "已安装 Geo 选中行应提示按 u 重新下载（无版本号）"
+            "已就绪 Geo 选中行应提示按 u 重新下载（无版本号）"
         );
     } else {
-        assert!(commands.is_empty(), "未安装 Geo 时按 u 不应下载");
+        assert!(commands.is_empty(), "未就绪 Geo 时按 u 不应下载");
         assert!(
             app.toast
                 .as_ref()
-                .is_some_and(|toast| toast.message.contains("未安装")),
-            "未安装 Geo 按 u 应提示按 Enter 下载"
+                .is_some_and(|toast| toast.message.contains("未就绪")),
+            "未就绪 Geo 按 u 应提示按 Enter 下载"
         );
     }
     app.update_state.clear();

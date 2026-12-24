@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, CdnRow, CoreField, InstallTarget, MirrorProbeState, UpdateState};
+use crate::core::asset::AssetStatus;
 use crate::core::CoreKind;
 use crate::paths;
 use crate::store::lock_store;
@@ -98,8 +99,8 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
         store.settings().core_type
     };
     let dir = paths::core_dir();
-    let file_path = dir.join(kind.file_name());
-    let ready = file_path.is_file();
+    let file_path = app.core.core_file_target(kind);
+    let status = app.target_status(InstallTarget::Core(kind));
     let file_label = display_path(&file_path);
 
     let version = if app.core_version.is_empty() {
@@ -231,13 +232,21 @@ fn info_block(frame: &mut Frame, area: Rect, app: &App) {
         dir_cell,
     );
     let file_width = (file_cell.width as usize).saturating_sub(display_width("核心文件："));
-    let (file_value, file_style) = if ready {
-        (
+    let (file_value, file_style) = match status {
+        AssetStatus::Ready => (
             truncate_width(&file_label, file_width),
             Style::default().fg(theme.success),
-        )
-    } else {
-        ("—".to_string(), Style::default().fg(theme.danger))
+        ),
+        AssetStatus::Invalid => (
+            truncate_width(&file_label, file_width),
+            Style::default().fg(theme.danger),
+        ),
+        AssetStatus::Downloading if file_path.exists() => (
+            truncate_width(&file_label, file_width),
+            Style::default().fg(theme.accent),
+        ),
+        AssetStatus::Downloading => ("—".to_string(), Style::default().fg(theme.accent)),
+        _ => ("—".to_string(), Style::default().fg(theme.danger)),
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -292,7 +301,7 @@ fn runtime_block(frame: &mut Frame, area: Rect, app: &App) {
         let store = lock_store(&app.store);
         store.settings().core_type
     };
-    let ready = paths::core_dir().join(kind.file_name()).is_file();
+    let file_status = app.target_status(InstallTarget::Core(kind));
     let status = &app.status;
     let port_focused = app.core_focus == CoreField::Port;
     let port_value = if app.port_editing {
@@ -301,8 +310,9 @@ fn runtime_block(frame: &mut Frame, area: Rect, app: &App) {
         status.mixed_port.to_string()
     };
     let cells = [
-        info_grid::InfoCell::new("文件状态", if ready { "已找到" } else { "未找到" })
-            .short_label("状态"),
+        info_grid::InfoCell::new("文件状态", file_status.label())
+            .short_label("状态")
+            .value_color(asset_status_color(app, file_status)),
         info_grid::InfoCell::new("监听端口", port_value)
             .short_label("端口")
             .focused(port_focused)
@@ -638,22 +648,19 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
             ]),
         ));
     }
-    let core_dir = paths::core_dir();
     let runtime_dir = paths::runtime_dir();
     for (index, target) in InstallTarget::ALL.iter().enumerate() {
         let selected = focused && app.list_selected == index;
-        let installed = match target {
-            InstallTarget::Core(kind) => core_dir.join(kind.file_name()).is_file(),
-            InstallTarget::Geo => {
-                crate::core::geo::is_ready_for(&runtime_dir, app.core.core_kind())
-            }
-        };
+        let status = app.target_status(*target);
+        let installed = status.is_ready();
         let installing = app
             .install_task
             .as_ref()
             .filter(|task| task.target == *target);
         let tail_text = match target {
-            InstallTarget::Core(kind) => display_path(&core_dir.join(kind.file_name())),
+            InstallTarget::Core(kind) => {
+                display_path(&app.core.core_file_target(*kind))
+            }
             InstallTarget::Geo => display_path(&runtime_dir.join("GeoSite.dat")),
         };
         let failed_reason = app
@@ -675,6 +682,8 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 format!("下载失败：{reason}")
             }
+        } else if status == AssetStatus::Downloading {
+            "下载中…".to_string()
         } else if installed {
             if selected {
                 match app.update_state.get(target) {
@@ -694,15 +703,16 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
                 tail_text
             }
         } else if selected {
-            "Enter 下载".to_string()
+            if status == AssetStatus::Invalid {
+                "Enter 重新下载".to_string()
+            } else {
+                "Enter 下载".to_string()
+            }
         } else {
             String::new()
         };
-        let (status_text, status_style) = if installed {
-            ("✓ 已安装".to_string(), status_style(app, true))
-        } else {
-            ("↓ 未安装".to_string(), status_style(app, false))
-        };
+        let status_text = status.label().to_string();
+        let status_style = asset_status_style(app, status);
         let name_style = if selected {
             Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
         } else {
@@ -841,13 +851,18 @@ fn fill_selection(
     Line::from(spans).style(Style::default().bg(theme.highlight_bg))
 }
 
-fn status_style(app: &App, installed: bool) -> Style {
+fn asset_status_color(app: &App, status: AssetStatus) -> ratatui::style::Color {
     let theme = app.theme;
-    if installed {
-        Style::default().fg(theme.success)
-    } else {
-        Style::default().fg(theme.muted)
+    match status {
+        AssetStatus::Ready => theme.success,
+        AssetStatus::Downloading => theme.accent,
+        AssetStatus::Invalid => theme.danger,
+        AssetStatus::NotReady => theme.muted,
     }
+}
+
+fn asset_status_style(app: &App, status: AssetStatus) -> Style {
+    Style::default().fg(asset_status_color(app, status))
 }
 
 fn probe_text(app: &App, prefix: &str) -> (String, Style) {

@@ -5,16 +5,27 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
 
 usage() {
-  echo "usage: bash scripts/package-mac.sh [output-name]"
+  echo "usage: bash scripts/package-mac.sh [--stop-only] [output-name]"
   echo "  output-name defaults to vpn-cc; written to dist/<output-name>"
+  echo "  --stop-only  stop running vpn-cc instances and exit"
 }
 
+stop_only=0
 case "${1:-}" in
   -h|--help)
     usage
     exit 0
     ;;
+  --stop-only)
+    stop_only=1
+    shift
+    ;;
 esac
+if [ "$stop_only" -ne 0 ] && [ "$#" -gt 0 ]; then
+  echo "unexpected argument: '$1'" >&2
+  usage >&2
+  exit 1
+fi
 
 name="${1:-vpn-cc}"
 invalid_name=0
@@ -36,21 +47,23 @@ if [ "$(uname -s)" != "Darwin" ]; then
   exit 1
 fi
 
-if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-  echo "cargo/rustc not found; install the Rust toolchain first (see README: 安装)" >&2
-  exit 1
-fi
-
-host="$(rustc -vV | awk '/^host:/ { print $2 }')"
-if [ -z "$host" ]; then
-  echo "cannot resolve rustc host target" >&2
-  exit 1
-fi
-
-if command -v rustup >/dev/null 2>&1; then
-  if ! rustup target list --installed | grep -qx "$host"; then
-    echo "rust target not installed: $host (run: rustup target add $host)" >&2
+if [ "$stop_only" -eq 0 ]; then
+  if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+    echo "cargo/rustc not found; install the Rust toolchain first (see README: 安装)" >&2
     exit 1
+  fi
+
+  host="$(rustc -vV | awk '/^host:/ { print $2 }')"
+  if [ -z "$host" ]; then
+    echo "cannot resolve rustc host target" >&2
+    exit 1
+  fi
+
+  if command -v rustup >/dev/null 2>&1; then
+    if ! rustup target list --installed | grep -qx "$host"; then
+      echo "rust target not installed: $host (run: rustup target add $host)" >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -247,6 +260,9 @@ EOF
 }
 
 stop_running_vpn
+if [ "$stop_only" -ne 0 ]; then
+  exit 0
+fi
 
 if ! bash scripts/build-web.sh; then
   echo "Web UI build failed" >&2

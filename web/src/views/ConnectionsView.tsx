@@ -1,7 +1,14 @@
-import { ArrowDownToLine, ArrowUpFromLine, Cable, RefreshCw } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Activity, ArrowDownToLine, ArrowUpFromLine, Cable } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemMedia,
+  ItemTitle,
+} from '@/components/ui/item'
 import {
   Table,
   TableBody,
@@ -10,115 +17,249 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { TableEmptyState } from '@/components/table-empty-state'
 import { formatBytes, formatClock } from '@/lib/format'
+import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
 
-export function ConnectionsView({ data, refresh }: ViewProps) {
+type ConnectionsViewProps = ViewProps & {
+  coreBusy: string | null
+  onStartCore: () => void
+  onStopCore: () => void
+}
+
+export function ConnectionsView({
+  data,
+  refresh,
+  coreBusy,
+  onStartCore,
+  onStopCore,
+}: ConnectionsViewProps) {
   const { connections, status } = data
   const rows = connections.connections
+  const [activeIndex, setActiveIndex] = useState<number | null>(null)
+  const activeRowRef = useRef<HTMLTableRowElement>(null)
   const history =
     connections.connectionHistory === true ||
     (status.core.running && status.kind === 'xray' && !connections.bytesKnown)
   const connectionLabel = history ? '访问日志记录' : '活动连接'
+  const coreActionDisabled =
+    coreBusy !== null ||
+    status.core.busy ||
+    (status.core.running
+      ? status.core.state !== 'running'
+      : status.core.state !== 'stopped')
+
+  useEffect(() => {
+    if (rows.length === 0) {
+      setActiveIndex(null)
+      return
+    }
+    setActiveIndex((current) =>
+      current === null ? null : Math.min(current, rows.length - 1),
+    )
+  }, [rows.length])
+
+  useEffect(() => {
+    if (activeIndex !== null) {
+      activeRowRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  }, [activeIndex])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      if (
+        target?.closest(
+          'input, textarea, select, [contenteditable="true"], [role="listbox"], [role="option"]',
+        )
+      ) {
+        return
+      }
+      const key = event.key.toLowerCase()
+      if (key === 'r') {
+        event.preventDefault()
+        void refresh()
+        return
+      }
+      if (key === 's') {
+        event.preventDefault()
+        if (!coreActionDisabled) {
+          if (status.core.running) onStopCore()
+          else onStartCore()
+        }
+        return
+      }
+      if (target?.closest('button, a, [role="button"]')) return
+      if (rows.length === 0) return
+      if (key === 'arrowdown' || key === 'j') {
+        event.preventDefault()
+        setActiveIndex((current) =>
+          current === null ? 0 : Math.min(rows.length - 1, current + 1),
+        )
+        return
+      }
+      if (key === 'arrowup' || key === 'k') {
+        event.preventDefault()
+        setActiveIndex((current) =>
+          current === null ? 0 : Math.max(0, current - 1),
+        )
+        return
+      }
+      if (key === 'home') {
+        event.preventDefault()
+        setActiveIndex(0)
+        return
+      }
+      if (key === 'end') {
+        event.preventDefault()
+        setActiveIndex(rows.length - 1)
+        return
+      }
+      if (key === 'pagedown') {
+        event.preventDefault()
+        setActiveIndex((current) => Math.min(rows.length - 1, (current ?? -1) + 10))
+        return
+      }
+      if (key === 'pageup') {
+        event.preventDefault()
+        setActiveIndex((current) => Math.max(0, (current ?? rows.length) - 10))
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    coreActionDisabled,
+    onStartCore,
+    onStopCore,
+    refresh,
+    rows.length,
+    status.core.running,
+  ])
   return (
-    <div className="space-y-6">
-      <div className="grid gap-5 sm:grid-cols-3">
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription className="flex items-center gap-2">
-              <Cable className="h-4 w-4" /> {connectionLabel}
-            </CardDescription>
-            <CardTitle className="text-2xl">{rows.length}</CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            {history
-              ? 'Xray 访问日志历史，不代表当前仍活跃的连接'
-              : status.core.running
-                ? '每秒自动刷新'
-                : '核心未运行，当前无活动连接'}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription className="flex items-center gap-2">
-              <ArrowDownToLine className="h-4 w-4" /> 累计下载
-            </CardDescription>
-            <CardTitle className="text-2xl">
+    <div className="flex h-full min-h-0 flex-col gap-4">
+      <div className="grid shrink-0 gap-3 sm:grid-cols-3">
+        <Item variant="muted" className="flex-nowrap justify-between">
+          <ItemContent className="flex-row items-center gap-2">
+            <ItemMedia
+              variant="icon"
+              className="size-8 rounded-lg bg-muted/60 text-muted-foreground"
+            >
+              <Cable className="size-4" />
+            </ItemMedia>
+            <ItemTitle className="text-sm font-normal text-muted-foreground">{connectionLabel}</ItemTitle>
+          </ItemContent>
+          <ItemActions>
+            <span className="font-mono text-base font-semibold tabular-nums text-amber-500">
+              {rows.length}
+            </span>
+          </ItemActions>
+        </Item>
+        <Item variant="muted" className="flex-nowrap justify-between">
+          <ItemContent className="flex-row items-center gap-2">
+            <ItemMedia
+              variant="icon"
+              className="size-8 rounded-lg bg-muted/60 text-muted-foreground"
+            >
+              <ArrowDownToLine className="size-4" />
+            </ItemMedia>
+            <ItemTitle className="text-sm font-normal text-muted-foreground">累计下载</ItemTitle>
+          </ItemContent>
+          <ItemActions>
+            <span className="font-mono text-base font-semibold tabular-nums text-sky-600 dark:text-sky-400">
               {formatBytes(connections.downloadTotal)}
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="text-xs text-muted-foreground">
-            {history
-              ? '访问日志中的历史流量，不是单连接实时统计'
-              : connections.bytesKnown
-                ? '来自核心统计数据'
-                : '当前核心不提供单连接流量'}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardDescription className="flex items-center gap-2">
-              <ArrowUpFromLine className="h-4 w-4" /> 累计上传
-            </CardDescription>
-            <CardTitle className="text-2xl">{formatBytes(connections.uploadTotal)}</CardTitle>
-          </CardHeader>
-          <CardContent className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>{history ? '来自 Xray 访问日志历史' : '实时推送自核心事件流'}</span>
-            <Button variant="ghost" size="sm" onClick={() => void refresh()}>
-              <RefreshCw className="h-3.5 w-3.5" /> 刷新
-            </Button>
-          </CardContent>
-        </Card>
+            </span>
+          </ItemActions>
+        </Item>
+        <Item variant="muted" className="flex-nowrap justify-between">
+          <ItemContent className="flex-row items-center gap-2">
+            <ItemMedia
+              variant="icon"
+              className="size-8 rounded-lg bg-muted/60 text-muted-foreground"
+            >
+              <ArrowUpFromLine className="size-4" />
+            </ItemMedia>
+            <ItemTitle className="text-sm font-normal text-muted-foreground">累计上传</ItemTitle>
+          </ItemContent>
+          <ItemActions>
+            <span className="font-mono text-base font-semibold tabular-nums text-violet-600 dark:text-violet-400">
+              {formatBytes(connections.uploadTotal)}
+            </span>
+          </ItemActions>
+        </Item>
       </div>
 
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">{history ? '访问日志历史' : '连接监控'}</CardTitle>
-          <CardDescription>
-            {history ? 'Xray 日志中的历史访问记录，不代表连接仍活跃' : '目标、进程、代理链路与流量'}
-          </CardDescription>
+      <Card className="min-h-0 flex-1 flex-col gap-0 py-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="shrink-0 px-4 pt-4 pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Activity className="h-4 w-4" />
+            {history ? '访问日志历史' : '连接监控'}
+          </CardTitle>
         </CardHeader>
-        <CardContent>
-          <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
-            <Table>
-              <TableHeader>
+        <CardContent className="flex min-h-0 flex-1 flex-col px-4 pb-4">
+          <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/60 bg-background/25 [&_[data-slot=table-container]]:overflow-visible">
+            <Table className="min-w-[1080px] table-fixed">
+              <colgroup>
+                <col style={{ width: 300 }} />
+                <col style={{ width: 140 }} />
+                <col style={{ width: 80 }} />
+                <col style={{ width: 300 }} />
+                <col style={{ width: 110 }} />
+                <col style={{ width: 100 }} />
+                <col style={{ width: 110 }} />
+              </colgroup>
+              <TableHeader className="sticky top-0 z-10 bg-muted">
                 <TableRow>
-                  <TableHead className="min-w-[220px]">目标</TableHead>
-                  <TableHead>进程</TableHead>
-                  <TableHead>网络</TableHead>
-                  <TableHead className="min-w-[180px]">代理链路</TableHead>
-                  <TableHead className="text-right">下载</TableHead>
-                  <TableHead className="text-right">上传</TableHead>
-                  <TableHead>开始时间</TableHead>
+                  <TableHead>目标</TableHead>
+                  <TableHead className="text-center">进程</TableHead>
+                  <TableHead className="text-center">网络</TableHead>
+                  <TableHead className="text-center">代理链路</TableHead>
+                  <TableHead className="text-center">下载</TableHead>
+                  <TableHead className="text-center">上传</TableHead>
+                  <TableHead className="text-center">开始时间</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody>
+              <TableBody className="[&_tr:last-child]:border-b!">
                 {rows.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={7} className="h-32 text-center text-muted-foreground">
-                      {history
-                        ? '当前没有 Xray 访问日志记录'
-                        : status.core.running
-                          ? '当前无活动连接'
-                          : '核心未运行，启动核心后显示活动连接'}
+                    <TableCell colSpan={7} className="h-[320px] p-0">
+                      <TableEmptyState
+                        title={
+                          history
+                            ? '暂无访问日志'
+                            : status.core.running
+                              ? '暂无活动连接'
+                              : '核心未运行'
+                        }
+                        description={
+                          history
+                            ? '当前没有 Xray 访问日志记录'
+                            : status.core.running
+                              ? '当前没有活动连接'
+                              : '启动核心后显示活动连接'
+                        }
+                      />
                     </TableCell>
                   </TableRow>
                 ) : (
-                  rows.map((row) => (
-                    <TableRow key={row.id}>
-                      <TableCell>
-                        <div className="font-mono text-xs">
-                          {row.host}:{row.port}
-                        </div>
+                  rows.map((row, index) => (
+                    <TableRow
+                      key={row.id}
+                      ref={index === activeIndex ? activeRowRef : undefined}
+                      className={cn(index === activeIndex && 'bg-muted/60')}
+                    >
+                      <TableCell className="truncate font-mono text-xs">
+                        {row.host}:{row.port}
                       </TableCell>
-                      <TableCell className="max-w-[180px] truncate text-xs" title={row.process}>
+                      <TableCell className="truncate text-center text-xs">
                         {row.process}
                       </TableCell>
-                      <TableCell>
+                      <TableCell className="text-center">
                         <Badge variant="secondary">{row.network}</Badge>
                       </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap items-center gap-1">
+                      <TableCell className="text-center">
+                        <div className="flex flex-wrap items-center justify-center gap-1">
                           {row.chains.length === 0 ? (
                             <span className="text-xs text-muted-foreground">—</span>
                           ) : (
@@ -131,13 +272,13 @@ export function ConnectionsView({ data, refresh }: ViewProps) {
                           )}
                         </div>
                       </TableCell>
-                      <TableCell className="text-right font-mono text-xs">
+                      <TableCell className="text-center font-mono text-xs">
                         {connections.bytesKnown ? formatBytes(row.download) : '—'}
                       </TableCell>
-                      <TableCell className="text-right font-mono text-xs">
+                      <TableCell className="text-center font-mono text-xs">
                         {connections.bytesKnown ? formatBytes(row.upload) : '—'}
                       </TableCell>
-                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                      <TableCell className="whitespace-nowrap text-center text-xs text-muted-foreground">
                         {formatClock(row.start)}
                       </TableCell>
                     </TableRow>

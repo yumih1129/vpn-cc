@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::config::ProxyMode;
+use crate::core::asset::{self, AssetStatus};
 use crate::core::{geo, CoreEvent, CoreKind, CoreOptions, CoreState, MihomoCore};
 use crate::daemon;
 use crate::error::{AppError, AppResult};
@@ -229,7 +230,7 @@ pub enum CoreCommand {
         /// 核心类型：mihomo / xray / sing-box / all（缺省 all）
         #[arg(value_name = "KIND")]
         kinds: Vec<String>,
-        /// 重新下载已安装的核心
+        /// 重新下载已就绪的核心
         #[arg(long)]
         force: bool,
     },
@@ -320,7 +321,7 @@ async fn ensure_geo_after_start(
     if geo::is_ready_for(&runtime_dir, core.core_kind()) {
         return Ok(());
     }
-    println!("[geo] Geo 数据缺失，开始下载…");
+    println!("[geo] Geo 数据不可用，开始下载…");
     geo::ensure_downloaded(&runtime_dir, core.clone())
         .await
         .map_err(|error| {
@@ -1081,21 +1082,51 @@ fn node_json(node: &crate::config::PublicNode) -> Value {
         "selected": node.selected,
     })
 }
-fn core_target(core: &MihomoCore, override_path: Option<&PathBuf>) -> (PathBuf, bool) {
-    if let Ok(path) = core.resolve_core_path() {
-        return (path, true);
-    }
+fn core_target(core: &MihomoCore) -> (PathBuf, AssetStatus) {
     let kind = core.core_kind();
-    if kind == CoreKind::Mihomo {
-        if let Some(path) = override_path {
-            return (path.clone(), false);
-        }
-    }
-    let fallback = paths::core_candidates(kind)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| paths::core_dir().join(kind.file_name()));
-    (fallback, false)
+    let path = core.core_file_target(kind);
+    let status = asset::core_file(&path);
+    (path, status)
+}
+
+fn file_status_label(runtime: &std::path::Path, status: &geo::GeoStatus, file: &str) -> &'static str {
+    asset::geo_file(runtime, status, file).label()
+}
+
+fn geo_status_json(
+    runtime: &std::path::Path,
+    kind: CoreKind,
+    status: &geo::GeoStatus,
+) -> Value {
+    let files = geo::FILES
+        .iter()
+        .map(|file| {
+            let file_status = asset::geo_file(runtime, status, file);
+            let bytes = std::fs::metadata(runtime.join(file))
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            (
+                (*file).to_string(),
+                json!({
+                    "status": file_status,
+                    "statusLabel": file_status.label(),
+                    "bytes": bytes,
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let overall = asset::aggregate(
+        geo::files_for(kind)
+            .iter()
+            .map(|file| asset::geo_file(runtime, status, file)),
+    );
+    json!({
+        "dir": runtime.display().to_string(),
+        "status": overall,
+        "statusLabel": overall.label(),
+        "files": files,
+        "hint": geo::install_hint_for(runtime, kind),
+    })
 }
 
 pub async fn run(cli: Cli) -> AppResult<()> {
@@ -1295,18 +1326,18 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 store.summary()
             };
             let kind = core.core_kind();
-            let (expected, found) = core_target(&core, cli.core_path.as_ref());
+            let (expected, file_status) = core_target(&core);
             let version = if status.running && !status.version.is_empty() {
                 status.version.clone()
-            } else if found {
+            } else if file_status.is_ready() {
                 crate::core::probe_version(kind, &expected)
                     .await
                     .unwrap_or_default()
             } else {
                 String::new()
             };
-            let geo_status = geo::status(&paths::runtime_dir());
-            let hint = geo::install_hint_for(&paths::runtime_dir(), kind);
+            let runtime = paths::runtime_dir();
+            let geo_status = geo::status(&runtime);
             if json {
                 print_json(&json!({
                     "core": {
@@ -1316,7 +1347,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "kind": kind.label(),
                         "dir": paths::core_dir().display().to_string(),
                         "path": expected.display().to_string(),
-                        "fileFound": expected.is_file(),
+                        "fileStatus": file_status,
+                        "fileStatusLabel": file_status.label(),
                         "version": version,
                         "lastError": status.last_error,
                     },
@@ -1325,13 +1357,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "mode": status.proxy_mode.as_str(),
                         "modeLabel": status.proxy_mode.label(),
                     },
-                    "geo": {
-                        "dir": paths::runtime_dir().display().to_string(),
-                        "geosite": geo_status.geosite,
-                        "mmdb": geo_status.mmdb,
-                        "geoip": geo_status.geoip,
-                        "hint": hint,
-                    },
+                    "geo": geo_status_json(&runtime, kind, &geo_status),
                     "systemProxy": { "enabled": status.system_proxy.enabled },
                     "runMode": run_mode,
                     "hostPid": daemon.as_ref().map(|info| info.pid),
@@ -1372,25 +1398,20 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             println!(
                 "核心文件：{}（{}）",
                 expected.display(),
-                if expected.is_file() {
-                    "已找到"
-                } else {
-                    "未找到"
-                }
+                file_status.label()
             );
             println!("代理模式：{}", status.proxy_mode.label());
-            println!(
-                "Geo 数据：GeoSite.dat {}，Country.mmdb {}，geoip.dat {}（{}）",
-                if geo_status.geosite {
-                    "就绪"
-                } else {
-                    "缺失"
-                },
-                if geo_status.mmdb { "就绪" } else { "缺失" },
-                if geo_status.geoip { "就绪" } else { "缺失" },
-                paths::runtime_dir().display()
-            );
-            if let Some(hint) = hint {
+            let geo_labels = [
+                (geo::GEOSITE_FILE, "GeoSite.dat"),
+                (geo::MMDB_FILE, "Country.mmdb"),
+                (geo::GEOIP_FILE, "geoip.dat"),
+            ]
+            .map(|(file, name)| {
+                format!("{name} {}", file_status_label(&runtime, &geo_status, file))
+            })
+            .join("，");
+            println!("Geo 数据：{geo_labels}（{}）", runtime.display());
+            if let Some(hint) = geo::install_hint_for(&runtime, kind) {
                 println!("提示：{hint}");
             }
             println!(
@@ -2024,18 +2045,20 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             }
             CoreCommand::Path => {
                 let kind = core.core_kind();
-                let (path, found) = core_target(&core, cli.core_path.as_ref());
+                let (path, file_status) = core_target(&core);
                 if json {
                     print_json(&json!({
                         "kind": kind.label(),
                         "path": path.display().to_string(),
-                        "fileFound": found,
+                        "fileStatus": file_status,
+                        "fileStatusLabel": file_status.label(),
                     }));
                 } else {
                     println!("{}", path.display());
-                    if !found {
+                    if !file_status.is_ready() {
                         eprintln!(
-                            "提示：未找到核心文件；可执行 vpn-cc core install {}",
+                            "提示：核心文件{}；可执行 vpn-cc core install {}",
+                            file_status.label(),
                             kind.label()
                         );
                     }
@@ -2044,8 +2067,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             }
             CoreCommand::Version => {
                 let kind = core.core_kind();
-                let (path, found) = core_target(&core, cli.core_path.as_ref());
-                let version = if found {
+                let (path, file_status) = core_target(&core);
+                let version = if file_status.is_ready() {
                     crate::core::probe_version(kind, &path).await
                 } else {
                     None
@@ -2054,15 +2077,20 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     print_json(&json!({
                         "kind": kind.label(),
                         "path": path.display().to_string(),
-                        "fileFound": found,
+                        "fileStatus": file_status,
+                        "fileStatusLabel": file_status.label(),
                         "version": version,
                     }));
                 } else if let Some(version) = version {
                     println!("{version}");
-                } else if found {
+                } else if file_status.is_ready() {
                     println!("核心版本：未知（无法从 {} 读取版本）", path.display());
                 } else {
-                    println!("核心版本：未知（未找到 {}）", path.display());
+                    println!(
+                        "核心版本：未知（核心文件{}：{}）",
+                        file_status.label(),
+                        path.display()
+                    );
                 }
                 Ok(())
             }
@@ -2080,19 +2108,21 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 }
                 drop(_install_lock);
                 core.clear_delays();
-                let (expected, found) = core_target(&core, cli.core_path.as_ref());
+                let (expected, file_status) = core_target(&core);
                 if json {
                     print_json(&json!({
                         "ok": true,
                         "kind": parsed.label(),
                         "path": expected.display().to_string(),
-                        "fileFound": found,
+                        "fileStatus": file_status,
+                        "fileStatusLabel": file_status.label(),
                     }));
                 } else {
                     println!("已切换核心类型：{}", parsed.label());
-                    if !found {
+                    if !file_status.is_ready() {
                         println!(
-                            "未找到核心文件 {}；请自行下载后放入 {}，或执行 vpn-cc core install {}",
+                            "核心文件{} {}；请自行下载后放入 {}，或执行 vpn-cc core install {}",
+                            file_status.label(),
                             expected.display(),
                             paths::core_dir().display(),
                             parsed.label()
@@ -2125,19 +2155,21 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     drop(_install_lock);
                     let dir = paths::core_dir();
                     let kind = core.core_kind();
-                    let (expected, found) = core_target(&core, cli.core_path.as_ref());
+                    let (expected, file_status) = core_target(&core);
                     if json {
                         print_json(&json!({
                             "ok": true,
                             "dir": dir.display().to_string(),
                             "path": expected.display().to_string(),
-                            "fileFound": found,
+                            "fileStatus": file_status,
+                            "fileStatusLabel": file_status.label(),
                         }));
                     } else {
                         println!("核心目录已设置：{}", dir.display());
-                        if !found {
+                        if !file_status.is_ready() {
                             println!(
-                                "未找到核心文件 {}；请自行下载后放入核心目录，或执行 vpn-cc core install {}",
+                                "核心文件{} {}；请自行下载后放入核心目录，或执行 vpn-cc core install {}",
+                                file_status.label(),
                                 expected.display(),
                                 kind.label()
                             );
@@ -2175,45 +2207,19 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 let runtime = paths::runtime_dir();
                 let core_kind = core.core_kind();
                 let geo_status = geo::status(&runtime);
-                let size_of = |file: &str| {
-                    std::fs::metadata(runtime.join(file))
-                        .map(|meta| meta.len())
-                        .unwrap_or(0)
-                };
                 if json {
-                    print_json(&json!({
-                        "dir": runtime.display().to_string(),
-                        "files": {
-                            geo::GEOSITE_FILE: {
-                                "ready": geo_status.geosite,
-                                "bytes": size_of(geo::GEOSITE_FILE),
-                            },
-                            geo::MMDB_FILE: {
-                                "ready": geo_status.mmdb,
-                                "bytes": size_of(geo::MMDB_FILE),
-                            },
-                            geo::GEOIP_FILE: {
-                                "ready": geo_status.geoip,
-                                "bytes": size_of(geo::GEOIP_FILE),
-                            },
-                        },
-                        "hint": geo::install_hint_for(&runtime, core_kind),
-                    }));
+                    print_json(&geo_status_json(&runtime, core_kind, &geo_status));
                     return Ok(());
                 }
                 println!("Geo 目录：{}", runtime.display());
-                for (file, ready) in [
-                    (geo::GEOSITE_FILE, geo_status.geosite),
-                    (geo::MMDB_FILE, geo_status.mmdb),
-                    (geo::GEOIP_FILE, geo_status.geoip),
-                ] {
+                for file in geo::FILES {
                     let path = runtime.join(file);
                     let size = std::fs::metadata(&path)
                         .map(|meta| format!("{:.1} MB", meta.len() as f64 / 1048576.0))
                         .unwrap_or_else(|_| "—".to_string());
                     println!(
                         "{file}：{}（{}）",
-                        if ready { "就绪" } else { "缺失" },
+                        file_status_label(&runtime, &geo_status, file),
                         size
                     );
                 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Mutex;
 
+use crate::core::asset;
 use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
 use crate::install::{mirror_label, mirror_prefixes, usable_lines, DownloadProgress};
@@ -238,6 +239,15 @@ pub struct GeoStatus {
 }
 
 impl GeoStatus {
+    pub fn file_ready(&self, file: &str) -> bool {
+        match file {
+            GEOSITE_FILE => self.geosite,
+            MMDB_FILE => self.mmdb,
+            GEOIP_FILE => self.geoip,
+            _ => false,
+        }
+    }
+
     pub fn ready(&self) -> bool {
         self.geosite && self.mmdb
     }
@@ -440,7 +450,7 @@ pub fn install_hint_for(runtime_dir: &Path, kind: CoreKind) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Geo 数据未就绪（缺 {}）；GEOSITE / GEOIP 规则将被忽略，执行 vpn-cc geo install 后重启核心可恢复",
+        "Geo 数据不可用（{} 校验失败或缺失）；GEOSITE / GEOIP 规则将被忽略，执行 vpn-cc geo install 后重启核心可恢复",
         missing.join(" 与 ")
     ))
 }
@@ -622,35 +632,115 @@ fn write_ready_marker(runtime_dir: &Path, file: &str, bytes: u64, digest: &str) 
     Ok(())
 }
 
-fn finish_file(
-    runtime_dir: &Path,
-    file: &str,
-    temp: &Path,
+struct StagedGeo {
+    file: &'static str,
+    temp: Option<PathBuf>,
     bytes: u64,
-    digest: &str,
-    write_marker: bool,
-) -> AppResult<()> {
-    let target = file_path(runtime_dir, file);
-    crate::store::replace_file(temp, &target)?;
+    digest: String,
+    _download_marker: Option<asset::DownloadMarker>,
+}
+
+struct CommitBackup {
+    file: &'static str,
+    target: PathBuf,
+    backup: Option<PathBuf>,
+    old_marker: Option<Vec<u8>>,
+    installed_new: bool,
+}
+
+fn backup_path(runtime_dir: &Path, file: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    runtime_dir.join(format!("{file}.{}.{seq}.bak", std::process::id()))
+}
+
+fn clear_ready_cache(path: &Path) {
     if let Ok(mut guard) = READY_VERIFIED
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
     {
-        guard.retain(|key, _| key.path != target);
+        guard.retain(|key, _| key.path != path);
     }
-    if write_marker {
-        write_ready_marker(runtime_dir, file, bytes, digest)?;
-    }
-    Ok(())
 }
 
-fn write_marker_for_release(runtime_dir: &Path, file: &str, release: &GeoRelease) -> AppResult<()> {
-    let digest = release
-        .digests
-        .get(file)
-        .ok_or_else(|| AppError::internal(format!("Geo 发布会话缺少 {file} 的摘要")))?;
-    let bytes = fs::metadata(file_path(runtime_dir, file))?.len();
-    write_ready_marker(runtime_dir, file, bytes, digest)
+fn cleanup_staged(staged: &[StagedGeo]) {
+    for item in staged {
+        if let Some(temp) = &item.temp {
+            let _ = fs::remove_file(temp);
+        }
+    }
+}
+
+fn commit_staged(runtime_dir: &Path, staged: &[StagedGeo], write_marker: bool) -> AppResult<()> {
+    let mut backups: Vec<CommitBackup> = Vec::with_capacity(staged.len());
+    let result = (|| -> AppResult<()> {
+        for item in staged {
+            let target = file_path(runtime_dir, item.file);
+            let old_marker = fs::read(ready_path(runtime_dir, item.file)).ok();
+            let Some(temp) = &item.temp else {
+                backups.push(CommitBackup {
+                    file: item.file,
+                    target,
+                    backup: None,
+                    old_marker,
+                    installed_new: false,
+                });
+                continue;
+            };
+            let backup = if target.exists() {
+                let path = backup_path(runtime_dir, item.file);
+                fs::rename(&target, &path)?;
+                Some(path)
+            } else {
+                None
+            };
+            backups.push(CommitBackup {
+                file: item.file,
+                target: target.clone(),
+                backup,
+                old_marker,
+                installed_new: false,
+            });
+            crate::store::replace_file(temp, &target)?;
+            if let Some(last) = backups.last_mut() {
+                last.installed_new = true;
+            }
+            clear_ready_cache(&target);
+        }
+        if write_marker {
+            for item in staged {
+                write_ready_marker(runtime_dir, item.file, item.bytes, &item.digest)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        cleanup_staged(staged);
+        for backup in backups.iter().rev() {
+            if backup.installed_new {
+                let _ = fs::remove_file(&backup.target);
+            }
+            if let Some(path) = &backup.backup {
+                let _ = fs::rename(path, &backup.target);
+            }
+            let marker = ready_path(runtime_dir, backup.file);
+            match &backup.old_marker {
+                Some(body) => {
+                    let _ = crate::store::atomic_write_bytes(&marker, body, true);
+                }
+                None => {
+                    let _ = fs::remove_file(&marker);
+                }
+            }
+            clear_ready_cache(&backup.target);
+        }
+        return Err(error);
+    }
+    for backup in backups {
+        if let Some(path) = backup.backup {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
 }
 
 async fn fetch_geo_release(client: &reqwest::Client) -> AppResult<serde_json::Value> {
@@ -827,16 +917,15 @@ fn verify_geo_digest_stable(path: &Path, expected: &str) -> AppResult<u64> {
     Ok(before.len())
 }
 
-async fn download_to_runtime(
+async fn stage_geo_file(
     client: &reqwest::Client,
-    file: &str,
+    file: &'static str,
     runtime_dir: &Path,
     release: &GeoRelease,
     allow_reuse: bool,
     quiet: bool,
-    write_marker: bool,
     mut on_tick: impl FnMut(u64, Option<u64>),
-) -> AppResult<u64> {
+) -> AppResult<StagedGeo> {
     let temp = temp_path(runtime_dir, file);
     let target = file_path(runtime_dir, file);
     let manual = format!(
@@ -856,10 +945,13 @@ async fn download_to_runtime(
     if allow_reuse && target.is_file() {
         match verify_geo_digest_stable(&target, &expected_digest) {
             Ok(bytes) => {
-                if write_marker {
-                    write_ready_marker(runtime_dir, file, bytes, &expected_digest)?;
-                }
-                return Ok(bytes);
+                return Ok(StagedGeo {
+                    file,
+                    temp: None,
+                    bytes,
+                    digest: expected_digest,
+                    _download_marker: None,
+                });
             }
             Err(error) => {
                 if !quiet {
@@ -868,6 +960,8 @@ async fn download_to_runtime(
             }
         }
     }
+    let download_marker =
+        asset::mark_downloading(&asset::geo_download_marker(runtime_dir, file)).ok();
     let lines = usable_lines(
         client,
         "geo",
@@ -908,75 +1002,44 @@ async fn download_to_runtime(
     let bytes = match bytes {
         Some(bytes) => bytes,
         None => {
+            let _ = fs::remove_file(&temp);
             return Err(last_error.unwrap_or_else(|| {
                 AppError::bad_gateway(format!("Geo 数据下载失败：{file} 没有可用的下载地址"))
             }));
         }
     };
-    finish_file(
-        runtime_dir,
+    Ok(StagedGeo {
         file,
-        &temp,
+        temp: Some(temp),
         bytes,
-        &expected_digest,
-        write_marker,
-    )?;
-    Ok(bytes)
+        digest: expected_digest,
+        _download_marker: download_marker,
+    })
 }
 
-async fn download_background(
+#[cfg(test)]
+async fn download_to_runtime(
     client: &reqwest::Client,
-    file: &str,
+    file: &'static str,
     runtime_dir: &Path,
     release: &GeoRelease,
-    core: &MihomoCore,
+    allow_reuse: bool,
+    quiet: bool,
     write_marker: bool,
+    on_tick: impl FnMut(u64, Option<u64>),
 ) -> AppResult<u64> {
-    core.add_log(&format!("开始下载 Geo 数据：{file}"), "info");
-    let started = Instant::now();
-    let mut last_log = Instant::now();
-    let bytes = download_to_runtime(
+    let staged = stage_geo_file(
         client,
         file,
         runtime_dir,
         release,
-        true,
-        true,
-        write_marker,
-        |written, total| {
-            if last_log.elapsed() < LOG_INTERVAL {
-                return;
-            }
-            last_log = Instant::now();
-            let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001) / 1024.0;
-            let progress = match total {
-                Some(total) if total > 0 => {
-                    format!("{:.0}%", written as f64 / total as f64 * 100.0)
-                }
-                _ => "进度未知".to_string(),
-            };
-            let size = match total {
-                Some(total) if total > 0 => format!(
-                    "{:.1} MB / {:.1} MB",
-                    written as f64 / 1048576.0,
-                    total as f64 / 1048576.0
-                ),
-                _ => format!("{:.1} MB", written as f64 / 1048576.0),
-            };
-            core.add_log(
-                &format!("Geo 数据下载中：{file} {progress}（{size}，{speed:.0} KB/s）"),
-                "info",
-            );
-        },
+        allow_reuse,
+        quiet,
+        on_tick,
     )
     .await?;
-    core.add_log(
-        &format!(
-            "Geo 数据已就绪：{file}（{:.1} MB，校验通过）",
-            bytes as f64 / 1048576.0
-        ),
-        "info",
-    );
+    let bytes = staged.bytes;
+    commit_staged(runtime_dir, &[staged], write_marker)?;
     Ok(bytes)
 }
 
@@ -1030,12 +1093,50 @@ fn ready_matches_release(runtime_dir: &Path, file: &str, release: &GeoRelease) -
     actual.eq_ignore_ascii_case(expected)
 }
 
-fn clear_ready_marker(runtime_dir: &Path, file: &str) -> AppResult<()> {
-    match fs::remove_file(ready_path(runtime_dir, file)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+async fn stage_geo_with_log(
+    client: &reqwest::Client,
+    file: &'static str,
+    runtime_dir: &Path,
+    release: &GeoRelease,
+    core: &MihomoCore,
+) -> AppResult<StagedGeo> {
+    core.add_log(&format!("开始下载 Geo 数据：{file}"), "info");
+    let started = Instant::now();
+    let mut last_log = Instant::now();
+    stage_geo_file(
+        client,
+        file,
+        runtime_dir,
+        release,
+        true,
+        true,
+        |written, total| {
+            if last_log.elapsed() < LOG_INTERVAL {
+                return;
+            }
+            last_log = Instant::now();
+            let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001) / 1024.0;
+            let progress = match total {
+                Some(total) if total > 0 => {
+                    format!("{:.0}%", written as f64 / total as f64 * 100.0)
+                }
+                _ => "进度未知".to_string(),
+            };
+            let size = match total {
+                Some(total) if total > 0 => format!(
+                    "{:.1} MB / {:.1} MB",
+                    written as f64 / 1048576.0,
+                    total as f64 / 1048576.0
+                ),
+                _ => format!("{:.1} MB", written as f64 / 1048576.0),
+            };
+            core.add_log(
+                &format!("Geo 数据下载中：{file} {progress}（{size}，{speed:.0} KB/s）"),
+                "info",
+            );
+        },
+    )
+    .await
 }
 
 async fn prepare(runtime_dir: &Path, kind: CoreKind, core: &MihomoCore) -> AppResult<()> {
@@ -1058,32 +1159,30 @@ async fn prepare(runtime_dir: &Path, kind: CoreKind, core: &MihomoCore) -> AppRe
     if pending.is_empty() {
         return Ok(());
     }
-    for file in pending.iter().copied() {
-        clear_ready_marker(runtime_dir, file)?;
-    }
-    for file in pending.iter().copied() {
-        if let Err(error) =
-            download_background(&client, file, runtime_dir, &release, core, false).await
-        {
-            core.add_log(
-                "Geo 数据更新失败，受影响文件保持未就绪以避免混用不同发布版本",
-                "warn",
-            );
-            return Err(error);
+    let mut staged: Vec<StagedGeo> = Vec::with_capacity(pending.len());
+    for file in pending {
+        match stage_geo_with_log(&client, file, runtime_dir, &release, core).await {
+            Ok(item) => staged.push(item),
+            Err(error) => {
+                cleanup_staged(&staged);
+                core.add_log("Geo 数据更新失败，已保留原有就绪文件", "warn");
+                return Err(error);
+            }
         }
     }
-    let mut commit_error = None;
-    for file in pending.iter().copied() {
-        if let Err(error) = write_marker_for_release(runtime_dir, file, &release) {
-            commit_error = Some(error);
-            break;
-        }
-    }
-    if let Some(error) = commit_error {
-        for file in pending.iter().copied() {
-            let _ = fs::remove_file(ready_path(runtime_dir, file));
-        }
+    if let Err(error) = commit_staged(runtime_dir, &staged, true) {
+        core.add_log("Geo 数据更新失败，已保留原有就绪文件", "warn");
         return Err(error);
+    }
+    for item in &staged {
+        core.add_log(
+            &format!(
+                "Geo 数据已就绪：{}（{:.1} MB，校验通过）",
+                item.file,
+                item.bytes as f64 / 1048576.0
+            ),
+            "info",
+        );
     }
     Ok(())
 }
@@ -1123,20 +1222,16 @@ pub async fn install(
     if pending.is_empty() {
         return Ok(Vec::new());
     }
-    for file in pending.iter().copied() {
-        clear_ready_marker(runtime_dir, file)?;
-    }
-    let mut installed: Vec<(&'static str, u64)> = Vec::new();
+    let mut staged: Vec<StagedGeo> = Vec::with_capacity(pending.len());
     for file in pending.iter().copied() {
         println!("[geo] 正在安装 Geo 数据：{file}");
         let mut progress = DownloadProgress::new("geo", file, None);
-        let downloaded = download_to_runtime(
+        let result = stage_geo_file(
             &client,
             file,
             runtime_dir,
             &release,
             !force,
-            false,
             false,
             |written, total| {
                 progress.set_total(total);
@@ -1144,37 +1239,32 @@ pub async fn install(
             },
         )
         .await;
-        let bytes = match downloaded {
-            Ok(bytes) => bytes,
+        match result {
+            Ok(item) => {
+                progress.finish(item.bytes);
+                staged.push(item);
+            }
             Err(error) => {
                 progress.abort();
+                cleanup_staged(&staged);
                 return Err(error);
             }
-        };
-        progress.finish(bytes);
-        println!(
-            "[geo] 安装完成：{file}，{:.2} MB，校验通过",
-            bytes as f64 / 1048576.0,
-        );
-        println!(
-            "[geo] 已安装：{}（{:.1} MB）",
-            file_path(runtime_dir, file).display(),
-            bytes as f64 / 1048576.0
-        );
-        installed.push((file, bytes));
-    }
-    let mut commit_error = None;
-    for file in pending.iter().copied() {
-        if let Err(error) = write_marker_for_release(runtime_dir, file, &release) {
-            commit_error = Some(error);
-            break;
         }
     }
-    if let Some(error) = commit_error {
-        for file in pending.iter().copied() {
-            let _ = fs::remove_file(ready_path(runtime_dir, file));
-        }
-        return Err(error);
+    commit_staged(runtime_dir, &staged, true)?;
+    let mut installed: Vec<(&'static str, u64)> = Vec::new();
+    for item in &staged {
+        println!(
+            "[geo] 安装完成：{}，{:.2} MB，校验通过",
+            item.file,
+            item.bytes as f64 / 1048576.0,
+        );
+        println!(
+            "[geo] 已就绪：{}（{:.1} MB）",
+            file_path(runtime_dir, item.file).display(),
+            item.bytes as f64 / 1048576.0
+        );
+        installed.push((item.file, item.bytes));
     }
     Ok(installed)
 }
@@ -1251,29 +1341,17 @@ pub async fn prepare_xray_assets(runtime_dir: &Path, core: &MihomoCore) -> AppRe
         if !geoip_ready || !ready_matches_release(runtime_dir, GEOIP_FILE, &release) {
             pending.push(GEOIP_FILE);
         }
-        for file in pending.iter().copied() {
-            clear_ready_marker(runtime_dir, file)?;
-        }
-        for file in pending.iter().copied() {
-            if let Err(error) =
-                download_background(&client, file, runtime_dir, &release, core, false).await
-            {
-                return Err(error);
+        let mut staged: Vec<StagedGeo> = Vec::with_capacity(pending.len());
+        for file in pending {
+            match stage_geo_with_log(&client, file, runtime_dir, &release, core).await {
+                Ok(item) => staged.push(item),
+                Err(error) => {
+                    cleanup_staged(&staged);
+                    return Err(error);
+                }
             }
         }
-        let mut commit_error = None;
-        for file in pending.iter().copied() {
-            if let Err(error) = write_marker_for_release(runtime_dir, file, &release) {
-                commit_error = Some(error);
-                break;
-            }
-        }
-        if let Some(error) = commit_error {
-            for file in pending.iter().copied() {
-                let _ = fs::remove_file(ready_path(runtime_dir, file));
-            }
-            return Err(error);
-        }
+        commit_staged(runtime_dir, &staged, true)?;
         geosite_ready = true;
         geoip_ready = true;
     }
@@ -1358,6 +1436,48 @@ fn copy_asset(source: &Path, target: &Path) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_failure_restores_previous_ready_files() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("vpn-cc-geo-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = b"old-geosite";
+        let old_digest = Sha256::digest(old)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let target = dir.join(GEOSITE_FILE);
+        fs::write(&target, old).unwrap();
+        write_ready_marker(&dir, GEOSITE_FILE, old.len() as u64, &old_digest).unwrap();
+        assert!(file_ready(&dir, GEOSITE_FILE));
+
+        let new_temp = temp_path(&dir, GEOSITE_FILE);
+        fs::write(&new_temp, b"new-geosite").unwrap();
+        let missing_temp = temp_path(&dir, GEOIP_FILE);
+        let staged = vec![
+            StagedGeo {
+                file: GEOSITE_FILE,
+                temp: Some(new_temp),
+                bytes: 11,
+                digest: "1".repeat(64),
+                _download_marker: None,
+            },
+            StagedGeo {
+                file: GEOIP_FILE,
+                temp: Some(missing_temp),
+                bytes: 1,
+                digest: "2".repeat(64),
+                _download_marker: None,
+            },
+        ];
+        assert!(commit_staged(&dir, &staged, true).is_err());
+        assert_eq!(fs::read(&target).unwrap(), old);
+        assert!(file_ready(&dir, GEOSITE_FILE));
+        assert!(!dir.join(GEOIP_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn manual_file_with_matching_digest_is_reused() {

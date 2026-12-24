@@ -139,8 +139,8 @@ fn condition_box(frame: &mut Frame, area: Rect, app: &App, has_selection: bool) 
     let columns = Layout::horizontal([
         Constraint::Length(node_width),
         Constraint::Length(15),
-        Constraint::Length(14),
         Constraint::Length(12),
+        Constraint::Length(14),
     ])
     .spacing(1)
     .split(body[0]);
@@ -195,15 +195,15 @@ fn condition_box(frame: &mut Frame, area: Rect, app: &App, has_selection: bool) 
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("排序：", Style::default().fg(theme.muted)),
-            Span::styled(app.sort.label(), Style::default().fg(theme.fg)),
+            Span::styled("状态：", Style::default().fg(theme.muted)),
+            Span::styled(app.status_filter.label(), Style::default().fg(theme.fg)),
         ])),
         columns[2],
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("状态：", Style::default().fg(theme.muted)),
-            Span::styled(app.status_filter.label(), Style::default().fg(theme.fg)),
+            Span::styled("排序：", Style::default().fg(theme.muted)),
+            Span::styled(app.sort.label(), Style::default().fg(theme.fg)),
         ])),
         columns[3],
     );

@@ -7,6 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
 use crate::config::{ProxyMode, PublicNode};
+use crate::core::asset::{self, AssetStatus};
 use crate::core::{Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore};
 use crate::editor;
 use crate::error::AppResult;
@@ -728,22 +729,26 @@ impl App {
         }
     }
 
-    pub fn target_installed(&self, target: InstallTarget) -> bool {
-        match target {
-            InstallTarget::Core(kind) => {
-                if kind == self.core.core_kind() {
-                    if let Ok(path) = self.core.resolve_core_path() {
-                        return path.is_file();
-                    }
-                }
-                crate::paths::core_candidates(kind)
-                    .iter()
-                    .any(|path| path.is_file())
-            }
-            InstallTarget::Geo => {
-                crate::core::geo::is_ready_for(&paths::runtime_dir(), self.core.core_kind())
-            }
+    fn target_core_path(&self, kind: CoreKind) -> std::path::PathBuf {
+        self.core.core_file_target(kind)
+    }
+
+    pub fn target_status(&self, target: InstallTarget) -> AssetStatus {
+        if self
+            .install_task
+            .as_ref()
+            .is_some_and(|task| task.target == target)
+        {
+            return AssetStatus::Downloading;
         }
+        match target {
+            InstallTarget::Core(kind) => asset::core_file(&self.target_core_path(kind)),
+            InstallTarget::Geo => asset::geo_overall(&paths::runtime_dir(), self.core.core_kind()),
+        }
+    }
+
+    pub fn target_installed(&self, target: InstallTarget) -> bool {
+        self.target_status(target).is_ready()
     }
 
     pub(crate) fn install_blocked_reason(&self, target: InstallTarget) -> Option<String> {
@@ -1817,21 +1822,29 @@ impl App {
                 let Some(target) = InstallTarget::ALL.get(self.list_selected).copied() else {
                     return Vec::new();
                 };
-                if self.target_installed(target) {
+                let target_status = self.target_status(target);
+                if target_status == AssetStatus::Downloading {
+                    self.push_toast(
+                        ToastLevel::Info,
+                        format!("{} 下载中，请稍候", target.label()),
+                    );
+                    return Vec::new();
+                }
+                if target_status.is_ready() {
                     let hint = match self.update_state.get(&target) {
                         Some(UpdateState::Newer { latest, .. }) => {
-                            format!("{} 已安装，发现新版本 {latest}；按 u 更新", target.label())
+                            format!("{} 已就绪，发现新版本 {latest}；按 u 更新", target.label())
                         }
                         Some(UpdateState::UpToDate(_)) => {
-                            format!("{} 已安装且为最新版本，无需重新下载", target.label())
+                            format!("{} 已就绪且为最新版本，无需重新下载", target.label())
                         }
                         Some(UpdateState::NoVersion) => {
-                            format!("{} 已安装（无版本号）；按 u 可重新下载", target.label())
+                            format!("{} 已就绪（无版本号）；按 u 可重新下载", target.label())
                         }
                         _ if target == InstallTarget::Geo => {
-                            format!("{} 已安装（无版本号）；按 u 可重新下载", target.label())
+                            format!("{} 已就绪（无版本号）；按 u 可重新下载", target.label())
                         }
-                        _ => format!("{} 已安装，无需重新下载；按 u 检查新版本", target.label()),
+                        _ => format!("{} 已就绪，无需重新下载；按 u 检查新版本", target.label()),
                     };
                     self.push_toast(ToastLevel::Info, hint);
                     return Vec::new();
@@ -1849,8 +1862,16 @@ impl App {
                     );
                     return Vec::new();
                 }
+                let target_status = self.target_status(target);
+                if target_status == AssetStatus::Downloading {
+                    self.push_toast(
+                        ToastLevel::Info,
+                        format!("{} 下载中，请稍候", target.label()),
+                    );
+                    return Vec::new();
+                }
                 if target == InstallTarget::Geo {
-                    if self.target_installed(target) {
+                    if target_status.is_ready() {
                         self.push_toast(
                             ToastLevel::Info,
                             "正在更新 Geo 数据（无版本号，直接重新下载）…".to_string(),
@@ -1859,7 +1880,7 @@ impl App {
                     }
                     self.push_toast(
                         ToastLevel::Info,
-                        "Geo 数据未安装，按 Enter 下载".to_string(),
+                        format!("Geo 数据 {}，按 Enter 下载", target_status.label()),
                     );
                     return Vec::new();
                 }
@@ -1898,7 +1919,11 @@ impl App {
                     }
                     None => self.push_toast(
                         ToastLevel::Info,
-                        format!("{} 未安装，按 Enter 下载", target.label()),
+                        format!(
+                            "{} {}，按 Enter 下载",
+                            target.label(),
+                            target_status.label()
+                        ),
                     ),
                 }
             }
@@ -2209,11 +2234,7 @@ impl App {
                     }
                     .to_string(),
                 );
-                return Ok(CommandOutcome::Background(background_stop(
-                    core,
-                    daemon,
-                    self.action_lock.clone(),
-                )));
+                return Ok(CommandOutcome::Background(background_stop(core, daemon)));
             }
             AppCommand::RefreshAll => {
                 self.invalidate_lan();
@@ -2325,11 +2346,9 @@ impl App {
                         self.invalidate_lan();
                         self.reset_core_runtime_state();
                         self.reload_core_stamp();
-                        let expected = self
-                            .core
-                            .resolve_core_path()
-                            .unwrap_or_else(|_| paths::core_dir().join(kind.file_name()));
-                        if expected.is_file() {
+                        let expected = self.core.core_file_target(kind);
+                        let file_status = asset::core_file(&expected);
+                        if file_status.is_ready() {
                             self.push_toast(
                                 ToastLevel::Success,
                                 format!("已切换核心类型：{}", kind.label()),
@@ -2338,8 +2357,9 @@ impl App {
                             self.push_toast(
                                 ToastLevel::Info,
                                 format!(
-                                    "已切换核心类型：{}；未找到核心文件 {}，请自行下载后放入 {}，或执行 vpn-cc core install {}",
+                                    "已切换核心类型：{}；核心文件{} {}，请自行下载后放入 {}，或执行 vpn-cc core install {}",
                                     kind.label(),
+                                    file_status.label(),
                                     kind.file_name(),
                                     paths::core_dir().display(),
                                     kind.label()
@@ -2461,11 +2481,9 @@ impl App {
                         self.invalidate_lan();
                         let dir = paths::core_dir();
                         let kind = self.current_core_kind();
-                        let expected = self
-                            .core
-                            .resolve_core_path()
-                            .unwrap_or_else(|_| dir.join(kind.file_name()));
-                        if expected.is_file() {
+                        let expected = self.core.core_file_target(kind);
+                        let file_status = asset::core_file(&expected);
+                        if file_status.is_ready() {
                             self.push_toast(
                                 ToastLevel::Success,
                                 format!("核心目录已设置：{}", dir.display()),
@@ -2474,8 +2492,9 @@ impl App {
                             self.push_toast(
                             ToastLevel::Info,
                             format!(
-                                "核心目录已设置：{}；未找到核心文件 {}，请自行下载后放入核心目录，或执行 vpn-cc core install {}",
+                                "核心目录已设置：{}；核心文件{} {}，请自行下载后放入核心目录，或执行 vpn-cc core install {}",
                                 dir.display(),
+                                file_status.label(),
                                 kind.file_name(),
                                 kind.label()
                             ),
@@ -2795,16 +2814,9 @@ fn background_start(
     })
 }
 
-fn background_stop(
-    core: Arc<MihomoCore>,
-    daemon: bool,
-    action_lock: Arc<tokio::sync::Mutex<()>>,
-) -> BackgroundFuture {
+fn background_stop(core: Arc<MihomoCore>, daemon: bool) -> BackgroundFuture {
     Box::pin(async move {
-        let stop_result = {
-            let _guard = action_lock.lock().await;
-            core.stop().await
-        };
+        let stop_result = core.stop().await;
         match stop_result {
             Ok(()) => {
                 let status = core.status();
@@ -3067,7 +3079,7 @@ async fn apply_subscription(
     );
     if geo_missing {
         message.push_str(
-            "；Geo 数据缺失，已在后台开始下载（规则代理下载完成后按当前状态尝试重启核心）",
+            "；Geo 数据不可用，已在后台开始下载（规则代理下载完成后按当前状态尝试重启核心）",
         );
     }
     let (_, mut result) = match restart_error {

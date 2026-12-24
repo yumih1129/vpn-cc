@@ -613,7 +613,7 @@ pub fn default_controller_port() -> u16 {
 pub fn core_missing_message(kind: CoreKind) -> AppError {
     let expected = core_dir().join(kind.file_name());
     AppError::conflict(format!(
-        "未找到核心文件 {}；请自行下载后放入核心目录，或执行 vpn-cc core install {}",
+        "核心文件未就绪 {}；请自行下载后放入核心目录，或执行 vpn-cc core install {}",
         expected.display(),
         kind.label()
     ))

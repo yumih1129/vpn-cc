@@ -41,6 +41,7 @@ struct WebState {
     token: Arc<String>,
     port: u16,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 struct ApiError(AppError);
@@ -296,9 +297,14 @@ async fn api_health(State(state): State<WebState>) -> Json<Value> {
     }))
 }
 
-async fn api_snapshot(State(state): State<WebState>) -> Json<Value> {
+async fn api_snapshot(State(state): State<WebState>) -> Response {
     let snapshot = state.service.snapshot().await;
-    Json(serde_json::to_value(snapshot).unwrap_or_else(|_| json!({})))
+    let mut response = Json(serde_json::to_value(snapshot).unwrap_or_else(|_| json!({}))).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 fn drain_pending_events(
@@ -335,6 +341,7 @@ async fn api_events(
     let service = state.service.clone();
     let mut receiver = service.subscribe();
     let (initial, queued) = snapshot_for_stream(&service, &mut receiver).await;
+    service.probe_nodes_after_load();
     let interval = tokio::time::interval(Duration::from_secs(15));
     let shutdown = state.shutdown.clone();
     let state = (Some(initial), queued, receiver, interval, shutdown, service);
@@ -408,6 +415,20 @@ async fn api_core_start(State(state): State<WebState>) -> Result<Json<Value>, Ap
 
 async fn api_core_stop(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
     api_ok(state.service.stop_core().await)
+}
+
+async fn api_web_exit(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
+    let core = state.service.stop_core().await?;
+    let shutdown_tx = state.shutdown_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = shutdown_tx.send(true);
+    });
+    Ok(Json(json!({
+        "ok": true,
+        "message": "核心已停止，Web 服务正在退出",
+        "core": core,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -600,6 +621,7 @@ fn build_router(state: WebState) -> Router {
         .route("/events", get(api_events))
         .route("/core/start", post(api_core_start))
         .route("/core/stop", post(api_core_stop))
+        .route("/web/exit", post(api_web_exit))
         .route("/nodes/select", post(api_node_select))
         .route("/nodes/test", post(api_node_test))
         .route("/subscription/import", post(api_subscription_import))
@@ -674,6 +696,7 @@ pub async fn run_web_server(
         token: Arc::new(token.clone()),
         port,
         shutdown: shutdown_rx,
+        shutdown_tx: shutdown_tx.clone(),
     };
     let owner = std::process::id();
     {
@@ -725,14 +748,7 @@ pub async fn run_web_server(
                         let patrol_service = patrol_service.clone();
                         let handle = tokio::spawn(async move {
                             if let Err(error) = patrol_service.stop_core().await {
-                                if error.code == 409 {
-                                    crate::cli::requeue_control_request_if_empty(
-                                        &paths::stop_request_path(),
-                                        owner,
-                                    );
-                                } else {
-                                    eprintln!("[vpn-cc] 处理停止核心请求失败：{}", error.message);
-                                }
+                                eprintln!("[vpn-cc] 处理停止核心请求失败：{}", error.message);
                             }
                         });
                         if let Ok(mut slot) = control_task.lock() {
@@ -781,10 +797,20 @@ pub async fn run_web_server(
     launch::write_info(&info)?;
     println!("[vpn-cc] Web 控制台已启动：{}（PID {owner}）", info.url);
     let app = build_router(state);
+    let trigger_service = service.clone();
+    let mut trigger_shutdown = shutdown_watch.clone();
     let trigger = async move {
-        let request = wait_shutdown(owner).await;
+        let request = tokio::select! {
+            request = wait_shutdown(owner) => request,
+            _ = trigger_shutdown.changed() => None,
+        };
         if let Some(request) = request {
             crate::daemon::clear_request_if_matches(&paths::web_stop_request_path(), &request);
+        }
+        if trigger_service.status_snapshot().core.state != crate::core::CoreState::Stopped {
+            if let Err(error) = trigger_service.stop_core().await {
+                eprintln!("[vpn-cc] Web 退出前停止核心失败：{}", error.message);
+            }
         }
         let _ = shutdown_tx.send(true);
     };

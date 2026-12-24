@@ -1,4 +1,5 @@
 pub mod api;
+pub mod asset;
 pub mod geo;
 pub mod kind;
 pub use kind::CoreKind;
@@ -174,6 +175,27 @@ struct Session {
     proxy_mode: Option<ProxyMode>,
     #[serde(default)]
     process_start: Option<String>,
+    #[serde(default)]
+    starting: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedRuntimeState {
+    #[serde(default)]
+    owner_pid: u32,
+    #[serde(default)]
+    owner_process_start: Option<String>,
+    #[serde(default)]
+    starting: bool,
+    #[serde(default)]
+    busy: bool,
+    #[serde(default)]
+    last_error: String,
+    #[serde(default)]
+    restart_pending: bool,
+    #[serde(default)]
+    crash_restarts: u32,
 }
 
 pub const HOST_MODE_START: &str = "cli";
@@ -198,6 +220,7 @@ struct CoreInner {
     delays: HashMap<String, (Option<u32>, bool)>,
     kill_tx: Option<oneshot::Sender<()>>,
     traffic_cancel: Option<watch::Sender<bool>>,
+    live_monitor_key: Option<String>,
     proxy_seen: HashMap<String, (u64, u64)>,
     proxy_upload_total: u64,
     proxy_download_total: u64,
@@ -211,6 +234,7 @@ struct CoreInner {
     running_port: Option<u16>,
     running_mode: Option<ProxyMode>,
     running_settings: Option<crate::store::Settings>,
+    owner_active: bool,
     crash_restarts: u32,
     crash_window_start: Option<Instant>,
     crash_restart_gen: u64,
@@ -498,6 +522,7 @@ impl Default for CoreInner {
             delays: HashMap::new(),
             kill_tx: None,
             traffic_cancel: None,
+            live_monitor_key: None,
             proxy_seen: HashMap::new(),
             proxy_upload_total: 0,
             proxy_download_total: 0,
@@ -511,6 +536,7 @@ impl Default for CoreInner {
             running_port: None,
             running_mode: None,
             running_settings: None,
+            owner_active: false,
             crash_restarts: 0,
             crash_window_start: None,
             crash_restart_gen: 0,
@@ -606,7 +632,7 @@ impl MihomoCore {
         self.resolve_core_path_for(self.core_kind())
     }
 
-    fn resolve_core_path_for(&self, kind: CoreKind) -> AppResult<PathBuf> {
+    fn core_path_candidates(&self, kind: CoreKind) -> Vec<PathBuf> {
         let mut candidates = Vec::new();
         if kind == CoreKind::Mihomo {
             if let Some(path) = &self.core_path {
@@ -614,7 +640,16 @@ impl MihomoCore {
             }
         }
         candidates.extend(paths::core_candidates(kind));
-        for candidate in candidates {
+        if let Some(session) = self.live_session() {
+            if session.core_kind == Some(kind) && !session.exe.is_empty() {
+                candidates.push(PathBuf::from(session.exe));
+            }
+        }
+        candidates
+    }
+
+    fn resolve_core_path_for(&self, kind: CoreKind) -> AppResult<PathBuf> {
+        for candidate in self.core_path_candidates(kind) {
             if candidate.is_file() {
                 return Ok(paths::canonical_path(&candidate));
             }
@@ -622,10 +657,34 @@ impl MihomoCore {
         Err(paths::core_missing_message(kind))
     }
 
+    pub fn core_file_target(&self, kind: CoreKind) -> PathBuf {
+        if let Ok(path) = self.resolve_core_path_for(kind) {
+            return path;
+        }
+        let candidates = self.core_path_candidates(kind);
+        if let Some(existing) = candidates.iter().find(|path| path.exists()) {
+            return existing.clone();
+        }
+        candidates
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| paths::core_dir().join(kind.file_name()))
+    }
+
     pub fn status(&self) -> CoreStatus {
         let quick_state = self.lock().state;
         let live = if quick_state == CoreState::Stopped && self.session_path.is_file() {
             self.live_session()
+        } else {
+            None
+        };
+        let shared = if quick_state == CoreState::Stopped {
+            self.read_shared_runtime().filter(|state| {
+                live.as_ref().is_none_or(|session| {
+                    session.owner_pid == state.owner_pid
+                        && session.owner_process_start == state.owner_process_start
+                })
+            })
         } else {
             None
         };
@@ -643,8 +702,17 @@ impl MihomoCore {
             let inner = self.lock();
             let store = lock_store(&self.store);
             let settings = store.settings();
-            let state = if live.is_some() {
-                CoreState::Running
+            let state = if let Some(session) = &live {
+                let starting = shared
+                    .as_ref()
+                    .map_or(session.starting, |state| state.starting);
+                if starting {
+                    CoreState::Starting
+                } else {
+                    CoreState::Running
+                }
+            } else if shared.as_ref().is_some_and(|state| state.starting) {
+                CoreState::Starting
             } else {
                 inner.state
             };
@@ -665,16 +733,29 @@ impl MihomoCore {
                 .running_mode
                 .or_else(|| live.as_ref().and_then(|session| session.proxy_mode))
                 .unwrap_or(settings.proxy_mode);
+            let busy = shared.as_ref().map_or_else(
+                || inner.busy || live.as_ref().is_some_and(|session| session.starting),
+                |state| state.busy || state.starting,
+            );
+            let last_error = shared
+                .as_ref()
+                .map_or_else(|| inner.last_error.clone(), |state| state.last_error.clone());
+            let restart_pending = shared
+                .as_ref()
+                .map_or(inner.crash_restart_pending, |state| state.restart_pending);
+            let crash_restarts = shared
+                .as_ref()
+                .map_or(inner.crash_restarts, |state| state.crash_restarts);
             (
                 state,
-                inner.busy,
+                busy,
                 pid,
                 version,
-                inner.last_error.clone(),
+                last_error,
                 mixed_port,
                 proxy_mode,
-                inner.crash_restart_pending,
-                inner.crash_restarts,
+                restart_pending,
+                crash_restarts,
             )
         };
         CoreStatus {
@@ -698,6 +779,7 @@ impl MihomoCore {
         if self.lock().host_mode == HOST_MODE_DAEMON {
             crate::daemon::sync_core_pid(&paths::daemon_path(), status.pid);
         }
+        self.publish_shared_runtime();
         let _ = self.events.send(CoreEvent::Status(status));
     }
 
@@ -910,6 +992,43 @@ impl MihomoCore {
         serde_json::from_str(&content).ok()
     }
 
+    fn shared_runtime_path(&self) -> PathBuf {
+        self.runtime_dir.join("core-state.json")
+    }
+
+    fn publish_shared_runtime(&self) {
+        let state = {
+            let inner = self.lock();
+            if !inner.owner_active {
+                return;
+            }
+            SharedRuntimeState {
+                owner_pid: std::process::id(),
+                owner_process_start: crate::daemon::process_start_key(std::process::id()),
+                starting: inner.state == CoreState::Starting,
+                busy: inner.busy,
+                last_error: inner.last_error.clone(),
+                restart_pending: inner.crash_restart_pending,
+                crash_restarts: inner.crash_restarts,
+            }
+        };
+        let _ = crate::store::atomic_write_json(&self.shared_runtime_path(), &state);
+    }
+
+    fn remove_shared_runtime(&self) {
+        let _ = std::fs::remove_file(self.shared_runtime_path());
+    }
+
+    fn read_shared_runtime(&self) -> Option<SharedRuntimeState> {
+        let content = std::fs::read_to_string(self.shared_runtime_path()).ok()?;
+        let state: SharedRuntimeState = serde_json::from_str(&content).ok()?;
+        if state.owner_pid == 0 || state.owner_pid == std::process::id() {
+            return None;
+        }
+        Self::owner_process_verified(state.owner_pid, state.owner_process_start.as_deref())
+            .then_some(state)
+    }
+
     fn remove_session(&self) -> AppResult<()> {
         match std::fs::remove_file(&self.session_path) {
             Ok(()) => Ok(()),
@@ -1010,14 +1129,15 @@ impl MihomoCore {
         if session.pid == std::process::id() {
             return None;
         }
-        let names: Vec<String> = CoreKind::ALL
-            .into_iter()
-            .flat_map(|kind| self.core_process_names_for(kind))
-            .collect();
-        if !process_matches(session.pid, &names) {
-            return None;
-        }
-        if !session.exe.is_empty() {
+        if session.exe.is_empty() {
+            let names: Vec<String> = CoreKind::ALL
+                .into_iter()
+                .flat_map(|kind| self.core_process_names_for(kind))
+                .collect();
+            if !process_matches(session.pid, &names) {
+                return None;
+            }
+        } else {
             let actual = crate::system_proxy::process_path(session.pid)?;
             if paths::canonical_path(&actual) != paths::canonical_path(&PathBuf::from(&session.exe))
             {
@@ -1092,6 +1212,11 @@ impl MihomoCore {
         if let Ok(path) = self.resolve_core_path() {
             known.push(path);
         }
+        if let Some(session) = self.read_session() {
+            if !session.exe.is_empty() {
+                known.push(PathBuf::from(session.exe));
+            }
+        }
         known
             .into_iter()
             .map(|path| paths::canonical_path(&path))
@@ -1099,7 +1224,15 @@ impl MihomoCore {
     }
 
     pub fn is_running(&self) -> bool {
-        self.lock().state == CoreState::Running || self.live_session().is_some()
+        let state = self.lock().state;
+        if state == CoreState::Running {
+            return true;
+        }
+        if self.lock().pid.is_some() {
+            return false;
+        }
+        self.live_session()
+            .is_some_and(|session| !session.starting)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -1118,8 +1251,20 @@ impl MihomoCore {
     }
 
     pub fn is_transitioning(&self) -> bool {
-        let inner = self.lock();
-        inner.busy || matches!(inner.state, CoreState::Starting | CoreState::Stopping)
+        let (local, owns_process) = {
+            let inner = self.lock();
+            (
+                inner.busy || matches!(inner.state, CoreState::Starting | CoreState::Stopping),
+                inner.pid.is_some(),
+            )
+        };
+        if local {
+            return true;
+        }
+        if owns_process {
+            return false;
+        }
+        self.live_session().is_some_and(|session| session.starting)
     }
 
     pub fn owns_core_process(&self) -> bool {
@@ -1127,7 +1272,8 @@ impl MihomoCore {
     }
 
     pub fn external_running(&self) -> bool {
-        self.lock().pid.is_none() && self.live_session().is_some()
+        self.lock().pid.is_none()
+            && self.live_session().is_some_and(|session| !session.starting)
     }
 
     pub fn hosted_by_daemon(&self) -> bool {
@@ -1135,23 +1281,59 @@ impl MihomoCore {
             .is_some_and(|session| session.mode == HOST_MODE_DAEMON)
     }
 
-    pub fn attach_live_monitor(&self) -> bool {
-        if !self.external_running() {
+    pub fn attach_live_monitor(self: &Arc<Self>) -> bool {
+        if self.lock().pid.is_some() {
             return false;
         }
-        if self.core_kind() == CoreKind::Xray {
+        let Some(session) = self.live_session().filter(|session| !session.starting) else {
+            return false;
+        };
+        let kind = session
+            .core_kind
+            .unwrap_or_else(|| lock_store(&self.store).settings().core_type);
+        let key = format!(
+            "{}:{}:{}:{}",
+            session.pid,
+            session.process_start.as_deref().unwrap_or_default(),
+            kind.label(),
+            session.controller_port
+        );
+        if self.lock().live_monitor_key.as_deref() == Some(key.as_str()) {
             return true;
         }
         self.cancel_traffic();
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.lock().traffic_cancel = Some(cancel_tx);
-        traffic::spawn_session(
-            self.session_path.clone(),
-            self.controller_port,
-            self.events.clone(),
-            cancel_rx,
-        );
+        let attached = if kind == CoreKind::Xray {
+            let executable = if session.exe.is_empty() {
+                self.resolve_core_path().unwrap_or_default()
+            } else {
+                PathBuf::from(&session.exe)
+            };
+            if executable.is_file() {
+                self.start_external_xray_stats(executable, session.controller_port);
+                true
+            } else {
+                false
+            }
+        } else {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            self.lock().traffic_cancel = Some(cancel_tx);
+            traffic::spawn_session(
+                self.session_path.clone(),
+                session.controller_port,
+                self.events.clone(),
+                cancel_rx,
+            );
+            true
+        };
+        if attached {
+            self.lock().live_monitor_key = Some(key);
+        }
+        self.emit_status();
         true
+    }
+
+    pub fn detach_live_monitor(&self) {
+        self.cancel_traffic();
     }
 
     fn foreign_session(&self) -> Option<Session> {
@@ -1289,40 +1471,38 @@ impl MihomoCore {
                 Ok(())
             }
             Err(mut error) => {
-                if self.lock().crash_restart_gen == generation {
-                    let had_child = {
-                        let mut inner = self.lock();
-                        inner.last_error = error.message.clone();
-                        inner.kill_tx.is_some() || inner.pid.is_some()
-                    };
-                    self.add_log(&format!("启动失败：{}", error.message), "error");
-                    let mut cleanup_failed = false;
-                    if had_child {
-                        self.lock().state = CoreState::Stopping;
-                        if let Err(cleanup_error) = self.stop_child().await {
-                            cleanup_failed = true;
-                            error = AppError::internal(format!(
-                                "{}；启动失败后的核心清理失败：{}",
-                                error.message, cleanup_error.message
-                            ));
-                        }
-                    }
+                let had_child = {
                     let mut inner = self.lock();
-                    inner.state = CoreState::Stopped;
-                    inner.busy = false;
-                    inner.running_kind = None;
-                    inner.running_port = None;
-                    inner.running_mode = None;
-                    inner.running_settings = None;
-                    if !cleanup_failed {
-                        inner.pid = None;
-                        inner.process_start = None;
-                        inner.kill_tx = None;
-                        inner.secret.clear();
+                    inner.last_error = error.message.clone();
+                    inner.kill_tx.is_some() || inner.pid.is_some()
+                };
+                self.add_log(&format!("启动失败：{}", error.message), "error");
+                let mut cleanup_failed = false;
+                if had_child {
+                    self.lock().state = CoreState::Stopping;
+                    if let Err(cleanup_error) = self.stop_child().await {
+                        cleanup_failed = true;
+                        error = AppError::internal(format!(
+                            "{}；启动失败后的核心清理失败：{}",
+                            error.message, cleanup_error.message
+                        ));
                     }
-                    drop(inner);
-                    self.emit_status();
                 }
+                let mut inner = self.lock();
+                inner.state = CoreState::Stopped;
+                inner.busy = false;
+                inner.running_kind = None;
+                inner.running_port = None;
+                inner.running_mode = None;
+                inner.running_settings = None;
+                if !cleanup_failed {
+                    inner.pid = None;
+                    inner.process_start = None;
+                    inner.kill_tx = None;
+                    inner.secret.clear();
+                }
+                drop(inner);
+                self.emit_status();
                 Err(error)
             }
         }
@@ -1499,12 +1679,12 @@ impl MihomoCore {
                 });
                 if !geosite_source && !geoip_source {
                     self.add_log(
-                        "xray Geo 数据缺失，已在后台下载；本次启动暂时忽略 GEOSITE / GEOIP 规则",
+                        "xray Geo 数据不可用，已在后台下载；本次启动暂时忽略 GEOSITE / GEOIP 规则",
                         "warn",
                     );
                 } else if !(geosite_source && geoip_source) {
                     self.add_log(
-                        "xray Geo 数据部分就绪，已在后台补齐缺失文件；本次先启用已就绪规则",
+                        "xray Geo 数据部分就绪，已在后台补齐未就绪文件；本次先启用已就绪规则",
                         "warn",
                     );
                 }
@@ -1644,6 +1824,7 @@ impl MihomoCore {
                 core_kind: Some(kind),
                 proxy_mode: Some(mode),
                 process_start: process_start.clone(),
+                starting: true,
             });
             (pid, child, kill_rx, session_result)
         };
@@ -1652,6 +1833,7 @@ impl MihomoCore {
             tokio::spawn(async move { core.watch_child(pid, generation, child, kill_rx).await });
             return Err(error);
         }
+        self.lock().owner_active = true;
         self.add_log(&format!("正在启动 {} 核心", kind.display_name()), "info");
         let core = self.clone();
         tokio::spawn(async move { core.watch_child(pid, generation, child, kill_rx).await });
@@ -1685,6 +1867,7 @@ impl MihomoCore {
                 core_kind: Some(kind),
                 proxy_mode: Some(mode),
                 process_start: inner.process_start.clone(),
+                starting: false,
             }) {
                 self.add_log(&error.message, "warn");
             }
@@ -1765,6 +1948,9 @@ impl MihomoCore {
         while Instant::now() < deadline {
             {
                 let inner = self.lock();
+                if inner.state == CoreState::Stopping {
+                    return Err(AppError::conflict("核心启动已取消"));
+                }
                 let child_exited = inner.pid.is_some_and(|pid| !process_is_running(pid));
                 if inner.pid.is_none() || child_exited || inner.state == CoreState::Stopped {
                     let message = if inner.last_error.is_empty() {
@@ -1881,6 +2067,7 @@ impl MihomoCore {
             inner.secret.clear();
             exited_kind = inner.running_kind;
             inner.kill_tx = None;
+            inner.live_monitor_key = None;
             if let Some(cancel) = inner.traffic_cancel.take() {
                 let _ = cancel.send(true);
             }
@@ -1965,6 +2152,7 @@ impl MihomoCore {
                 inner.crash_restart_pending = true;
                 inner.crash_restarts.min(5)
             };
+            this.emit_status();
             let wait = Duration::from_secs(u64::from(delay_secs).saturating_mul(2));
             this.add_log(
                 &format!(
@@ -2102,6 +2290,14 @@ impl MihomoCore {
     }
 
     fn core_process_alive(&self, pid: u32) -> bool {
+        if let Some(path) = crate::system_proxy::process_path(pid) {
+            if self
+                .known_core_paths()
+                .contains(&paths::canonical_path(&path))
+            {
+                return cfg!(windows) || process_is_running(pid);
+            }
+        }
         if !process_name(pid).is_some_and(|name| self.is_core_process_name(&name)) {
             return false;
         }
@@ -2120,17 +2316,11 @@ impl MihomoCore {
             if pid == std::process::id() {
                 continue;
             }
-            if !process_name(pid).is_some_and(|name| self.is_core_process_name(&name)) {
+            let Some(exe) = crate::system_proxy::process_path(pid) else {
                 continue;
-            }
-            match crate::system_proxy::process_path(pid) {
-                Some(exe) => {
-                    let exe = paths::canonical_path(&exe);
-                    if !known.contains(&exe) {
-                        continue;
-                    }
-                }
-                None => continue,
+            };
+            if !known.contains(&paths::canonical_path(&exe)) {
+                continue;
             }
             let process_start = crate::daemon::process_start_key(pid);
             owners.push(TrackedCoreProcess::new(pid, process_start));
@@ -2234,7 +2424,19 @@ impl MihomoCore {
         }
     }
 
+    fn request_stop(inner: &mut CoreInner) {
+        inner.crash_restart_gen = inner.crash_restart_gen.wrapping_add(1);
+        inner.crash_restart_pending = false;
+        if inner.state == CoreState::Starting {
+            inner.state = CoreState::Stopping;
+        }
+    }
+
     pub async fn stop(self: &Arc<Self>) -> AppResult<()> {
+        {
+            let mut inner = self.lock();
+            Self::request_stop(&mut inner);
+        }
         let _transition = self.transition_lock.lock().await;
         let _stop = self.stop_lock.lock().await;
         self.stop_locked().await
@@ -2288,9 +2490,6 @@ impl MihomoCore {
         }
         {
             let mut inner = self.lock();
-            if inner.busy {
-                return Err(AppError::conflict("核心正忙，请稍后重试"));
-            }
             inner.busy = true;
             inner.crash_restart_gen = inner.crash_restart_gen.wrapping_add(1);
             inner.crash_restart_pending = false;
@@ -2346,8 +2545,16 @@ impl MihomoCore {
             );
             self.emit_status();
             return Err(AppError::internal(error));
-        } else {
-            self.add_log("本地代理已停止，系统代理已还原为原设置", "info");
+        }
+        self.add_log("本地代理已停止，系统代理已还原为原设置", "info");
+        let owned_runtime = {
+            let mut inner = self.lock();
+            let owned = inner.owner_active;
+            inner.owner_active = false;
+            owned
+        };
+        if owned_runtime {
+            self.remove_shared_runtime();
         }
         self.emit_status();
         Ok(())
@@ -2656,6 +2863,7 @@ impl MihomoCore {
     async fn stop_child(&self) -> AppResult<()> {
         let (kill_tx, target) = {
             let mut inner = self.lock();
+            inner.live_monitor_key = None;
             if let Some(cancel) = inner.traffic_cancel.take() {
                 let _ = cancel.send(true);
             }
@@ -2853,6 +3061,10 @@ impl MihomoCore {
     }
 
     pub async fn shutdown(self: &Arc<Self>) -> AppResult<()> {
+        {
+            let mut inner = self.lock();
+            Self::request_stop(&mut inner);
+        }
         let _transition = self.transition_lock.lock().await;
         let _stop = self.stop_lock.lock().await;
         if self.foreign_session().is_some() {
@@ -2923,6 +3135,15 @@ impl MihomoCore {
             }
         }
         self.clear_xray_snapshot();
+        let owned_runtime = {
+            let mut inner = self.lock();
+            let owned = inner.owner_active;
+            inner.owner_active = false;
+            owned
+        };
+        if owned_runtime {
+            self.remove_shared_runtime();
+        }
         self.emit_status();
         if let Err(error) = child_result {
             errors.push(error.message);
@@ -3566,6 +3787,14 @@ impl MihomoCore {
     }
 
     fn start_xray_stats(self: &Arc<Self>, executable: PathBuf) {
+        self.start_xray_stats_with(executable, self.controller_port, true);
+    }
+
+    fn start_external_xray_stats(self: &Arc<Self>, executable: PathBuf, port: u16) {
+        self.start_xray_stats_with(executable, port, false);
+    }
+
+    fn start_xray_stats_with(self: &Arc<Self>, executable: PathBuf, port: u16, own_runtime: bool) {
         self.cancel_traffic();
         let proxy_tags: HashSet<String> = self
             .runtime_node_tags()
@@ -3574,7 +3803,6 @@ impl MihomoCore {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.lock().traffic_cancel = Some(cancel_tx);
         let core = self.clone();
-        let port = self.controller_port;
         tokio::spawn(async move {
             let mut previous: Option<(u64, u64, Instant)> = None;
             loop {
@@ -3606,36 +3834,40 @@ impl MihomoCore {
                         None => (0, 0),
                     };
                     previous = Some((up, down, now));
-                    let snapshot = {
-                        let ttl = core.xray_conn_ttl();
-                        let mut inner = core.lock();
-                        inner.xray_upload_total = up;
-                        inner.xray_download_total = down;
-                        if inner.xray_snapshot_at.elapsed() >= Duration::from_millis(500) {
-                            inner.xray_snapshot_at = now;
-                            Some(Connections {
-                                connections: inner
-                                    .xray_conns
-                                    .iter()
-                                    .filter(|conn| now.duration_since(conn.at) <= ttl)
-                                    .map(|conn| conn.row.clone())
-                                    .collect(),
-                                upload_total: up,
-                                download_total: down,
-                                bytes_known: false,
-                                connection_history: true,
-                            })
-                        } else {
-                            None
+                    if own_runtime {
+                        let snapshot = {
+                            let ttl = core.xray_conn_ttl();
+                            let mut inner = core.lock();
+                            inner.xray_upload_total = up;
+                            inner.xray_download_total = down;
+                            if inner.xray_snapshot_at.elapsed() >= Duration::from_millis(500) {
+                                inner.xray_snapshot_at = now;
+                                Some(Connections {
+                                    connections: inner
+                                        .xray_conns
+                                        .iter()
+                                        .filter(|conn| now.duration_since(conn.at) <= ttl)
+                                        .map(|conn| conn.row.clone())
+                                        .collect(),
+                                    upload_total: up,
+                                    download_total: down,
+                                    bytes_known: false,
+                                    connection_history: true,
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(snapshot) = snapshot {
+                            core.write_xray_snapshot(&snapshot);
                         }
-                    };
-                    if let Some(snapshot) = snapshot {
-                        core.write_xray_snapshot(&snapshot);
                     }
                     let _ = core.events.send(CoreEvent::Traffic {
                         up: rate_up,
                         down: rate_down,
                     });
+                } else {
+                    previous = None;
                 }
                 tokio::select! {
                     changed = cancel_rx.changed() => {
@@ -3662,7 +3894,9 @@ impl MihomoCore {
     }
 
     fn cancel_traffic(&self) {
-        if let Some(cancel) = self.lock().traffic_cancel.take() {
+        let mut inner = self.lock();
+        inner.live_monitor_key = None;
+        if let Some(cancel) = inner.traffic_cancel.take() {
             let _ = cancel.send(true);
         }
     }
@@ -4209,6 +4443,7 @@ mod tests {
             core_kind: None,
             proxy_mode: None,
             process_start: None,
+            starting: false,
         };
         assert_eq!(
             core.session_owner_start(&session).as_deref(),
@@ -4304,6 +4539,7 @@ mod tests {
             core_kind: None,
             proxy_mode: None,
             process_start: None,
+            starting: false,
         };
         let unverified = core.tracked_from_session(&session);
         assert!(!unverified.can_terminate());
@@ -4377,6 +4613,19 @@ mod tests {
         assert!(!MihomoCore::automatic_start_is_current(&inner, 4));
         inner.busy = true;
         assert!(!MihomoCore::automatic_start_is_current(&inner, 5));
+    }
+
+    #[test]
+    fn explicit_stop_cancels_start_and_restart() {
+        let mut inner = CoreInner::default();
+        inner.state = CoreState::Starting;
+        inner.busy = true;
+        inner.crash_restart_gen = 4;
+        inner.crash_restart_pending = true;
+        MihomoCore::request_stop(&mut inner);
+        assert_eq!(inner.state, CoreState::Stopping);
+        assert_eq!(inner.crash_restart_gen, 5);
+        assert!(!inner.crash_restart_pending);
     }
 
     #[test]
@@ -4649,6 +4898,7 @@ echo 'sing-box version 9.9.9'\n",
             core_kind: Some(CoreKind::Xray),
             proxy_mode: Some(ProxyMode::Rule),
             process_start: Some("linux:123".to_string()),
+            starting: false,
         };
         let encoded = serde_json::to_string(&session).expect("序列化会话");
         let decoded: Session = serde_json::from_str(&encoded).expect("反序列化会话");

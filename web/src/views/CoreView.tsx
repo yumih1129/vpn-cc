@@ -1,33 +1,34 @@
 import { useEffect, useRef, useState } from 'react'
-import { toast } from 'sonner'
+import { toast } from '@/lib/toast'
 import {
+  ArrowRightLeft,
   CheckCircle2,
   CircleAlert,
   CloudDownload,
-  FolderCog,
+  Cpu,
+  FileCheck,
   Gauge,
-  HardDriveDownload,
-  History,
-  Link2,
+  Globe2,
+  Hash,
+  Monitor,
+  Network,
   RefreshCw,
+  RotateCcw,
   Server,
+  Wifi,
   X,
 } from 'lucide-react'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { Progress } from '@/components/ui/progress'
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
-import { Separator } from '@/components/ui/separator'
+  Item,
+  ItemContent,
+  ItemMedia,
+} from '@/components/ui/item'
+import { Progress } from '@/components/ui/progress'
+import { Switch } from '@/components/ui/switch'
 import {
   Table,
   TableBody,
@@ -38,40 +39,111 @@ import {
 } from '@/components/ui/table'
 import { useAction } from '@/hooks/use-action'
 import { api } from '@/lib/api'
-import { formatBytes, formatTime } from '@/lib/format'
-import type { Job, MirrorProbe } from '@/lib/types'
+import type { AssetStatus, Job, MirrorProbe } from '@/lib/types'
+import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
+
 type CoreViewProps = ViewProps & {
   onDirtyChange?: (dirty: boolean) => void
+  coreBusy: string | null
+  onStartCore: () => void
+  onStopCore: () => void
 }
 
 const MIRROR_MODES = [
-  { value: 'mixed', label: '混合探索', desc: '自动选择最快可用线路' },
-  { value: 'direct', label: '直链优先', desc: '优先使用官方直连地址' },
-  { value: 'mirror', label: '镜像优先', desc: '优先使用自定义 CDN 镜像' },
+  { value: 'mixed', label: '混合探索' },
+  { value: 'direct', label: '直链优先' },
+  { value: 'mirror', label: '镜像优先' },
 ]
 
-function jobBadge(status: Job['status']) {
+function mirrorLabel(prefix: string) {
+  const value = prefix.trim().replace(/^https?:\/\//, '')
+  return value.split('/')[0] || prefix
+}
+
+function assetStatusClass(status: AssetStatus) {
   switch (status) {
-    case 'running':
-      return <Badge variant="info">进行中</Badge>
-    case 'done':
-      return <Badge variant="success">已完成</Badge>
-    case 'cancelled':
-      return <Badge variant="muted">已取消</Badge>
+    case 'ready':
+      return 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+    case 'downloading':
+      return 'border-sky-500/20 bg-sky-500/10 text-sky-700 dark:text-sky-400'
+    case 'invalid':
+      return 'border-destructive/20 bg-destructive/10 text-destructive'
     default:
-      return <Badge variant="danger">失败</Badge>
+      return 'bg-muted text-muted-foreground'
   }
 }
 
-export function CoreView({ data, connected, refresh, onDirtyChange }: CoreViewProps) {
+function assetStatusTextClass(status: AssetStatus) {
+  switch (status) {
+    case 'ready':
+      return 'text-emerald-500'
+    case 'downloading':
+      return 'text-sky-500'
+    case 'invalid':
+      return 'text-destructive'
+    default:
+      return 'text-muted-foreground'
+  }
+}
+
+function AssetStatusIcon({ status }: { status: AssetStatus }) {
+  if (status === 'ready') return <CheckCircle2 className="h-3 w-3" />
+  if (status === 'invalid') return <CircleAlert className="h-3 w-3" />
+  return <CloudDownload className="h-3 w-3" />
+}
+
+function runningJobFor(jobs: Job[], target: string) {
+  return jobs.find(
+    (job) =>
+      job.status === 'running' &&
+      (target === 'geo'
+        ? job.target === 'geo' || job.kind === 'geo'
+        : job.target === target),
+  )
+}
+
+function InfoLine({
+  label,
+  value,
+  mono,
+}: {
+  label: string
+  value: string
+  mono?: boolean
+}) {
+  return (
+    <div className="flex min-w-0 gap-1.5">
+      <span className="shrink-0 text-muted-foreground">{label}：</span>
+      <span className={cn('min-w-0 break-all', mono && 'font-mono')}>{value}</span>
+    </div>
+  )
+}
+
+export function CoreView({
+  data,
+  connected,
+  refresh,
+  onDirtyChange,
+  coreBusy,
+  onStartCore,
+  onStopCore,
+}: CoreViewProps) {
   const { status, config } = data
   const { busy, run } = useAction(connected, refresh)
   const [coreDir, setCoreDir] = useState(config.coreDirRaw)
   const [port, setPort] = useState(String(config.mixedPort))
   const [mirrorInput, setMirrorInput] = useState('')
   const [probes, setProbes] = useState<MirrorProbe[] | null>(null)
+  const [listSelection, setListSelection] = useState(0)
   const editing = useRef({ coreDir: false, port: false })
+  const mirrorInputRef = useRef<HTMLInputElement>(null)
+  const selectedListRowRef = useRef<HTMLTableRowElement>(null)
+  const listNavigatedRef = useRef(false)
+  const dirAttemptRef = useRef<string | null>(null)
+  const portAttemptRef = useRef<string | null>(null)
+  const dirTimerRef = useRef<number | null>(null)
+  const portTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     if (!editing.current.coreDir) setCoreDir(config.coreDirRaw)
@@ -82,8 +154,12 @@ export function CoreView({ data, connected, refresh, onDirtyChange }: CoreViewPr
 
   const coreRunning = status.core.running
   const coreLocked = status.core.state !== 'stopped' || status.core.busy
-  const runningJob = data.jobs.find((job) => job.status === 'running')
-  const latestJobs = [...data.jobs].reverse().slice(0, 6)
+  const coreActionDisabled =
+    coreBusy !== null ||
+    status.core.busy ||
+    (coreRunning
+      ? status.core.state !== 'running'
+      : status.core.state !== 'stopped')
   const dirty =
     coreDir.trim() !== config.coreDirRaw.trim() ||
     port !== String(config.mixedPort) ||
@@ -135,9 +211,80 @@ export function CoreView({ data, connected, refresh, onDirtyChange }: CoreViewPr
       editing.current.port = false
     }
   }
+  useEffect(() => {
+    const value = coreDir.trim()
+    if (dirTimerRef.current !== null) {
+      window.clearTimeout(dirTimerRef.current)
+      dirTimerRef.current = null
+    }
+    if (
+      !value ||
+      coreLocked ||
+      busy !== null ||
+      value === config.coreDirRaw.trim() ||
+      value === dirAttemptRef.current
+    ) {
+      return
+    }
+    dirTimerRef.current = window.setTimeout(() => {
+      dirTimerRef.current = null
+      dirAttemptRef.current = value
+      void saveCoreDir()
+    }, 500)
+    return () => {
+      if (dirTimerRef.current !== null) {
+        window.clearTimeout(dirTimerRef.current)
+        dirTimerRef.current = null
+      }
+    }
+  }, [busy, config.coreDirRaw, coreDir, coreLocked])
+
+  useEffect(() => {
+    const raw = port.trim()
+    const value = Number(raw)
+    if (portTimerRef.current !== null) {
+      window.clearTimeout(portTimerRef.current)
+      portTimerRef.current = null
+    }
+    if (
+      !raw ||
+      !Number.isInteger(value) ||
+      value < 1 ||
+      value > 65535 ||
+      coreLocked ||
+      busy !== null ||
+      value === config.mixedPort ||
+      raw === portAttemptRef.current
+    ) {
+      return
+    }
+    portTimerRef.current = window.setTimeout(() => {
+      portTimerRef.current = null
+      portAttemptRef.current = raw
+      void savePort()
+    }, 500)
+    return () => {
+      if (portTimerRef.current !== null) {
+        window.clearTimeout(portTimerRef.current)
+        portTimerRef.current = null
+      }
+    }
+  }, [busy, config.mixedPort, coreLocked, port])
+
   const probeMirrors = async () => {
     const result = await run('probe', () => api.probeMirrors())
     if (result?.probes) setProbes(result.probes)
+  }
+  const addMirror = () => {
+    const value = mirrorInput.trim()
+    if (busy !== null || value.length === 0) return
+    void (async () => {
+      const result = await run('mirror-add', () => api.addMirror(value))
+      if (result) {
+        setMirrorInput('')
+        setProbes(null)
+      }
+    })()
   }
   const checkUpdates = async () => {
     const result = await run('check-updates', () => api.checkUpdates(), { silentSuccess: true })
@@ -149,507 +296,797 @@ export function CoreView({ data, connected, refresh, onDirtyChange }: CoreViewPr
     }
   }
 
+  const activeCore = data.cores.find((core) => core.active)
+  const version = status.core.version || activeCore?.version || '—'
+  const coreList = data.cores
+  const geoJob = runningJobFor(data.jobs, 'geo')
+  const geoReady = status.geo.status === 'ready'
+  const geoStatus = status.geo.status
+  const geoBusy = geoStatus === 'downloading' || Boolean(geoJob)
+  const displayGeoStatus: AssetStatus = geoBusy ? 'downloading' : geoStatus
+  const geoPercent = geoJob?.percent ?? (geoReady ? 100 : 0)
+  const geoPath = `${status.geo.dir.replace(/[\\/]+$/, '')}${status.geo.dir.includes('\\') ? '\\' : '/'}GeoSite.dat`
+
+  const routes = [
+    ...config.mirrors.map((mirror, index) => ({
+      key: `mirror-${index}`,
+      label: mirrorLabel(mirror),
+      prefix: mirror,
+      kind: '镜像',
+      mirror,
+      index,
+    })),
+    {
+      key: 'direct',
+      label: 'GitHub 直连',
+      prefix: '',
+      kind: '直连',
+      mirror: '',
+      index: -1,
+    },
+  ]
+
+  const lanEntries = config.lanShare
+    ? status.lan.addresses.map((address) => {
+        const state = !coreRunning
+          ? '未启动'
+          : status.lan.firewall === 'allowed'
+            ? '可用'
+            : status.lan.firewall === 'blocked'
+              ? '未放行'
+              : '未知'
+        return { address: `${address}:${config.mixedPort}`, state }
+      })
+    : [
+        {
+          address: `127.0.0.1:${config.mixedPort}`,
+          state: coreRunning ? '可用' : '未启动',
+        },
+      ]
+
+  const targetCount = coreList.length + 1
+  const selectedIndex = Math.min(listSelection, Math.max(0, targetCount - 1))
+
+  const cycleCoreKind = (delta: 1 | -1) => {
+    if (busy !== null || coreLocked || coreList.length === 0) return
+    const current = Math.max(
+      0,
+      coreList.findIndex((core) => core.kind === config.coreType),
+    )
+    const next = coreList[(current + delta + coreList.length) % coreList.length]
+    if (!next || next.kind === config.coreType) return
+    void run(`use-${next.kind}`, () => api.useCore(next.kind))
+  }
+
+  const cycleMirrorMode = (delta: 1 | -1) => {
+    if (busy !== null) return
+    const options = MIRROR_MODES.map((mode) => mode.value)
+    const current = Math.max(0, options.indexOf(config.mirrorMode))
+    const next = options[(current + delta + options.length) % options.length]
+    if (!next || next === config.mirrorMode) return
+    void run(`mirror-mode-${next}`, () => api.setMirrorMode(next))
+  }
+
+  useEffect(() => {
+    if (!listNavigatedRef.current) return
+    selectedListRowRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [selectedIndex])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target as HTMLElement | null
+      const editable = target?.closest(
+        'input, textarea, select, [contenteditable="true"], [role="listbox"], [role="option"]',
+      )
+      if (editable) {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          ;(editable as HTMLElement).blur()
+          return
+        }
+        if (event.key === 'Enter' && editable === mirrorInputRef.current) {
+          event.preventDefault()
+          addMirror()
+        }
+        return
+      }
+      const key = event.key
+      const lower = key.toLowerCase()
+      if (lower === 'r') {
+        event.preventDefault()
+        void refresh()
+        return
+      }
+      if (lower === 's') {
+        event.preventDefault()
+        if (!coreActionDisabled) {
+          if (status.core.running) onStopCore()
+          else onStartCore()
+        }
+        return
+      }
+      if (target?.closest('button, a, [role="button"]')) return
+
+      if (key === 'ArrowLeft' || key === 'ArrowRight') {
+        event.preventDefault()
+        cycleCoreKind(key === 'ArrowRight' ? 1 : -1)
+        return
+      }
+      if (key === 'ArrowDown' || lower === 'j') {
+        event.preventDefault()
+        listNavigatedRef.current = true
+        setListSelection((current) =>
+          Math.min(targetCount - 1, Math.min(current, targetCount - 1) + 1),
+        )
+        return
+      }
+      if (key === 'ArrowUp' || lower === 'k') {
+        event.preventDefault()
+        listNavigatedRef.current = true
+        setListSelection((current) =>
+          Math.max(0, Math.min(current, targetCount - 1) - 1),
+        )
+        return
+      }
+      if (key === 'Enter') {
+        event.preventDefault()
+        if (selectedIndex < coreList.length) {
+          const core = coreList[selectedIndex]
+          if (core.status === 'invalid') {
+            startCoreInstall(core.kind, true)
+          } else if (core.status === 'not_ready') {
+            startCoreInstall(core.kind, false)
+          } else if (core.status === 'ready') {
+            toast.info(
+              core.updateAvailable
+                ? `${core.label} 已就绪，发现新版本 ${core.latestVersion}；按 u 更新`
+                : `${core.label} 已就绪，按 u 检查更新`,
+            )
+          }
+        } else if (geoBusy) {
+          return
+        } else if (!geoReady) {
+          startGeoInstall(false)
+        } else {
+          toast.info('Geo 数据已就绪，按 u 重新下载')
+        }
+        return
+      }
+      if (lower === 'u') {
+        event.preventDefault()
+        if (selectedIndex < coreList.length) {
+          const core = coreList[selectedIndex]
+          if (core.status === 'downloading') {
+            return
+          }
+          if (core.status !== 'ready') {
+            toast.info(`${core.label} ${core.statusLabel}，按 Enter 下载`)
+          } else if (core.updateAvailable) {
+            startCoreInstall(core.kind, true)
+          } else {
+            void checkUpdates()
+          }
+        } else if (geoBusy) {
+          return
+        } else if (geoReady) {
+          startGeoInstall(true)
+        } else {
+          toast.info(`Geo 数据 ${status.geo.statusLabel}，按 Enter 下载`)
+        }
+        return
+      }
+      if (key === 'Escape') {
+        const job =
+          selectedIndex < coreList.length
+            ? runningJobFor(data.jobs, coreList[selectedIndex]?.kind ?? '')
+            : geoJob
+        if (job && busy === null) {
+          event.preventDefault()
+          void run(`cancel-${job.id}`, () => api.cancelJob(job.id))
+        }
+        return
+      }
+      if (lower === 'm') {
+        event.preventDefault()
+        cycleMirrorMode(1)
+        return
+      }
+      if (lower === 't') {
+        event.preventDefault()
+        void probeMirrors()
+        return
+      }
+      if (lower === 'a') {
+        event.preventDefault()
+        mirrorInputRef.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    busy,
+    config.coreType,
+    config.mirrorMode,
+    connected,
+    coreActionDisabled,
+    coreList,
+    coreLocked,
+    data.jobs,
+    geoBusy,
+    geoReady,
+    geoJob,
+    listSelection,
+    mirrorInput,
+    onStartCore,
+    onStopCore,
+    refresh,
+    selectedIndex,
+    status.core.running,
+    status.geo.statusLabel,
+    targetCount,
+  ])
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="text-[17px] font-semibold tracking-[-0.02em]">核心管理</h2>
-          <p className="mt-1 text-[13px] text-muted-foreground">
-            支持 mihomo / xray / sing-box 三种核心切换、安装、更新与配置
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={busy !== null}
-            onClick={() => void checkUpdates()}
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            {busy === 'check-updates' ? '检查中…' : '检查核心版本'}
-          </Button>
-        </div>
-      </div>
-
-      <div className="grid gap-5 lg:grid-cols-3">
-        {data.cores.map((core) => {
-          const installing = booleanJobRunning(data.jobs, core.kind)
-          return (
-            <Card
-              key={core.kind}
-              className={core.active ? 'border-primary/60 ring-1 ring-primary/20' : undefined}
-            >
-              <CardHeader className="pb-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <CardTitle className="flex items-center gap-2 text-base">
-                      <Server className="h-4 w-4 text-primary" />
-                      {core.displayName}
-                    </CardTitle>
-                    <CardDescription className="mt-1">
-                      {core.installed ? '已安装' : '未安装'}
-                    </CardDescription>
-                  </div>
-                  <div className="flex flex-wrap justify-end gap-1">
-                    {core.active && <Badge variant="success">当前核心</Badge>}
-                    {core.updateAvailable && <Badge variant="warning">可更新</Badge>}
-                  </div>
-                </div>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <div className="grid grid-cols-[72px_1fr] gap-1.5 text-xs">
-                  <span className="text-muted-foreground">版本</span>
-                  <span className="font-mono text-foreground">
-                    {core.version ?? '未知'}
-                  </span>
-                  <span className="text-muted-foreground">最新版本</span>
-                  <span className="font-mono text-foreground">{core.latestVersion}</span>
-                  <span className="text-muted-foreground">路径</span>
-                  <span className="truncate font-mono text-foreground" title={core.path}>
-                    {core.path}
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-2">
+    <div className="space-y-4">
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Cpu className="h-4 w-4 text-primary" /> 核心信息
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm text-muted-foreground">核心类型：</span>
+              {coreList.map((core) => {
+                const selected = core.kind === config.coreType
+                return (
                   <Button
+                    key={core.kind}
                     size="sm"
-                    variant={core.active ? 'secondary' : 'default'}
-                    disabled={busy !== null || coreLocked || core.active}
-                    title={coreLocked ? '请先停止核心，再切换核心类型' : undefined}
-                    onClick={() =>
+                    variant={selected ? 'default' : 'outline'}
+                    disabled={busy !== null || coreLocked}
+                    onClick={() => {
+                      if (selected) return
                       void run(`use-${core.kind}`, () => api.useCore(core.kind))
-                    }
+                    }}
                   >
-                    {core.active ? '使用中' : '切换核心'}
+                    {selected && <CheckCircle2 className="h-3.5 w-3.5" />}
+                    {core.label}
                   </Button>
-                  {!core.installed ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busy !== null || installing || (core.active && coreLocked)}
-                      title={
-                        core.active && coreLocked
-                          ? '请先停止当前核心，再安装该核心'
-                          : undefined
-                      }
-                      onClick={() => startCoreInstall(core.kind, false)}
-                    >
-                      <CloudDownload className="h-3.5 w-3.5" />
-                      {installing ? '下载中…' : '安装'}
-                    </Button>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant={core.updateAvailable ? 'default' : 'outline'}
-                      disabled={busy !== null || installing || (core.active && coreLocked)}
-                      title={
-                        core.active && coreLocked
-                          ? '请先停止当前核心，再更新或重装该核心'
-                          : undefined
-                      }
-                      onClick={() => startCoreInstall(core.kind, true)}
-                    >
-                      <CloudDownload className="h-3.5 w-3.5" />
-                      {installing ? '下载中…' : core.updateAvailable ? '更新' : '重装'}
-                    </Button>
-                  )}
-                </div>
-                {core.active && coreLocked && (
-                  <p className="text-xs text-muted-foreground">
-                    当前核心运行或切换中，停止核心后才能安装、更新或重装。
-                  </p>
+                )
+              })}
+            </div>
+            <InfoLine label="核心版本" value={version} mono />
+          </div>
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div className="flex items-center gap-2">
+              <span className="shrink-0 text-sm text-muted-foreground">核心目录：</span>
+              <Input
+                value={coreDir}
+                onChange={(event) => {
+                  dirAttemptRef.current = null
+                  setCoreDir(event.target.value)
+                  editing.current.coreDir = true
+                }}
+                placeholder="core"
+                className="min-w-0 flex-1 font-mono text-xs"
+                disabled={coreLocked || busy === 'core-dir'}
+              />
+            </div>
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 text-sm text-muted-foreground">核心文件：</span>
+              <span
+                className={cn(
+                  'truncate font-mono text-xs',
+                  assetStatusTextClass(status.coreFileStatus),
                 )}
-                {core.updateAvailable && core.version && (
-                  <p className="text-xs text-amber-600 dark:text-amber-400">
-                    当前 {core.version} → 最新 {core.latestVersion}
-                  </p>
-                )}
-              </CardContent>
-            </Card>
-          )
-        })}
+                title={status.corePath}
+              >
+                {status.corePath}
+              </span>
+            </div>
+          </div>
+          {coreRunning && (
+            <p className="text-xs text-muted-foreground">
+              核心运行中，切换核心类型、修改核心目录与监听端口前请先停止核心。
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      <div className="grid gap-3 md:grid-cols-3">
+        <Item variant="outline" className="flex-nowrap items-center gap-3">
+          <ItemMedia
+            variant="icon"
+            className="size-8 self-center rounded-lg bg-muted/60 text-muted-foreground"
+          >
+            <FileCheck className="size-4" />
+          </ItemMedia>
+          <ItemContent className="min-w-0 flex-row items-center justify-between gap-3 self-center">
+            <span className="text-sm text-muted-foreground">文件状态</span>
+            <span
+              className={cn(
+                'text-sm font-medium',
+                assetStatusTextClass(status.coreFileStatus),
+              )}
+            >
+              {status.coreFileStatusLabel}
+            </span>
+          </ItemContent>
+        </Item>
+        <Item variant="outline" className="flex-nowrap items-center gap-3">
+          <ItemMedia
+            variant="icon"
+            className="size-8 self-center rounded-lg bg-muted/60 text-muted-foreground"
+          >
+            <Network className="size-4" />
+          </ItemMedia>
+          <ItemContent className="min-w-0 flex-row items-center justify-between gap-2 self-center">
+            <span className="shrink-0 text-sm text-muted-foreground">监听端口</span>
+            <div className="flex min-w-0 items-center gap-2">
+              <Input
+                type="number"
+                min={1}
+                max={65535}
+                value={port}
+                onChange={(event) => {
+                  portAttemptRef.current = null
+                  setPort(event.target.value)
+                  editing.current.port = true
+                }}
+                className="h-8 w-28 text-right font-mono text-xs"
+                disabled={coreLocked || busy === 'port'}
+              />
+            </div>
+          </ItemContent>
+        </Item>
+        <Item variant="outline" className="flex-nowrap items-center gap-3">
+          <ItemMedia
+            variant="icon"
+            className="size-8 self-center rounded-lg bg-muted/60 text-muted-foreground"
+          >
+            <Hash className="size-4" />
+          </ItemMedia>
+          <ItemContent className="min-w-0 flex-row items-center justify-between gap-3 self-center">
+            <span className="text-sm text-muted-foreground">进程号</span>
+            <span className="font-mono text-sm font-medium">
+              {status.core.pid ?? '—'}
+            </span>
+          </ItemContent>
+        </Item>
       </div>
 
-      {coreRunning && (
-        <Alert variant="info">
-          <CircleAlert className="h-4 w-4" />
-          <AlertTitle>核心运行中</AlertTitle>
-          <AlertDescription>
-            切换核心类型、修改核心目录与监听端口前，请先停止核心。修改完成后重启核心生效。
-          </AlertDescription>
-        </Alert>
-      )}
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Monitor className="h-4 w-4 text-primary" /> 系统平台
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
+          <InfoLine label="平台类型" value={status.platform.platform || '—'} />
+          <InfoLine label="处理器" value={status.platform.cpu || '—'} />
+          <InfoLine label="运行内存" value={status.platform.memory || '—'} />
+          <InfoLine label="检测时间" value={status.platform.detectedAt || '—'} />
+        </CardContent>
+      </Card>
 
-      <div className="grid gap-5 lg:grid-cols-2">
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <FolderCog className="h-4 w-4 text-primary" /> 核心与端口配置
-            </CardTitle>
-            <CardDescription>修改核心目录与监听端口前需先停止核心</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="space-y-1.5">
-              <Label>核心目录</Label>
-              <div className="flex gap-2">
-                <Input
-                  value={coreDir}
-                  onChange={(event) => {
-                    setCoreDir(event.target.value)
-                    editing.current.coreDir = true
-                  }}
-                  placeholder="core"
-                  className="font-mono text-xs"
-                  disabled={busy === 'core-dir'}
-                />
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Globe2 className="h-4 w-4 text-primary" /> CDN 加速
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm text-muted-foreground">CDN 模式：</span>
+            {MIRROR_MODES.map((mode) => {
+              const selected = config.mirrorMode === mode.value
+              return (
                 <Button
+                  key={mode.value}
                   size="sm"
-                  disabled={busy !== null || coreLocked}
-                  onClick={() => void saveCoreDir()}
-                >
-                  {busy === 'core-dir' ? '保存中…' : '保存'}
-                </Button>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                解析路径：<span className="font-mono">{config.coreDir}</span>
-              </p>
-            </div>
-            <div className="space-y-1.5">
-              <Label>监听端口</Label>
-              <div className="flex gap-2">
-                <Input
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={port}
-                  onChange={(event) => {
-                    setPort(event.target.value)
-                    editing.current.port = true
+                  variant={selected ? 'default' : 'outline'}
+                  disabled={busy !== null}
+                  onClick={() => {
+                    if (selected) return
+                    void run(`mirror-mode-${mode.value}`, () =>
+                      api.setMirrorMode(mode.value),
+                    )
                   }}
-                  className="font-mono text-xs"
-                  disabled={coreLocked || busy === 'port'}
-                />
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy !== null || coreLocked}
-                  onClick={() => void savePort()}
                 >
-                  {busy === 'port' ? '保存中…' : '保存'}
+                  {selected && <CheckCircle2 className="h-3.5 w-3.5" />}
+                  {mode.label}
                 </Button>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                当前本地入口：<span className="font-mono">{status.core.proxyAddress}</span>
-                （重启核心后生效）
-              </p>
-            </div>
-            <Separator />
-            <div className="grid grid-cols-[88px_1fr] gap-2 text-xs">
-              <span className="text-muted-foreground">当前核心文件</span>
-              <span className="break-all font-mono">{status.corePath}</span>
-              <span className="text-muted-foreground">数据类型</span>
-              <span className="flex items-center gap-2">
-                <HardDriveDownload className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="break-all font-mono">{status.dataDir}</span>
-              </span>
-              <span className="text-muted-foreground">平台</span>
-              <span>{status.platform.platform}</span>
-              <span className="text-muted-foreground">处理器</span>
-              <span>{status.platform.cpu}</span>
-              <span className="text-muted-foreground">内存</span>
-              <span>{status.platform.memory}</span>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="pb-3">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <Gauge className="h-4 w-4 text-primary" /> Geo 数据
-                </CardTitle>
-                <CardDescription>规则代理依赖 GeoSite.dat、Country.mmdb 与 geoip.dat</CardDescription>
-              </div>
-              <Badge variant={status.geo.ready ? 'success' : 'warning'}>
-                {status.geo.ready ? '已就绪' : '未就绪'}
-              </Badge>
-            </div>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="flex flex-wrap gap-1.5">
-              <Badge variant={status.geo.geosite ? 'success' : 'warning'}>
-                GeoSite.dat {status.geo.geosite ? '就绪' : '缺失'}
-              </Badge>
-              <Badge variant={status.geo.mmdb ? 'success' : 'warning'}>
-                Country.mmdb {status.geo.mmdb ? '就绪' : '缺失'}
-              </Badge>
-              <Badge variant={(status.geo.geoip ?? false) ? 'success' : 'warning'}>
-                geoip.dat {status.geo.geoip ? '就绪' : '缺失'}
-              </Badge>
-            </div>
-            <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>文件</TableHead>
-                    <TableHead>状态</TableHead>
-                    <TableHead className="text-right">大小</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {status.geo.files.map((file) => (
-                    <TableRow key={file.name}>
-                      <TableCell className="font-mono text-xs">{file.name}</TableCell>
-                      <TableCell>
-                        <Badge variant={file.ready ? 'success' : 'danger'}>
-                          {file.ready ? '就绪' : '缺失'}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="text-right font-mono text-xs">
-                        {file.bytes > 0 ? formatBytes(file.bytes) : '—'}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-            {status.geo.hint && (
-              <Alert variant="warning" className="px-3 py-2">
-                <AlertDescription>{status.geo.hint}</AlertDescription>
-              </Alert>
-            )}
-            <div className="flex flex-wrap gap-2">
+              )
+            })}
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <Input
+              ref={mirrorInputRef}
+              value={mirrorInput}
+              onChange={(event) => setMirrorInput(event.target.value)}
+              placeholder="https://mirror.example.com/ 或 https://mirror.example.com/{url}"
+              className="font-mono text-xs"
+            />
+            <div className="flex shrink-0 gap-2">
               <Button
                 size="sm"
-                disabled={busy !== null || booleanJobRunning(data.jobs, 'geo')}
-                onClick={() => startGeoInstall(false)}
+                disabled={busy !== null || mirrorInput.trim().length === 0}
+                onClick={addMirror}
               >
-                <CloudDownload className="h-3.5 w-3.5" />
-                {booleanJobRunning(data.jobs, 'geo') ? '下载中…' : '下载缺失数据'}
+                添加镜像
               </Button>
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy !== null || booleanJobRunning(data.jobs, 'geo')}
-                onClick={() => startGeoInstall(true)}
+                disabled={busy !== null}
+                onClick={() => void probeMirrors()}
               >
-                强制重新下载
+                <Gauge className="h-3.5 w-3.5" />
+                {busy === 'probe' ? '探测中…' : '探测延迟'}
               </Button>
             </div>
-            <p className="break-all text-xs text-muted-foreground">
-              目录：<span className="font-mono">{status.geo.dir}</span>
-            </p>
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Link2 className="h-4 w-4 text-primary" /> CDN 加速与镜像
-          </CardTitle>
-          <CardDescription>核心与 Geo 数据下载线路，支持自定义镜像与延迟探测</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="space-y-2">
-            <Label>CDN 模式</Label>
-            <div className="segmented-track grid-cols-3">
-              {MIRROR_MODES.map((mode) => (
-                <button
-                  key={mode.value}
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() =>
-                    void run(`mirror-mode-${mode.value}`, () =>
-                      api.setMirrorMode(mode.value),
-                    )
-                  }
-                  className={`segmented-item ${
-                    config.mirrorMode === mode.value ? 'segmented-item-active' : ''
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span>{mode.label}</span>
-                    {config.mirrorMode === mode.value && (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-primary" />
-                    )}
-                  </div>
-                  <div className="mt-1 text-[11px] font-normal leading-snug text-muted-foreground">
-                    {mode.desc}
-                  </div>
-                </button>
-              ))}
-            </div>
           </div>
-          <Separator />
-          <div className="space-y-2">
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <Input
-                value={mirrorInput}
-                onChange={(event) => setMirrorInput(event.target.value)}
-                placeholder="https://mirror.example.com/ 或 https://mirror.example.com/{url}"
-                className="font-mono text-xs"
-              />
-              <div className="flex gap-2">
-                <Button
-                  size="sm"
-                  disabled={busy !== null || mirrorInput.trim().length === 0}
-                  onClick={async () => {
-                    const result = await run('mirror-add', () =>
-                      api.addMirror(mirrorInput.trim()),
-                    )
-                    if (result) {
-                      setMirrorInput('')
-                      setProbes(null)
-                    }
-                  }}
-                >
-                  添加镜像
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy !== null}
-                  onClick={() => void probeMirrors()}
-                >
-                  <Gauge className="h-3.5 w-3.5" />
-                  {busy === 'probe' ? '探测中…' : '探测延迟'}
-                </Button>
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              {config.mirrors.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border/70 p-4 text-center text-xs text-muted-foreground">
-                  暂无自定义镜像，将按内置线路策略下载
-                </div>
-              ) : (
-                config.mirrors.map((mirror, index) => {
-                  const probe = probes?.find((item) => item.prefix === mirror)
+          <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
+            <Table>
+              <TableHeader className="bg-muted">
+                <TableRow>
+                  <TableHead>下载线路</TableHead>
+                  <TableHead className="w-[100px] text-center">类型</TableHead>
+                  <TableHead className="w-[160px] text-center">延迟</TableHead>
+                  <TableHead className="w-[64px] text-center">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody className="[&_tr:last-child]:border-b!">
+                {routes.map((route) => {
+                  const probe = probes?.find((item) => item.prefix === route.prefix)
                   return (
-                    <div
-                      key={`${mirror}-${index}`}
-                      className="flex items-center gap-2 rounded-xl border border-border/60 bg-background/30 px-3 py-2.5"
-                    >
-                      <span className="w-5 shrink-0 text-xs text-muted-foreground">
-                        {index + 1}.
-                      </span>
-                      <span className="min-w-0 flex-1 truncate font-mono text-xs">{mirror}</span>
-                      {probe && (
-                        <Badge variant={probe.ok ? 'success' : 'danger'}>
-                          {probe.ok
-                            ? `${probe.millis ?? 0} ms`
-                            : probe.error || '不可用'}
-                        </Badge>
-                      )}
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        disabled={busy !== null}
-                        title="删除镜像"
-                        onClick={async () => {
-                          const result = await run(`mirror-remove-${index}`, () =>
-                            api.removeMirror(mirror),
-                          )
-                          if (result) setProbes(null)
-                        }}
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
+                    <TableRow key={route.key}>
+                      <TableCell className="font-mono text-xs">
+                        <span className="block truncate" title={route.mirror || route.label}>
+                          {route.label}
+                        </span>
+                      </TableCell>
+                      <TableCell className="text-center text-xs text-muted-foreground">
+                        {route.kind}
+                      </TableCell>
+                      <TableCell className="text-center font-mono text-xs">
+                        {probe ? (
+                          <span
+                            className={
+                              probe.ok
+                                ? 'text-emerald-500'
+                                : 'text-destructive'
+                            }
+                          >
+                            {probe.ok
+                              ? `✓ ${probe.millis ?? 0} ms`
+                              : `✗ ${probe.error || '不可用'}`}
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-center">
+                        {route.index >= 0 ? (
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            disabled={busy !== null}
+                            onClick={async () => {
+                              const result = await run(`mirror-remove-${route.index}`, () =>
+                                api.removeMirror(route.mirror),
+                              )
+                              if (result) setProbes(null)
+                            }}
+                            aria-label="删除镜像"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </Button>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">—</span>
+                        )}
+                      </TableCell>
+                    </TableRow>
                   )
-                })
-              )}
-              {probes &&
-                probes
-                  .filter((probe) => probe.prefix === '')
-                  .map((probe) => (
-                    <div
-                      key="probe-direct"
-                      className="flex items-center gap-2 rounded-xl border border-border/60 bg-background/30 px-3 py-2.5"
-                    >
-                      <span className="w-5 shrink-0 text-xs text-muted-foreground">·</span>
-                      <span className="min-w-0 flex-1 text-xs">官方直连</span>
-                      <Badge variant={probe.ok ? 'success' : 'danger'}>
-                        {probe.ok ? `${probe.millis ?? 0} ms` : probe.error || '不可用'}
-                      </Badge>
-                    </div>
-                  ))}
-            </div>
+                })}
+              </TableBody>
+            </Table>
           </div>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Server className="h-4 w-4 text-primary" /> 核心列表
+            </CardTitle>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy !== null}
+              onClick={() => void checkUpdates()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {busy === 'check-updates' ? '检查中…' : '检查更新'}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
+            <Table className="min-w-[1080px] table-fixed">
+              <colgroup>
+                <col style={{ width: 110 }} />
+                <col style={{ width: 120 }} />
+                <col />
+                <col style={{ width: 220 }} />
+                <col style={{ width: 96 }} />
+              </colgroup>
+              <TableHeader className="bg-muted">
+                <TableRow>
+                  <TableHead>软件</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>路径</TableHead>
+                  <TableHead>进度</TableHead>
+                  <TableHead className="text-center">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody className="[&_tr:last-child]:border-b!">
+                {coreList.map((core, index) => {
+                  const job = runningJobFor(data.jobs, core.kind)
+                  const rowStatus = job ? 'downloading' : core.status
+                  const rowStatusLabel = job ? '下载中' : core.statusLabel
+                  const percent = job?.percent ?? (core.status === 'ready' ? 100 : 0)
+                  return (
+                    <TableRow
+                      key={core.kind}
+                      ref={index === selectedIndex ? selectedListRowRef : undefined}
+                      className={cn(index === selectedIndex && 'bg-muted/60')}
+                    >
+                      <TableCell className="font-medium">{core.label}</TableCell>
+                      <TableCell>
+                        <Badge variant="outline" className={assetStatusClass(rowStatus)}>
+                          <AssetStatusIcon status={rowStatus} />
+                          {rowStatusLabel}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <span className="block truncate font-mono text-xs" title={core.path}>
+                          {core.path}
+                        </span>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <Progress value={percent} className="h-2 flex-1" />
+                          <span className="w-10 shrink-0 text-right font-mono text-xs">
+                            {percent}%
+                          </span>
+                        </div>
+                        {job?.speed && (
+                          <div className="mt-1 text-right text-xs text-muted-foreground">
+                            {job.speed}
+                          </div>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-center">
+                        <div className="flex items-center justify-center gap-1">
+                          {job ? (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                void run(`cancel-${job.id}`, () => api.cancelJob(job.id))
+                              }
+                              aria-label="取消下载"
+                            >
+                              <X />
+                            </Button>
+                          ) : (
+                            <>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className={cn(core.active && 'text-emerald-500 disabled:opacity-100')}
+                                disabled={busy !== null || coreLocked || core.active}
+                                onClick={() =>
+                                  void run(`use-${core.kind}`, () => api.useCore(core.kind))
+                                }
+                                aria-label={core.active ? '当前核心' : `切换到 ${core.label}`}
+                              >
+                                {core.active ? <CheckCircle2 /> : <ArrowRightLeft />}
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant={core.updateAvailable ? 'default' : 'ghost'}
+                                disabled={
+                                  busy !== null ||
+                                  (core.active && coreLocked) ||
+                                  rowStatus === 'downloading'
+                                }
+                                onClick={() =>
+                                  startCoreInstall(core.kind, core.status !== 'not_ready')
+                                }
+                                aria-label={
+                                  core.status === 'not_ready'
+                                    ? `安装 ${core.label}`
+                                    : core.status === 'invalid'
+                                      ? `重新下载 ${core.label}`
+                                      : core.updateAvailable
+                                        ? `更新 ${core.label}`
+                                        : `重装 ${core.label}`
+                                }
+                              >
+                                {core.status === 'not_ready' ||
+                                core.status === 'invalid' ||
+                                core.updateAvailable ? (
+                                  <CloudDownload />
+                                ) : (
+                                  <RotateCcw />
+                                )}
+                              </Button>
+                            </>
+                          )}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
+                <TableRow
+                  ref={coreList.length === selectedIndex ? selectedListRowRef : undefined}
+                  className={cn(coreList.length === selectedIndex && 'bg-muted/60')}
+                >
+                  <TableCell className="font-medium">Geo 数据</TableCell>
+                  <TableCell>
+                    <Badge variant="outline" className={assetStatusClass(displayGeoStatus)}>
+                      <AssetStatusIcon status={displayGeoStatus} />
+                      {displayGeoStatus === 'downloading' ? '下载中' : status.geo.statusLabel}
+                    </Badge>
+                  </TableCell>
+                  <TableCell>
+                    <span className="block truncate font-mono text-xs" title={geoPath}>
+                      {geoPath}
+                    </span>
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-2">
+                      <Progress value={geoPercent} className="h-2 flex-1" />
+                      <span className="w-10 shrink-0 text-right font-mono text-xs">
+                        {geoPercent}%
+                      </span>
+                    </div>
+                    {geoJob?.speed && (
+                      <div className="mt-1 text-right text-xs text-muted-foreground">
+                        {geoJob.speed}
+                      </div>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-center">
+                    <div className="flex items-center justify-center gap-1">
+                      {geoJob ? (
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          disabled={busy !== null}
+                          onClick={() =>
+                            void run(`cancel-${geoJob.id}`, () => api.cancelJob(geoJob.id))
+                          }
+                          aria-label="取消下载"
+                        >
+                          <X />
+                        </Button>
+                      ) : (
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          disabled={busy !== null || displayGeoStatus === 'downloading'}
+                          onClick={() => startGeoInstall(geoReady)}
+                          aria-label={
+                            displayGeoStatus === 'not_ready'
+                              ? '下载 Geo 数据'
+                              : '重新下载 Geo 数据'
+                          }
+                        >
+                          {displayGeoStatus === 'not_ready' ? (
+                            <CloudDownload />
+                          ) : (
+                            <RotateCcw />
+                          )}
+                        </Button>
+                      )}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              </TableBody>
+            </Table>
+          </div>
+          {status.geo.hint && (
+            <p className="text-xs text-amber-600 dark:text-amber-400">{status.geo.hint}</p>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader className="pb-3">
           <CardTitle className="flex items-center gap-2 text-base">
-            <History className="h-4 w-4 text-primary" /> 下载任务
+            <Wifi className="h-4 w-4 text-primary" /> 局域共享
           </CardTitle>
-          <CardDescription>核心安装、更新与 Geo 数据下载进度</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
-          {latestJobs.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-border/70 p-6 text-center text-sm text-muted-foreground">
-              暂无下载任务
+          <div className="grid gap-3 text-sm md:grid-cols-3">
+            <div className="flex items-center gap-2">
+              <span className="text-muted-foreground">共享状态：</span>
+              <Switch
+                checked={config.lanShare}
+                disabled={busy !== null}
+                onCheckedChange={(checked) =>
+                  void run('lan-share', () => api.patchConfig({ lanShare: checked }))
+                }
+              />
+              <span className={config.lanShare ? 'text-primary' : 'text-muted-foreground'}>
+                {config.lanShare ? '已开启' : '未开启'}
+              </span>
             </div>
-          ) : (
-            latestJobs.map((job) => (
-              <div key={job.id} className="space-y-3 rounded-xl border border-border/60 bg-background/30 p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-sm font-medium">
-                    {jobBadge(job.status)}
-                    <span>{job.label}</span>
-                    {job.speed && (
-                      <span className="text-xs text-muted-foreground">{job.speed}</span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-muted-foreground">
-                      {formatTime(job.startedAt)}
-                    </span>
-                    {job.status === 'running' && (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          void run(`cancel-${job.id}`, () => api.cancelJob(job.id))
-                        }
-                      >
-                        {busy === `cancel-${job.id}` ? '取消中…' : '取消'}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-                <Progress value={job.percent} />
-                <div className="flex flex-wrap justify-between gap-2 text-xs">
-                  <span className="text-muted-foreground">
-                    {job.message}
-                    {job.percent !== null && job.percent !== undefined
-                      ? `（${job.percent}%）`
-                      : ''}
-                  </span>
-                  {job.error && <span className="text-destructive">{job.error}</span>}
-                </div>
-              </div>
-            ))
-          )}
-          {runningJob && (
-            <p className="text-xs text-muted-foreground">
-              同一时间只允许一个下载任务，请等待当前任务结束或取消后再开始新的下载。
-            </p>
-          )}
+            <InfoLine
+              label="监听地址"
+              value={
+                config.lanShare
+                  ? `0.0.0.0:${config.mixedPort}`
+                  : `127.0.0.1:${config.mixedPort}`
+              }
+              mono
+            />
+            <InfoLine label="防火墙" value={status.lan.firewallLabel || '未知'} />
+          </div>
+          <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
+            <Table>
+              <TableHeader className="bg-muted">
+                <TableRow>
+                  <TableHead className="w-[80px] text-center">序号</TableHead>
+                  <TableHead>代理地址</TableHead>
+                  <TableHead className="w-[160px] text-center">代理状态</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody className="[&_tr:last-child]:border-b!">
+                {lanEntries.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={3} className="h-20 text-center text-muted-foreground">
+                      暂无代理地址
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  lanEntries.map((entry, index) => (
+                    <TableRow key={entry.address}>
+                      <TableCell className="text-center font-mono text-xs">
+                        {index + 1}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{entry.address}</TableCell>
+                      <TableCell className="text-center text-xs">
+                        <span
+                          className={
+                            entry.state === '可用'
+                              ? 'text-emerald-500'
+                              : entry.state === '未放行'
+                                ? 'text-amber-500'
+                                : 'text-muted-foreground'
+                          }
+                        >
+                          {entry.state}
+                        </span>
+                      </TableCell>
+                    </TableRow>
+                  ))
+                )}
+              </TableBody>
+            </Table>
+          </div>
         </CardContent>
       </Card>
     </div>
-  )
-}
-
-function booleanJobRunning(jobs: Job[], target: string) {
-  return jobs.some(
-    (job) =>
-      job.status === 'running' &&
-      (target === 'geo'
-        ? job.target === 'geo' || job.kind === 'geo'
-        : job.target === target),
   )
 }

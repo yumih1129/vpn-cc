@@ -93,7 +93,8 @@ function put<T = any>(path: string, body: unknown) {
 }
 
 export const api = {
-  snapshot: (signal?: AbortSignal) => request<DashboardSnapshot>('/snapshot', { signal }),
+  snapshot: (signal?: AbortSignal) =>
+    request<DashboardSnapshot>('/snapshot', { signal, cache: 'no-store' }),
   startCore: () => post('/core/start'),
   stopCore: () =>
     post<{ ok: boolean; state?: string; proxyRestored?: boolean; message?: string }>(
@@ -101,6 +102,8 @@ export const api = {
       undefined,
       { allowOkFalse: true },
     ),
+  exitWeb: () =>
+    post<{ ok: boolean; message?: string; core?: any }>('/web/exit'),
   selectNode: (name: string) => post('/nodes/select', { name }),
   testNode: (name: string) => post('/nodes/test', { name }),
   testAllNodes: () => post('/nodes/test', { all: true }),

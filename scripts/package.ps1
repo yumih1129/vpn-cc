@@ -19,7 +19,9 @@ function Resolve-RealPath {
         $full = $full.Substring(4)
     }
     $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop
-    if ($item.LinkType -and $item.Target) {
+    $isReparsePoint = (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    $linkType = [string]$item.LinkType
+    if ($isReparsePoint -and $item.Target -and ($linkType -eq 'SymbolicLink' -or $linkType -eq 'Junction')) {
         $target = @($item.Target)[0]
         if (-not [string]::IsNullOrWhiteSpace($target)) {
             if (-not [System.IO.Path]::IsPathRooted($target)) {
@@ -30,7 +32,7 @@ function Resolve-RealPath {
     }
     $parent = Split-Path -Parent $item.FullName
     if (-not [string]::IsNullOrEmpty($parent) -and $parent -ne $item.FullName) {
-        $resolvedParent = Resolve-RealPath $parent ($Depth + 1)
+        $resolvedParent = Resolve-RealPath $parent $Depth
         return Join-Path $resolvedParent $item.Name
     }
     return $item.FullName
@@ -201,7 +203,7 @@ function Stop-RunningVpnCc {
 
 Stop-RunningVpnCc
 if ($StopOnly) {
-    exit 0
+    return
 }
 
 if (-not $SkipBuild) {
@@ -235,7 +237,7 @@ $temporary = Join-Path $dist ('.{0}.{1}.tmp' -f $outName, [guid]::NewGuid().ToSt
 try {
     Copy-Item -LiteralPath $exe -Destination $temporary -Force -ErrorAction Stop
     if (Test-Path -LiteralPath $target) {
-        [System.IO.File]::Replace($temporary, $target, $null)
+        [System.IO.File]::Replace($temporary, $target, [System.Management.Automation.Language.NullString]::Value)
     } else {
         [System.IO.File]::Move($temporary, $target)
     }

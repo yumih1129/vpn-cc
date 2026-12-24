@@ -9,6 +9,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, mpsc, Notify, OwnedMutexGuard};
 
 use crate::config::{DnsOptions, ProxyMode, PublicNode, SkippedNode};
+use crate::core::asset::{self, AssetStatus};
 use crate::core::geo;
 use crate::core::{Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore};
 use crate::daemon;
@@ -40,7 +41,8 @@ pub struct TrafficSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct GeoFileDto {
     pub name: String,
-    pub ready: bool,
+    pub status: AssetStatus,
+    pub status_label: String,
     pub bytes: u64,
 }
 
@@ -48,10 +50,8 @@ pub struct GeoFileDto {
 #[serde(rename_all = "camelCase")]
 pub struct GeoDto {
     pub dir: String,
-    pub ready: bool,
-    pub geosite: bool,
-    pub mmdb: bool,
-    pub geoip: bool,
+    pub status: AssetStatus,
+    pub status_label: String,
     pub files: Vec<GeoFileDto>,
     pub hint: Option<String>,
 }
@@ -164,7 +164,8 @@ pub struct CoreInfo {
     pub kind: String,
     pub label: String,
     pub display_name: String,
-    pub installed: bool,
+    pub status: AssetStatus,
+    pub status_label: String,
     pub path: String,
     pub version: Option<String>,
     pub latest_version: String,
@@ -196,7 +197,8 @@ pub struct StatusSnapshot {
     pub kind_label: String,
     pub core_dir: String,
     pub core_path: String,
-    pub core_found: bool,
+    pub core_file_status: AssetStatus,
+    pub core_file_status_label: String,
     pub geo: GeoDto,
     pub subscription: SubscriptionDto,
     pub run_mode: String,
@@ -331,6 +333,7 @@ pub(crate) fn configure_download_command(command: &mut tokio::process::Command) 
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) struct DownloadJobHandle(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
@@ -339,18 +342,8 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-impl Drop for DownloadJobHandle {
-    fn drop(&mut self) {
-        use std::os::windows::io::AsRawHandle;
-        unsafe {
-            CloseHandle(self.0.as_raw_handle());
-        }
-    }
-}
-
-#[cfg(windows)]
 pub(crate) fn assign_download_job(child: &tokio::process::Child) -> Option<DownloadJobHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
@@ -442,11 +435,14 @@ pub(crate) fn assign_download_job(child: &tokio::process::Child) -> Option<Downl
             std::mem::size_of::<ExtendedLimitInformation>() as u32,
         );
         let assigned = configured != 0
-            && AssignProcessToJobObject(job, child.as_raw_handle() as *mut std::ffi::c_void) != 0;
+            && match child.raw_handle() {
+                Some(handle) => {
+                    AssignProcessToJobObject(job, handle as *mut std::ffi::c_void) != 0
+                }
+                None => false,
+            };
         if !assigned {
-            unsafe {
-                CloseHandle(job);
-            }
+            CloseHandle(job);
             return None;
         }
         Some(DownloadJobHandle(OwnedHandle::from_raw_handle(job)))
@@ -763,6 +759,12 @@ impl ControlService {
     }
 
     fn current_logs(&self) -> Vec<LogEntry> {
+        if !self.core.is_running() {
+            return Vec::new();
+        }
+        if self.core.external_running() {
+            return self.core.tail_log_file(MAX_LOGS);
+        }
         let mut logs = self.core.logs();
         if logs.is_empty() {
             logs = self.core.tail_log_file(MAX_LOGS);
@@ -855,31 +857,31 @@ impl ControlService {
     fn geo_snapshot(&self) -> GeoDto {
         let runtime_dir = paths::runtime_dir();
         let status = geo::status(&runtime_dir);
+        let kind = self.core.core_kind();
         let files = geo::FILES
             .iter()
             .map(|file| {
+                let file_status = asset::geo_file(&runtime_dir, &status, file);
                 let path = runtime_dir.join(file);
-                let ready = match *file {
-                    geo::GEOSITE_FILE => status.geosite,
-                    geo::MMDB_FILE => status.mmdb,
-                    geo::GEOIP_FILE => status.geoip,
-                    _ => path.is_file(),
-                };
                 GeoFileDto {
                     name: (*file).to_string(),
-                    ready,
+                    status: file_status,
+                    status_label: file_status.label().to_string(),
                     bytes: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
                 }
             })
             .collect();
+        let overall = asset::aggregate(
+            geo::files_for(kind)
+                .iter()
+                .map(|file| asset::geo_file(&runtime_dir, &status, file)),
+        );
         GeoDto {
             dir: runtime_dir.display().to_string(),
-            ready: crate::core::geo::is_ready_for(&runtime_dir, self.core.core_kind()),
-            geosite: status.geosite,
-            mmdb: status.mmdb,
-            geoip: status.geoip,
+            status: overall,
+            status_label: overall.label().to_string(),
             files,
-            hint: geo::install_hint_for(&runtime_dir, self.core.core_kind()),
+            hint: geo::install_hint_for(&runtime_dir, kind),
         }
     }
 
@@ -928,6 +930,7 @@ impl ControlService {
             .map(|kind| {
                 let kind = *kind;
                 let path = self.core_path_for_kind(kind);
+                let target_path = self.core.core_file_target(kind);
                 let version_key = path.as_ref().map(|path| (kind, path.clone()));
                 let latest = install::latest_version(kind).to_string();
                 let version = (kind == active_kind && status.running && !status.version.is_empty())
@@ -940,19 +943,18 @@ impl ControlService {
                 let update_available = version
                     .as_deref()
                     .is_some_and(|current| install::is_newer_version(&latest, current));
+                let file_status = if self.running_job_for(kind.label()) {
+                    AssetStatus::Downloading
+                } else {
+                    asset::core_file(&target_path)
+                };
                 CoreInfo {
                     kind: kind.label().to_string(),
                     label: kind.label().to_string(),
                     display_name: kind.display_name().to_string(),
-                    installed: path.is_some(),
-                    path: path
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| {
-                            paths::core_dir()
-                                .join(kind.file_name())
-                                .display()
-                                .to_string()
-                        }),
+                    status: file_status,
+                    status_label: file_status.label().to_string(),
+                    path: target_path.display().to_string(),
                     version,
                     latest_version: latest,
                     update_available,
@@ -967,8 +969,7 @@ impl ControlService {
         let core_status = self.core.status();
         let kind = self.core.core_kind();
         let core_dir = paths::core_dir();
-        let expected = core_dir.join(kind.file_name());
-        let core_path = self.core.resolve_core_path().unwrap_or(expected);
+        let core_path = self.core.core_file_target(kind);
         let subscription = {
             let store = lock_store(&self.store);
             let settings = store.settings();
@@ -1005,12 +1006,18 @@ impl ControlService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let core_file_status = if self.running_job_for(kind.label()) {
+            AssetStatus::Downloading
+        } else {
+            asset::core_file(&core_path)
+        };
         StatusSnapshot {
             core: core_status,
             kind: kind.label().to_string(),
             kind_label: kind.display_name().to_string(),
             core_dir: core_dir.display().to_string(),
-            core_found: core_path.is_file(),
+            core_file_status,
+            core_file_status_label: core_file_status.label().to_string(),
             core_path: core_path.display().to_string(),
             geo: self.geo_snapshot(),
             subscription,
@@ -1079,6 +1086,21 @@ impl ControlService {
         infos
     }
 
+    pub fn probe_nodes_after_load(self: &Arc<Self>) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let Ok(_guard) = service.node_test_lock.clone().try_lock_owned() else {
+                return;
+            };
+            if !service.core.is_running() {
+                return;
+            }
+            let _ = service.core.test_all().await;
+            let nodes = service.core.list_nodes().await;
+            service.send(ServiceEvent::Nodes(nodes));
+        });
+    }
+
     pub fn start_collector(self: &Arc<Self>) {
         let service = self.clone();
         tokio::spawn(async move {
@@ -1117,7 +1139,11 @@ impl ControlService {
             loop {
                 ticker.tick().await;
                 let running = service.core.is_running();
+                if running {
+                    service.core.attach_live_monitor();
+                }
                 if was_running && !running {
+                    service.core.detach_live_monitor();
                     service.emit_runtime_stopped();
                     if service.receiver_count() > 0 {
                         let nodes = service.core.list_nodes().await;
@@ -1342,6 +1368,15 @@ impl ControlService {
 
     pub async fn start_core(self: &Arc<Self>) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
+        if self.core.is_running() {
+            self.emit_state();
+            return Ok(json!({
+                "ok": true,
+                "alreadyRunning": true,
+                "message": "核心已在运行",
+                "status": self.status_snapshot(),
+            }));
+        }
         let kind = self.core.core_kind();
         if self.running_job_for(kind.label()) {
             return Err(AppError::conflict(
@@ -1369,7 +1404,7 @@ impl ControlService {
         );
         if geo_missing {
             message
-                .push_str("；Geo 数据缺失，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
+                .push_str("；Geo 数据不可用，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
         }
         self.emit_state();
         self.emit_nodes().await;
@@ -1378,7 +1413,6 @@ impl ControlService {
     }
 
     pub async fn stop_core(&self) -> AppResult<Value> {
-        let _guard = self.try_action_guard()?;
         let daemon_hosted = self.core.hosted_by_daemon();
         let stop_result = self.core.stop().await;
         let status = self.core.status();
@@ -1523,7 +1557,7 @@ impl ControlService {
         );
         if geo_missing {
             message
-                .push_str("；Geo 数据缺失，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
+                .push_str("；Geo 数据不可用，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
         }
         let warning = restart_error.map(|error| {
             let detail = format!("订阅已保存，但重启核心失败：{}", error.message);
@@ -1628,17 +1662,15 @@ impl ControlService {
         drop(_install_lock);
         self.core.clear_delays();
         self.invalidate_core_identity();
-        let expected = self
-            .core
-            .resolve_core_path()
-            .unwrap_or_else(|_| paths::core_dir().join(kind.file_name()));
-        let found = expected.is_file();
-        let message = if found {
+        let expected = self.core.core_file_target(kind);
+        let file_status = asset::core_file(&expected);
+        let message = if file_status.is_ready() {
             format!("已切换核心类型：{}", kind.label())
         } else {
             format!(
-                "已切换核心类型：{}；未找到核心文件 {}，请安装核心",
+                "已切换核心类型：{}；核心文件{} {}，请安装核心",
                 kind.label(),
+                file_status.label(),
                 expected.display()
             )
         };
@@ -1649,7 +1681,8 @@ impl ControlService {
             "ok": true,
             "kind": kind.label(),
             "path": expected.display().to_string(),
-            "fileFound": found,
+            "fileStatus": file_status,
+            "fileStatusLabel": file_status.label(),
             "message": message,
         }))
     }
@@ -1664,17 +1697,15 @@ impl ControlService {
         self.invalidate_core_identity();
         let dir = paths::core_dir();
         let kind = self.core.core_kind();
-        let expected = self
-            .core
-            .resolve_core_path()
-            .unwrap_or_else(|_| dir.join(kind.file_name()));
-        let found = expected.is_file();
-        let message = if found {
+        let expected = self.core.core_file_target(kind);
+        let file_status = asset::core_file(&expected);
+        let message = if file_status.is_ready() {
             format!("核心目录已设置：{}", dir.display())
         } else {
             format!(
-                "核心目录已设置：{}；未找到核心文件 {}",
+                "核心目录已设置：{}；核心文件{} {}",
                 dir.display(),
+                file_status.label(),
                 expected.display()
             )
         };
@@ -1684,7 +1715,8 @@ impl ControlService {
             "ok": true,
             "dir": dir.display().to_string(),
             "path": expected.display().to_string(),
-            "fileFound": found,
+            "fileStatus": file_status,
+            "fileStatusLabel": file_status.label(),
             "message": message,
         }))
     }
@@ -2123,6 +2155,7 @@ impl ControlService {
                     Some(reason.clone()),
                 );
                 self.announce("error", &format!("{} 下载失败：{reason}", target.label()));
+                self.emit_state();
                 return;
             }
         };
@@ -2141,6 +2174,7 @@ impl ControlService {
                 Some(reason.clone()),
             );
             self.announce("error", &format!("{} 下载失败：{reason}", target.label()));
+            self.emit_state();
             return;
         }
         #[cfg(windows)]
@@ -2623,6 +2657,7 @@ impl ControlService {
             });
         }
         self.send(ServiceEvent::Job(job.clone()));
+        self.emit_state();
         let service = self.clone();
         let job_done = done.clone();
         tokio::spawn(async move {
@@ -2728,24 +2763,27 @@ mod tests {
     }
 
     #[test]
-    fn geo_dto_exposes_geoip_status_and_file() {
+    fn geo_dto_exposes_asset_status_and_files() {
         let dto = GeoDto {
             dir: "/runtime".to_string(),
-            ready: false,
-            geosite: true,
-            mmdb: true,
-            geoip: false,
+            status: AssetStatus::Invalid,
+            status_label: AssetStatus::Invalid.label().to_string(),
             files: vec![GeoFileDto {
                 name: geo::GEOIP_FILE.to_string(),
-                ready: false,
+                status: AssetStatus::NotReady,
+                status_label: AssetStatus::NotReady.label().to_string(),
                 bytes: 0,
             }],
-            hint: Some("缺少 geoip.dat".to_string()),
+            hint: Some("Geo 数据未就绪".to_string()),
         };
         let value = serde_json::to_value(dto).expect("序列化 Geo 状态");
-        assert_eq!(value["geoip"], false);
+        assert_eq!(value["status"], "invalid");
+        assert_eq!(value["statusLabel"], "校验失败");
         assert_eq!(value["files"][0]["name"], geo::GEOIP_FILE);
-        assert_eq!(value["files"][0]["ready"], false);
+        assert_eq!(value["files"][0]["status"], "not_ready");
+        assert_eq!(value["files"][0]["statusLabel"], "未就绪");
+        assert!(value.get("geosite").is_none());
+        assert!(value.get("ready").is_none());
     }
 
     #[test]

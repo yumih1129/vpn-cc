@@ -1,6 +1,9 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
-import { defineConfig } from 'vite'
+import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
+import { defineConfig } from 'vite'
 
 function resolveWebTarget(raw: string) {
   let target: URL
@@ -20,12 +23,28 @@ function resolveWebTarget(raw: string) {
   return target.origin
 }
 
+const webInfoPath =
+  process.env.VPN_CC_WEB_INFO ??
+  (process.env.RELAYSCOPE_DATA_DIR
+    ? resolve(process.env.RELAYSCOPE_DATA_DIR, 'runtime', 'web.json')
+    : fileURLToPath(new URL('../build/debug/data/runtime/web.json', import.meta.url)))
+
+function readDevToken() {
+  if (!existsSync(webInfoPath)) return ''
+  try {
+    const info = JSON.parse(readFileSync(webInfoPath, 'utf8')) as { token?: unknown }
+    return typeof info.token === 'string' ? info.token : ''
+  } catch {
+    return ''
+  }
+}
+
 const webTarget = resolveWebTarget(
   process.env.VPN_CC_WEB_TARGET ?? 'http://localhost:7891',
 )
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -41,6 +60,8 @@ export default defineConfig({
         configure: (proxy) => {
           proxy.on('proxyReq', (request) => {
             request.setHeader('Origin', webTarget)
+            const token = readDevToken()
+            if (token) request.setHeader('X-VPN-CC-Token', token)
           })
         },
       },
@@ -61,10 +82,10 @@ export default defineConfig({
             return 'react'
           }
           if (
-            id.includes('node_modules/@radix-ui/') ||
+            id.includes('node_modules/@base-ui/') ||
             id.includes('node_modules/@floating-ui/')
           ) {
-            return 'radix'
+            return 'base-ui'
           }
           if (id.includes('node_modules/lucide-react/')) return 'icons'
           return 'vendor'

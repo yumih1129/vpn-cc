@@ -10,8 +10,8 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 if command -v pnpm >/dev/null 2>&1; then
-  pnpm --dir web install --frozen-lockfile
-  pnpm --dir web build
+  COREPACK_ENABLE_STRICT=0 pnpm --dir web install --frozen-lockfile
+  COREPACK_ENABLE_STRICT=0 pnpm --dir web build
 elif command -v npm >/dev/null 2>&1; then
   npm --prefix web install
   npm --prefix web run build

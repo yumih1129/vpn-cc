@@ -15,6 +15,7 @@ pub struct InfoCell<'a> {
     pub focused: bool,
     pub editing: bool,
     pub glyph_fallback: bool,
+    pub value_color: Option<ratatui::style::Color>,
 }
 
 impl<'a> InfoCell<'a> {
@@ -26,7 +27,13 @@ impl<'a> InfoCell<'a> {
             focused: false,
             editing: false,
             glyph_fallback: false,
+            value_color: None,
         }
+    }
+
+    pub fn value_color(mut self, color: ratatui::style::Color) -> Self {
+        self.value_color = Some(color);
+        self
     }
 
     pub fn short_label(mut self, label: &'a str) -> Self {
@@ -106,7 +113,7 @@ pub fn row(frame: &mut Frame, area: Rect, theme: Theme, cells: &[InfoCell]) {
                 Span::styled(
                     format!("{value} "),
                     Style::default()
-                        .fg(theme.fg)
+                        .fg(cell.value_color.unwrap_or(theme.fg))
                         .add_modifier(Modifier::BOLD),
                 ),
                 value_space.saturating_sub(used),

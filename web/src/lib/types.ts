@@ -1,5 +1,6 @@
 export type ProxyMode = 'global' | 'rule'
 export type CoreState = 'stopped' | 'starting' | 'running' | 'stopping'
+export type AssetStatus = 'not_ready' | 'downloading' | 'ready' | 'invalid'
 
 export interface SystemProxyStatus {
   enabled: boolean
@@ -50,16 +51,15 @@ export interface TrafficSnapshot {
 
 export interface GeoFile {
   name: string
-  ready: boolean
+  status: AssetStatus
+  statusLabel: string
   bytes: number
 }
 
 export interface GeoInfo {
   dir: string
-  ready: boolean
-  geosite: boolean
-  mmdb: boolean
-  geoip?: boolean
+  status: AssetStatus
+  statusLabel: string
   files: GeoFile[]
   hint: string | null
 }
@@ -109,7 +109,8 @@ export interface StatusSnapshot {
   kindLabel: string
   coreDir: string
   corePath: string
-  coreFound: boolean
+  coreFileStatus: AssetStatus
+  coreFileStatusLabel: string
   geo: GeoInfo
   subscription: SubscriptionInfo
   runMode: string
@@ -184,7 +185,8 @@ export interface CoreInfo {
   kind: string
   label: string
   displayName: string
-  installed: boolean
+  status: AssetStatus
+  statusLabel: string
   path: string
   version: string | null
   latestVersion: string

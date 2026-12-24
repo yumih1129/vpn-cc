@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::mihomo::{restrict_dir, restrict_file};
+use crate::core::asset;
 use crate::core::CoreKind;
 use crate::error::{AppError, AppResult};
 use crate::paths;
@@ -1044,7 +1045,7 @@ pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
 
 pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
     let target = target_path(kind);
-    if !force && target.is_file() {
+    if !force && asset::core_file(&target).is_ready() {
         println!(
             "[{}] 已就绪：{}（跳过下载，如需重装请使用 --force）",
             kind.label(),
@@ -1070,6 +1071,7 @@ pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResul
             return Ok(target);
         }
     }
+    let _download_marker = asset::mark_downloading(&asset::core_download_marker(&target)).ok();
 
     let platform = platform_name()?;
     let arch = arch_name()?;

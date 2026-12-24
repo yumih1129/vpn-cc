@@ -1,11 +1,17 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 
 if /I "%~1"=="-h" goto :help
 if /I "%~1"=="--help" goto :help
 if "%~1"=="/?" goto :help
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0package.ps1" %*
+where powershell.exe >nul 2>nul
+if errorlevel 1 (
+    echo powershell.exe not found; Windows PowerShell 5.1 or later is required.
+    exit /b 1
+)
+
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0package.ps1" %*
 set "package_exit=%errorlevel%"
 exit /b %package_exit%
 

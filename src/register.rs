@@ -464,7 +464,7 @@ mod imp {
         let (_, removed) = path_without_dir(&value, directory);
         if removed {
             let restored = original.map(|(_, value)| value.as_str()).unwrap_or("");
-            write_user_path(kind, restored)?;
+            write_user_path(&kind, restored)?;
         }
         Ok(())
     }
@@ -518,7 +518,9 @@ mod imp {
     pub fn install(exe: &Path) -> AppResult<InstallOutcome> {
         let dir = exe_dir_text(exe);
         let original = query_user_path()?;
-        let (kind, value) = original.unwrap_or((DEFAULT_KIND.to_string(), String::new()));
+        let (kind, value) = original
+            .clone()
+            .unwrap_or((DEFAULT_KIND.to_string(), String::new()));
         if path_contains_dir(&value, &dir) {
             return Ok(InstallOutcome {
                 already: true,

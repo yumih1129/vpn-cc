@@ -8,10 +8,20 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
 
 $pnpm = Get-Command pnpm -ErrorAction SilentlyContinue
 if ($pnpm) {
-    & pnpm --dir web install --frozen-lockfile
-    if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed' }
-    & pnpm --dir web build
-    if ($LASTEXITCODE -ne 0) { throw 'Web UI build failed' }
+    $strict = $env:COREPACK_ENABLE_STRICT
+    $env:COREPACK_ENABLE_STRICT = '0'
+    try {
+        & pnpm --dir web install --frozen-lockfile
+        if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed' }
+        & pnpm --dir web build
+        if ($LASTEXITCODE -ne 0) { throw 'Web UI build failed' }
+    } finally {
+        if ($null -eq $strict) {
+            Remove-Item Env:COREPACK_ENABLE_STRICT -ErrorAction SilentlyContinue
+        } else {
+            $env:COREPACK_ENABLE_STRICT = $strict
+        }
+    }
 } elseif (Get-Command npm -ErrorAction SilentlyContinue) {
     & npm --prefix web install
     if ($LASTEXITCODE -ne 0) { throw 'npm install failed' }

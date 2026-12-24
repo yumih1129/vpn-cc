@@ -1,38 +1,92 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  BookOpen,
+  Check,
   Download,
-  Globe2,
-  Link2,
+  ListFilter,
   RefreshCw,
   RotateCcw,
+  Route,
+  Rss,
   Save,
-  Settings2,
-  ShieldCheck,
-  Wifi,
+  Timer,
 } from 'lucide-react'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
-import { Separator } from '@/components/ui/separator'
-import { Switch } from '@/components/ui/switch'
+  Item,
+  ItemContent,
+  ItemHeader,
+  ItemTitle,
+} from '@/components/ui/item'
 import { Textarea } from '@/components/ui/textarea'
 import { useAction } from '@/hooks/use-action'
 import { api } from '@/lib/api'
-import { formatTime } from '@/lib/format'
+import { toast } from '@/lib/toast'
+import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
 type SubscriptionViewProps = ViewProps & {
   onDirtyChange?: (dirty: boolean) => void
+  coreBusy: string | null
+  onStartCore: () => void
+  onStopCore: () => void
+}
+
+type SubscriptionField = 'subscription' | 'mode' | 'rules' | 'refresh'
+const FIELD_ORDER: SubscriptionField[] = ['subscription', 'mode', 'rules', 'refresh']
+
+function formatUpdatedAt(value?: string | null) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) {
+    return value.slice(0, 16).replace('T', ' ')
+  }
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function refreshLabel(minutes: number) {
+  return minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`
+}
+
+interface ChoiceCardProps {
+  title: string
+  description?: string
+  selected: boolean
+  disabled?: boolean
+  onClick: () => void
+}
+
+function ChoiceCard({ title, description, selected, disabled, onClick }: ChoiceCardProps) {
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      disabled={disabled}
+      onClick={onClick}
+      className={cn(
+        'flex w-full flex-col gap-1 rounded-2xl border px-4 py-3 text-left transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-60',
+        selected
+          ? 'border-primary/50 bg-primary/10 text-foreground ring-1 ring-primary/25'
+          : 'border-border bg-card hover:border-primary/30 hover:bg-muted/40',
+      )}
+    >
+      <span className="flex items-center justify-between gap-2">
+        <span className="text-sm font-medium">{title}</span>
+        <span
+          className={cn(
+            'flex size-4 shrink-0 items-center justify-center rounded-full border',
+            selected
+              ? 'border-primary bg-primary text-primary-foreground'
+              : 'border-muted-foreground/40',
+          )}
+        >
+          {selected && <Check className="size-3" />}
+        </span>
+      </span>
+      {description && <span className="text-xs leading-snug text-muted-foreground">{description}</span>}
+    </button>
+  )
 }
 
 export function SubscriptionView({
@@ -40,20 +94,27 @@ export function SubscriptionView({
   connected,
   refresh,
   onDirtyChange,
+  coreBusy,
+  onStartCore,
+  onStopCore,
 }: SubscriptionViewProps) {
   const { config, status } = data
   const { busy, run } = useAction(connected, refresh)
   const [url, setUrl] = useState(config.subscriptionUrl)
   const [rulesText, setRulesText] = useState(config.rules.join('\n'))
-  const [dnsEnabled, setDnsEnabled] = useState(config.dns.enabled)
-  const [domestic, setDomestic] = useState(config.dns.domestic.join('\n'))
-  const [foreign, setForeign] = useState(config.dns.foreign.join('\n'))
   const [confirmReset, setConfirmReset] = useState(false)
-  const editing = useRef({ url: false, rules: false, dns: false, domestic: false, foreign: false })
+  const [activeField, setActiveField] = useState<SubscriptionField>('subscription')
+  const editing = useRef({ url: false, rules: false })
+  const urlRef = useRef<HTMLInputElement>(null)
+  const rulesRef = useRef<HTMLTextAreaElement>(null)
+  const coreActionDisabled =
+    coreBusy !== null ||
+    status.core.busy ||
+    (status.core.running
+      ? status.core.state !== 'running'
+      : status.core.state !== 'stopped')
 
   const rulesSignature = config.rules.join('\n')
-  const domesticSignature = config.dns.domestic.join('\n')
-  const foreignSignature = config.dns.foreign.join('\n')
 
   useEffect(() => {
     if (!editing.current.url) setUrl(config.subscriptionUrl)
@@ -61,26 +122,11 @@ export function SubscriptionView({
   useEffect(() => {
     if (!editing.current.rules) setRulesText(rulesSignature)
   }, [rulesSignature])
-  useEffect(() => {
-    if (!editing.current.dns) setDnsEnabled(config.dns.enabled)
-    if (!editing.current.domestic) setDomestic(domesticSignature)
-    if (!editing.current.foreign) setForeign(foreignSignature)
-  }, [config.dns.enabled, domesticSignature, foreignSignature])
-
-  const xrayOptions = Array.from(
-    new Set([1, 3, 5, 10, 15, 30, 60, config.xrayConnMinutes]),
-  ).sort((a, b) => a - b)
 
   const parseLines = (text: string) =>
     text
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .filter(Boolean)
-
-  const parseServerList = (text: string) =>
-    text
-      .split(/[\r\n,]+/)
-      .map((item) => item.trim())
       .filter(Boolean)
 
   const saveRules = async () => {
@@ -104,36 +150,51 @@ export function SubscriptionView({
     setConfirmReset(false)
   }
 
-  const saveDns = async () => {
-    const result = await run('dns-save', () =>
-      api.patchConfig({
-        dns: {
-          enabled: dnsEnabled,
-          domestic: parseServerList(domestic),
-          foreign: parseServerList(foreign),
-        },
-      }),
-    )
-    if (result) {
-      const dns = result.config?.dns
-      if (dns) {
-        setDnsEnabled(dns.enabled)
-        setDomestic(dns.domestic.join('\n'))
-        setForeign(dns.foreign.join('\n'))
+  const applyMode = (mode: 'global' | 'rule') => {
+    if (busy !== null || config.proxyMode === mode) return
+    void run(`mode-${mode}`, () => api.patchConfig({ proxyMode: mode }))
+  }
+
+  const cycleMode = (delta: 1 | -1) => {
+    const options: Array<'global' | 'rule'> = ['global', 'rule']
+    const current = Math.max(0, options.indexOf(config.proxyMode))
+    const next = options[(current + delta + options.length) % options.length]
+    applyMode(next)
+  }
+
+  const cycleRefreshMinutes = (delta: 1 | -1) => {
+    const options = config.refreshMinuteOptions
+    if (options.length === 0 || busy !== null) return
+    const current = Math.max(0, options.indexOf(config.refreshMinutes))
+    const next = options[(current + delta + options.length) % options.length]
+    if (next === config.refreshMinutes) return
+    void run('refresh-minutes', () => api.patchConfig({ refreshMinutes: next }))
+  }
+
+  const importSubscription = () => {
+    const target = url.trim()
+    if (busy !== null || target.length === 0) return
+    void (async () => {
+      const result = await run('import', () => api.importSubscription(target))
+      if (result) {
+        setUrl(target)
+        editing.current.url = false
       }
-      editing.current.dns = false
-      editing.current.domestic = false
-      editing.current.foreign = false
+    })()
+  }
+
+  const refreshSubscription = () => {
+    if (busy !== null) return
+    if (!status.subscription.configured) {
+      toast.error('尚未配置订阅地址；请先导入订阅')
+      return
     }
+    void run('refresh', () => api.refreshSubscription())
   }
 
   const rulesDirty = parseLines(rulesText).join('\n') !== rulesSignature
   const urlDirty = url !== config.subscriptionUrl
-  const dnsDirty =
-    dnsEnabled !== config.dns.enabled ||
-    parseServerList(domestic).join('\n') !== domesticSignature ||
-    parseServerList(foreign).join('\n') !== foreignSignature
-  const dirty = urlDirty || rulesDirty || dnsDirty
+  const dirty = urlDirty || rulesDirty
 
   useEffect(() => {
     if (!urlDirty) editing.current.url = false
@@ -142,414 +203,296 @@ export function SubscriptionView({
     if (!rulesDirty) editing.current.rules = false
   }, [rulesDirty])
   useEffect(() => {
-    if (dnsEnabled === config.dns.enabled) editing.current.dns = false
-  }, [dnsEnabled, config.dns.enabled])
-  useEffect(() => {
-    if (parseServerList(domestic).join('\n') === domesticSignature) {
-      editing.current.domestic = false
-    }
-  }, [domestic, domesticSignature])
-  useEffect(() => {
-    if (parseServerList(foreign).join('\n') === foreignSignature) {
-      editing.current.foreign = false
-    }
-  }, [foreign, foreignSignature])
-  useEffect(() => {
     onDirtyChange?.(dirty)
   }, [dirty, onDirtyChange])
 
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (confirmReset || event.metaKey) return
+      const target = event.target as HTMLElement | null
+      const editable = target?.closest(
+        'input, textarea, select, [contenteditable="true"], [role="listbox"], [role="option"]',
+      )
+      if (event.ctrlKey) {
+        if (event.key.toLowerCase() === 's' && editable === rulesRef.current) {
+          event.preventDefault()
+          if (busy === null && rulesDirty) void saveRules()
+        }
+        return
+      }
+      if (event.altKey) return
+      if (editable) {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          ;(editable as HTMLElement).blur()
+          return
+        }
+        if (event.key === 'Enter' && editable === urlRef.current) {
+          event.preventDefault()
+          importSubscription()
+        }
+        return
+      }
+      if (event.repeat) return
+      if (target?.closest('button, a, [role="button"]')) return
+
+      const key = event.key
+      const lower = key.toLowerCase()
+      const index = FIELD_ORDER.indexOf(activeField)
+      if (key === 'ArrowDown' || lower === 'j') {
+        event.preventDefault()
+        setActiveField(FIELD_ORDER[(index + 1) % FIELD_ORDER.length])
+        return
+      }
+      if (key === 'ArrowUp' || lower === 'k') {
+        event.preventDefault()
+        setActiveField(FIELD_ORDER[(index + FIELD_ORDER.length - 1) % FIELD_ORDER.length])
+        return
+      }
+      if (key === 'ArrowLeft' || key === 'ArrowRight') {
+        const delta = key === 'ArrowRight' ? 1 : -1
+        if (activeField === 'mode') {
+          event.preventDefault()
+          cycleMode(delta)
+        } else if (activeField === 'refresh') {
+          event.preventDefault()
+          cycleRefreshMinutes(delta)
+        }
+        return
+      }
+      if (key === 'Enter') {
+        event.preventDefault()
+        if (activeField === 'subscription') {
+          urlRef.current?.focus()
+        } else if (activeField === 'mode') {
+          cycleMode(1)
+        } else if (activeField === 'rules') {
+          rulesRef.current?.focus()
+        } else {
+          cycleRefreshMinutes(1)
+        }
+        return
+      }
+      if (lower === 'r') {
+        event.preventDefault()
+        refreshSubscription()
+        return
+      }
+      if (lower === 'x') {
+        event.preventDefault()
+        setConfirmReset(true)
+        return
+      }
+      if (lower === 's') {
+        event.preventDefault()
+        if (!coreActionDisabled) {
+          if (status.core.running) onStopCore()
+          else onStartCore()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    activeField,
+    busy,
+    config.proxyMode,
+    config.refreshMinuteOptions,
+    config.refreshMinutes,
+    confirmReset,
+    coreActionDisabled,
+    onStartCore,
+    onStopCore,
+    rulesDirty,
+    rulesSignature,
+    rulesText,
+    status.core.running,
+    status.subscription.configured,
+    url,
+  ])
+
   return (
-    <div className="space-y-6">
-      <div className="grid gap-5 lg:grid-cols-2">
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Link2 className="h-4 w-4 text-primary" /> 订阅地址
-            </CardTitle>
-            <CardDescription>
-              导入或刷新订阅，自动解析节点并重启核心生效
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="flex flex-col gap-2 sm:flex-row">
+    <div className="flex h-full min-h-0 flex-col gap-4">
+      <Item
+        variant="outline"
+        className={cn(
+          'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
+          activeField === 'subscription' && 'border-primary/50 ring-2 ring-primary/20',
+        )}
+      >
+        <ItemHeader className="flex-wrap basis-auto">
+          <ItemTitle className="flex items-center gap-2 text-base">
+            <Rss className="h-4 w-4" /> 订阅节点
+          </ItemTitle>
+          <span className="text-xs text-muted-foreground">
+            最近刷新时间：{formatUpdatedAt(status.subscription.updatedAt)}
+          </span>
+        </ItemHeader>
+        <ItemContent>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <div className="relative min-w-0 flex-1">
+              <Rss className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
+                ref={urlRef}
                 value={url}
+                onFocus={() => setActiveField('subscription')}
                 onChange={(event) => {
                   setUrl(event.target.value)
                   editing.current.url = true
                 }}
                 placeholder="https://example.com/subscription"
-                className="font-mono text-xs"
+                className="pl-8 font-mono text-xs"
                 disabled={busy === 'import' || busy === 'refresh'}
               />
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
               <Button
-                size="sm"
-                className="shrink-0"
                 disabled={busy !== null || url.trim().length === 0}
-                onClick={() =>
-                  void (async () => {
-                    const result = await run('import', () => api.importSubscription(url.trim()))
-                    if (result) {
-                      setUrl(url.trim())
-                      editing.current.url = false
-                    }
-                  })()
-                }
+                onClick={importSubscription}
               >
                 <Download className="h-3.5 w-3.5" />
-                {busy === 'import' ? '导入中…' : '导入订阅'}
+                {busy === 'import' ? '导入中…' : '导入'}
               </Button>
               <Button
-                size="sm"
                 variant="outline"
-                className="shrink-0"
                 disabled={busy !== null || !status.subscription.configured}
-                onClick={() => void run('refresh', () => api.refreshSubscription())}
+                onClick={refreshSubscription}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                {busy === 'refresh' ? '刷新中…' : '刷新订阅'}
-              </Button>
-            </div>
-            <div className="grid gap-2 rounded-xl border border-border/60 bg-background/30 p-3 text-xs sm:grid-cols-2">
-              <div>
-                <span className="text-muted-foreground">来源：</span>
-                <span className="font-medium">{status.subscription.origin ?? '尚未配置'}</span>
-              </div>
-              <div>
-                <span className="text-muted-foreground">更新时间：</span>
-                <span className="font-medium">{formatTime(status.subscription.updatedAt)}</span>
-              </div>
-              <div>
-                <span className="text-muted-foreground">节点数量：</span>
-                <span className="font-medium">{status.subscription.nodes}</span>
-              </div>
-              <div>
-                <span className="text-muted-foreground">跳过节点：</span>
-                <span className="font-medium">{status.subscription.skipped.length}</span>
-              </div>
-            </div>
-            {status.subscription.skipped.length > 0 && (
-              <div className="scrollbar-thin max-h-28 space-y-1 overflow-auto rounded-xl border border-border/60 bg-background/30 p-2 text-xs">
-                {status.subscription.skipped.slice(0, 10).map((item) => (
-                  <div key={`${item.index}-${item.reason}`} className="flex gap-2">
-                    <Badge variant="muted" className="shrink-0">
-                      第 {item.index} 条
-                    </Badge>
-                    <span className="text-muted-foreground">{item.reason}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Globe2 className="h-4 w-4 text-primary" /> 代理模式与刷新
-            </CardTitle>
-            <CardDescription>与 TUI / CLI 共用同一份 settings.json</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="space-y-2">
-              <Label>代理模式</Label>
-              <div className="segmented-track grid-cols-2">
-                {[
-                  {
-                    value: 'global',
-                    label: '全局代理',
-                    desc: '所有流量走当前节点',
-                  },
-                  {
-                    value: 'rule',
-                    label: '规则代理',
-                    desc: '按分流规则匹配 DIRECT / PROXY',
-                  },
-                ].map((mode) => (
-                  <button
-                    key={mode.value}
-                    type="button"
-                    disabled={busy !== null || config.proxyMode === mode.value}
-                    onClick={() =>
-                      void run(`mode-${mode.value}`, () =>
-                        api.patchConfig({ proxyMode: mode.value }),
-                      )
-                    }
-                    className={`segmented-item ${
-                      config.proxyMode === mode.value ? 'segmented-item-active' : ''
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span>{mode.label}</span>
-                      {config.proxyMode === mode.value && (
-                        <span className="h-1.5 w-1.5 rounded-full bg-primary" />
-                      )}
-                    </div>
-                    <div className="mt-1 text-[11px] font-normal leading-snug text-muted-foreground">
-                      {mode.desc}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </div>
-            <Separator />
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label>测速刷新周期</Label>
-                <Select
-                  value={String(config.refreshMinutes)}
-                  onValueChange={(value) =>
-                    void run('refresh-minutes', () =>
-                      api.patchConfig({ refreshMinutes: Number(value) }),
-                    )
-                  }
-                >
-                  <SelectTrigger disabled={busy !== null}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {config.refreshMinuteOptions.map((minutes) => (
-                      <SelectItem key={minutes} value={String(minutes)}>
-                        {minutes} 分钟
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1.5">
-                <Label>Xray 连接保留</Label>
-                <Select
-                  value={String(config.xrayConnMinutes)}
-                  onValueChange={(value) =>
-                    void run('xray-minutes', () =>
-                      api.patchConfig({ xrayConnMinutes: Number(value) }),
-                    )
-                  }
-                >
-                  <SelectTrigger disabled={busy !== null}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {xrayOptions.map((minutes) => (
-                      <SelectItem key={minutes} value={String(minutes)}>
-                        {minutes} 分钟
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              Xray 无连接控制接口，连接列表来自访问日志，仅保留最近 N 分钟。
-            </p>
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader className="pb-3">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <BookOpen className="h-4 w-4 text-primary" /> 分流规则
-              </CardTitle>
-              <CardDescription>
-                每行一条规则，最多 128 条；保存后立即写入设置并应用到运行中的核心
-              </CardDescription>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {rulesDirty && <Badge variant="warning">有未保存修改</Badge>}
-              <Badge variant="muted">{parseLines(rulesText).length} 条</Badge>
-              <Button
-                size="sm"
-                disabled={busy !== null || !rulesDirty}
-                onClick={() => void saveRules()}
-              >
-                <Save className="h-3.5 w-3.5" />
-                {busy === 'rules-save' ? '保存中…' : '保存规则'}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy !== null}
-                onClick={() => setConfirmReset(true)}
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                {busy === 'rules-reset' ? '重置中…' : '重置默认'}
+                {busy === 'refresh' ? '刷新中…' : '刷新'}
               </Button>
             </div>
           </div>
-        </CardHeader>
-        <CardContent>
-          <Textarea
-            value={rulesText}
-            onChange={(event) => {
-              setRulesText(event.target.value)
-              editing.current.rules = true
-            }}
-            disabled={busy === 'rules-save' || busy === 'rules-reset'}
-            className="scrollbar-thin min-h-[340px] font-mono text-[12px] leading-relaxed"
-            spellCheck={false}
-          />
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            <Badge variant={status.geo.geosite ? 'success' : 'warning'}>
-              GEOSITE {status.geo.geosite ? '就绪' : '缺失'}
-            </Badge>
-            <Badge variant={status.geo.mmdb ? 'success' : 'warning'}>
-              Country.mmdb {status.geo.mmdb ? '就绪' : '缺失'}
-            </Badge>
-            <Badge variant={(status.geo.geoip ?? false) ? 'success' : 'warning'}>
-              geoip.dat {status.geo.geoip ? '就绪' : '缺失'}
-            </Badge>
-          </div>
-          <p className="mt-2 text-xs text-muted-foreground">
-            可用策略：DIRECT / REJECT / PROXY；默认包含私网直连、GEOIP CN 直连与兜底代理。
-          </p>
-        </CardContent>
-      </Card>
+        </ItemContent>
+      </Item>
 
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Settings2 className="h-4 w-4 text-primary" /> 高级设置
-          </CardTitle>
-          <CardDescription>以下配置保存后均需重启核心生效</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-5 lg:grid-cols-2">
-          <div className="space-y-3">
-            <div className="flex items-center justify-between rounded-xl border border-border/60 bg-background/30 px-3 py-2.5">
-              <div>
-                <div className="flex items-center gap-2 text-sm font-medium">
-                  <Wifi className="h-4 w-4" /> 局域网共享
-                </div>
-                <div className="mt-0.5 text-xs text-muted-foreground">
-                  允许同网设备通过本机端口访问代理，重启核心后生效
-                </div>
-              </div>
-              <Switch
-                checked={config.lanShare}
+      <Item
+        variant="outline"
+        className={cn(
+          'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
+          activeField === 'mode' && 'border-primary/50 ring-2 ring-primary/20',
+        )}
+      >
+        <ItemHeader className="basis-auto">
+          <ItemTitle className="flex items-center gap-2 text-base">
+            <Route className="h-4 w-4" /> 代理模式
+          </ItemTitle>
+        </ItemHeader>
+        <ItemContent>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {[
+              {
+                value: 'global',
+                label: '全局代理',
+                desc: '全部流量经由所选出口节点转发',
+              },
+              {
+                value: 'rule',
+                label: '规则代理',
+                desc: '按分流规则匹配，未命中流量走所选出口',
+              },
+            ].map((mode) => (
+              <ChoiceCard
+                key={mode.value}
+                title={mode.label}
+                description={mode.desc}
+                selected={config.proxyMode === mode.value}
                 disabled={busy !== null}
-                onCheckedChange={(checked) =>
-                  void run('lan-share', () => api.patchConfig({ lanShare: checked }))
-                }
-              />
-            </div>
-            {config.lanShare && (
-              <div className="rounded-xl border border-border/60 bg-background/30 p-3 text-xs text-muted-foreground">
-                <div>
-                  本机地址：
-                  <span className="font-mono text-foreground">
-                    {status.lan.addresses.join(', ') || '—'}
-                  </span>
-                </div>
-                <div className="mt-1 flex items-center gap-2">
-                  防火墙：
-                  <Badge
-                    variant={
-                      status.lan.firewall === 'allowed'
-                        ? 'success'
-                        : status.lan.firewall === 'blocked'
-                          ? 'danger'
-                          : 'muted'
-                    }
-                  >
-                    {status.lan.firewallLabel}
-                  </Badge>
-                </div>
-              </div>
-            )}
-            <div className="flex items-center justify-between rounded-xl border border-border/60 bg-background/30 px-3 py-2.5">
-              <div>
-                <div className="flex items-center gap-2 text-sm font-medium">
-                  <ShieldCheck className="h-4 w-4" /> 广告拦截
-                </div>
-                <div className="mt-0.5 text-xs text-muted-foreground">
-                  追加广告规则 GEOSITE,category-ads-all,REJECT
-                </div>
-              </div>
-              <Switch
-                checked={config.blockAds}
-                disabled={busy !== null}
-                onCheckedChange={(checked) =>
-                  void run('block-ads', () => api.patchConfig({ blockAds: checked }))
-                }
-              />
-            </div>
-            <div className="flex items-center justify-between rounded-xl border border-border/60 bg-background/30 px-3 py-2.5">
-              <div>
-                <div className="flex items-center gap-2 text-sm font-medium">
-                  <Globe2 className="h-4 w-4" /> IPv6 支持
-                </div>
-                <div className="mt-0.5 text-xs text-muted-foreground">
-                  允许核心解析并连接 IPv6 地址
-                </div>
-              </div>
-              <Switch
-                checked={config.ipv6}
-                disabled={busy !== null}
-                onCheckedChange={(checked) =>
-                  void run('ipv6', () => api.patchConfig({ ipv6: checked }))
-                }
-              />
-            </div>
-          </div>
-          <div className="space-y-3 rounded-xl border border-border/60 bg-background/30 p-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-sm font-medium">DNS 设置</div>
-                <div className="mt-0.5 text-xs text-muted-foreground">
-                  每行或逗号分隔一个上游地址
-                </div>
-              </div>
-              <Switch
-                checked={dnsEnabled}
-                disabled={busy !== null}
-                onCheckedChange={(checked) => {
-                  setDnsEnabled(checked)
-                  editing.current.dns = true
+                onClick={() => {
+                  setActiveField('mode')
+                  applyMode(mode.value as 'global' | 'rule')
                 }}
               />
-            </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label>国内 DNS</Label>
-                <Textarea
-                  value={domestic}
-                  onChange={(event) => {
-                    setDomestic(event.target.value)
-                    editing.current.domestic = true
-                  }}
-                  disabled={!dnsEnabled || busy === 'dns-save'}
-                  className="min-h-[96px] font-mono text-xs"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label>国外 DNS</Label>
-                <Textarea
-                  value={foreign}
-                  onChange={(event) => {
-                    setForeign(event.target.value)
-                    editing.current.foreign = true
-                  }}
-                  disabled={!dnsEnabled || busy === 'dns-save'}
-                  className="min-h-[96px] font-mono text-xs"
-                />
-              </div>
-            </div>
+            ))}
+          </div>
+        </ItemContent>
+      </Item>
+
+      <Item
+        variant="outline"
+        className={cn(
+          'min-h-0 flex-1 flex-col flex-nowrap items-stretch gap-3 p-4',
+          activeField === 'rules' && 'border-primary/50 ring-2 ring-primary/20',
+        )}
+      >
+        <ItemHeader className="basis-auto flex-wrap">
+          <ItemTitle className="flex items-center gap-2 text-base">
+            <ListFilter className="h-4 w-4" /> 分流规则
+          </ItemTitle>
+          <div className="flex flex-wrap items-center gap-2">
             <Button
-              size="sm"
               variant="outline"
               disabled={busy !== null}
-              onClick={() => void saveDns()}
+              onClick={() => setConfirmReset(true)}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              {busy === 'rules-reset' ? '重置中…' : '重置'}
+            </Button>
+            <Button
+              disabled={busy !== null || !rulesDirty}
+              onClick={() => void saveRules()}
             >
               <Save className="h-3.5 w-3.5" />
-              {busy === 'dns-save' ? '保存中…' : '保存 DNS'}
+              {busy === 'rules-save' ? '保存中…' : '保存'}
             </Button>
           </div>
-        </CardContent>
-      </Card>
+        </ItemHeader>
+        <ItemContent className="flex min-h-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1 overflow-auto rounded-2xl border border-transparent bg-input/50 focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30">
+            <Textarea
+              ref={rulesRef}
+              value={rulesText}
+              onFocus={() => setActiveField('rules')}
+              onChange={(event) => {
+                setRulesText(event.target.value)
+                editing.current.rules = true
+              }}
+              disabled={busy === 'rules-save' || busy === 'rules-reset'}
+              className="h-full min-h-0 resize-none rounded-2xl border-0 field-sizing-fixed bg-transparent font-mono text-[12px] leading-relaxed focus-visible:ring-0"
+              spellCheck={false}
+            />
+          </div>
+          <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>共 {parseLines(rulesText).length} 条</span>
+            <span>每行一条规则，保存后立即生效</span>
+          </div>
+        </ItemContent>
+      </Item>
+
+      <Item
+        variant="outline"
+        className={cn(
+          'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
+          activeField === 'refresh' && 'border-primary/50 ring-2 ring-primary/20',
+        )}
+      >
+        <ItemHeader className="basis-auto">
+          <ItemTitle className="flex items-center gap-2 text-base">
+            <Timer className="h-4 w-4" /> 节点测速
+          </ItemTitle>
+        </ItemHeader>
+        <ItemContent>
+          <div className="grid gap-3 sm:grid-cols-3">
+            {config.refreshMinuteOptions.map((minutes) => (
+              <ChoiceCard
+                key={minutes}
+                title={refreshLabel(minutes)}
+                selected={config.refreshMinutes === minutes}
+                disabled={busy !== null}
+                onClick={() => {
+                  setActiveField('refresh')
+                  if (config.refreshMinutes === minutes) return
+                  void run('refresh-minutes', () =>
+                    api.patchConfig({ refreshMinutes: minutes }),
+                  )
+                }}
+              />
+            ))}
+          </div>
+        </ItemContent>
+      </Item>
 
       <ConfirmDialog
         open={confirmReset}
@@ -559,6 +502,8 @@ export function SubscriptionView({
         confirmLabel="重置为默认"
         destructive
         busy={busy === 'rules-reset'}
+        className="sm:w-[560px] sm:max-w-none"
+        initialFocus={false}
         onConfirm={() => void resetRules()}
       />
     </div>
