@@ -453,9 +453,6 @@ impl SystemProxyManager {
         if self.enabled.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if self.platform == Platform::Macos {
-            macos::preflight().await?;
-        }
         let mut backup = {
             let _state = self
                 .state_lock

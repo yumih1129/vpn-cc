@@ -46,21 +46,6 @@ fn parse_autoproxy(output: &str) -> MacProxy {
     }
 }
 
-async fn require_admin() -> AppResult<()> {
-    let uid = run_command("/usr/bin/id", &["-u"]).await?;
-    if uid.trim() == "0" {
-        Ok(())
-    } else {
-        Err(AppError::internal(
-            "macOS 修改系统代理需要管理员权限，请使用 sudo 运行 vpn-cc",
-        ))
-    }
-}
-
-pub(super) async fn preflight() -> AppResult<()> {
-    require_admin().await
-}
-
 async fn services() -> AppResult<Vec<String>> {
     let output = run_command(NETWORKSETUP, &["-listallnetworkservices"]).await?;
     Ok(output
