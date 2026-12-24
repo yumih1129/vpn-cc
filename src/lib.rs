@@ -14,6 +14,7 @@ pub mod platform_info;
 pub mod redact;
 pub mod register;
 pub mod service;
+pub mod storage;
 pub mod store;
 pub mod subscription;
 pub mod system_proxy;

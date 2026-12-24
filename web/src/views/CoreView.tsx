@@ -7,6 +7,7 @@ import {
   CloudDownload,
   Cpu,
   FileCheck,
+  FolderOpen,
   Gauge,
   Globe2,
   Hash,
@@ -39,7 +40,7 @@ import {
 } from '@/components/ui/table'
 import { useAction } from '@/hooks/use-action'
 import { api } from '@/lib/api'
-import type { AssetStatus, Job, MirrorProbe } from '@/lib/types'
+import type { AssetStatus, Job, MirrorProbe, StorageInfo } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
 
@@ -55,6 +56,24 @@ const MIRROR_MODES = [
   { value: 'direct', label: '直链优先' },
   { value: 'mirror', label: '镜像优先' },
 ]
+
+const STORAGE_FIELDS = [
+  { key: 'bin', label: '程序目录', infoKey: 'binDir' },
+  { key: 'config', label: '配置目录', infoKey: 'configDir' },
+  { key: 'core', label: '核心目录', infoKey: 'coreDir' },
+  { key: 'data', label: '数据目录', infoKey: 'dataDir' },
+] as const
+
+type StorageKey = (typeof STORAGE_FIELDS)[number]['key']
+
+function storageDraftsFromInfo(info: StorageInfo): Record<StorageKey, string> {
+  return {
+    bin: info.binDir,
+    config: info.configDir,
+    core: info.coreDir,
+    data: info.dataDir,
+  }
+}
 
 function mirrorLabel(prefix: string) {
   const value = prefix.trim().replace(/^https?:\/\//, '')
@@ -135,6 +154,13 @@ export function CoreView({
   const [port, setPort] = useState(String(config.mixedPort))
   const [mirrorInput, setMirrorInput] = useState('')
   const [probes, setProbes] = useState<MirrorProbe[] | null>(null)
+  const [selectedTargets, setSelectedTargets] = useState<string[]>([])
+  const [storageDrafts, setStorageDrafts] = useState<Record<StorageKey, string>>(
+    () => storageDraftsFromInfo(status.storage),
+  )
+  const storageEditingRef = useRef<Partial<Record<StorageKey, boolean>>>({})
+  const storageAttemptRef = useRef<Partial<Record<StorageKey, string>>>({})
+  const storageTimerRef = useRef<Partial<Record<StorageKey, number>>>({})
   const [listSelection, setListSelection] = useState(0)
   const editing = useRef({ coreDir: false, port: false })
   const mirrorInputRef = useRef<HTMLInputElement>(null)
@@ -189,6 +215,19 @@ export function CoreView({
       editing.current.coreDir = false
     }
   }
+  const saveStorageField = async (key: StorageKey, value: string) => {
+    const result = await run(
+      `storage-${key}`,
+      () => api.setStorageField(key, value),
+      { silentSuccess: true },
+    )
+    if (!result) return
+    const field = STORAGE_FIELDS.find((item) => item.key === key)
+    const saved = field ? result.storage?.[field.infoKey] ?? value : value
+    setStorageDrafts((current) => ({ ...current, [key]: saved }))
+    storageEditingRef.current[key] = false
+    toast.success(result.message ?? '已保存存储路径')
+  }
   const savePort = async () => {
     const value = Number(port)
     if (!Number.isInteger(value) || value < 1 || value > 65535) {
@@ -238,6 +277,60 @@ export function CoreView({
       }
     }
   }, [busy, config.coreDirRaw, coreDir, coreLocked])
+
+  useEffect(() => {
+    setStorageDrafts((current) => {
+      let changed = false
+      const next = { ...current }
+      for (const field of STORAGE_FIELDS) {
+        if (storageEditingRef.current[field.key]) continue
+        const serverValue = status.storage[field.infoKey] ?? ''
+        if (next[field.key] !== serverValue) {
+          next[field.key] = serverValue
+          changed = true
+        }
+      }
+      return changed ? next : current
+    })
+  }, [status.storage])
+
+  useEffect(() => {
+    for (const field of STORAGE_FIELDS) {
+      const timer = storageTimerRef.current[field.key]
+      if (timer !== undefined) {
+        window.clearTimeout(timer)
+        delete storageTimerRef.current[field.key]
+      }
+    }
+    if (coreLocked || busy !== null) return
+    for (const field of STORAGE_FIELDS) {
+      const key = field.key
+      const value = (storageDrafts[key] ?? '').trim()
+      const serverValue = (status.storage[field.infoKey] ?? '').trim()
+      if (
+        !value ||
+        value === serverValue ||
+        value === storageAttemptRef.current[key]
+      ) {
+        continue
+      }
+      storageTimerRef.current[key] = window.setTimeout(() => {
+        delete storageTimerRef.current[key]
+        storageAttemptRef.current[key] = value
+        void saveStorageField(key, value)
+      }, 500)
+      break
+    }
+    return () => {
+      for (const field of STORAGE_FIELDS) {
+        const timer = storageTimerRef.current[field.key]
+        if (timer !== undefined) {
+          window.clearTimeout(timer)
+          delete storageTimerRef.current[field.key]
+        }
+      }
+    }
+  }, [busy, coreLocked, status.storage, storageDrafts])
 
   useEffect(() => {
     const raw = port.trim()
@@ -306,6 +399,58 @@ export function CoreView({
   const displayGeoStatus: AssetStatus = geoBusy ? 'downloading' : geoStatus
   const geoPercent = geoJob?.percent ?? (geoReady ? 100 : 0)
   const geoPath = `${status.geo.dir.replace(/[\\/]+$/, '')}${status.geo.dir.includes('\\') ? '\\' : '/'}GeoSite.dat`
+  const downloadTargets = [
+    ...coreList.map((core) => {
+      const job = runningJobFor(data.jobs, core.kind)
+      const currentStatus = job ? 'downloading' : core.status
+      return {
+        target: core.kind,
+        label: core.label,
+        force: core.status !== 'not_ready',
+        selectable: currentStatus !== 'downloading' && !(core.active && coreLocked),
+      }
+    }),
+    {
+      target: 'geo',
+      label: 'Geo 数据',
+      force: geoReady,
+      selectable: !geoBusy,
+    },
+  ]
+  const selectedDownloadTargets = downloadTargets.filter(
+    (item) => item.selectable && selectedTargets.includes(item.target),
+  )
+  const toggleTargetSelection = (target: string, checked: boolean) => {
+    setSelectedTargets((current) =>
+      checked
+        ? current.includes(target)
+          ? current
+          : [...current, target]
+        : current.filter((item) => item !== target),
+    )
+  }
+  const startSelectedDownloads = () => {
+    if (busy !== null || selectedDownloadTargets.length === 0) return
+    const items = selectedDownloadTargets.map(({ target, force }) => ({ target, force }))
+    void (async () => {
+      const result = await run('install-batch', () => api.installCores(items), {
+        silentSuccess: true,
+      })
+      if (!result) return
+      const failed = result.failed ?? []
+      const failedTargets = new Set(failed.map((item) => item.target))
+      setSelectedTargets((current) => current.filter((target) => failedTargets.has(target)))
+      if (failed.length > 0) {
+        toast.warning(
+          `${result.message ?? '部分下载任务启动失败'}：${failed
+            .map((item) => `${item.target}：${item.message}`)
+            .join('；')}`,
+        )
+      } else if (!connected) {
+        toast.success(result.message ?? `已开始 ${items.length} 个下载任务`)
+      }
+    })()
+  }
 
   const routes = [
     ...config.mirrors.map((mirror, index) => ({
@@ -529,10 +674,10 @@ export function CoreView({
 
   return (
     <div className="space-y-4">
-      <Card>
-        <CardHeader className="pb-3">
+      <Card className="gap-0">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Cpu className="h-4 w-4 text-primary" /> 核心信息
+            <Cpu className="h-4 w-4" /> 核心信息
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -600,7 +745,7 @@ export function CoreView({
         <Item variant="outline" className="flex-nowrap items-center gap-3">
           <ItemMedia
             variant="icon"
-            className="size-8 self-center rounded-lg bg-muted/60 text-muted-foreground"
+            className="size-8 self-center rounded-lg bg-muted/60"
           >
             <FileCheck className="size-4" />
           </ItemMedia>
@@ -619,7 +764,7 @@ export function CoreView({
         <Item variant="outline" className="flex-nowrap items-center gap-3">
           <ItemMedia
             variant="icon"
-            className="size-8 self-center rounded-lg bg-muted/60 text-muted-foreground"
+            className="size-8 self-center rounded-lg bg-muted/60"
           >
             <Network className="size-4" />
           </ItemMedia>
@@ -636,7 +781,7 @@ export function CoreView({
                   setPort(event.target.value)
                   editing.current.port = true
                 }}
-                className="h-8 w-28 text-right font-mono text-xs"
+                className="h-8 w-28 text-right font-mono text-xs [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                 disabled={coreLocked || busy === 'port'}
               />
             </div>
@@ -645,7 +790,7 @@ export function CoreView({
         <Item variant="outline" className="flex-nowrap items-center gap-3">
           <ItemMedia
             variant="icon"
-            className="size-8 self-center rounded-lg bg-muted/60 text-muted-foreground"
+            className="size-8 self-center rounded-lg bg-muted/60"
           >
             <Hash className="size-4" />
           </ItemMedia>
@@ -658,10 +803,10 @@ export function CoreView({
         </Item>
       </div>
 
-      <Card>
-        <CardHeader className="pb-3">
+      <Card className="gap-0">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Monitor className="h-4 w-4 text-primary" /> 系统平台
+            <Monitor className="h-4 w-4" /> 系统平台
           </CardTitle>
         </CardHeader>
         <CardContent className="grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
@@ -672,10 +817,37 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader className="pb-3">
+      <Card className="gap-0">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Globe2 className="h-4 w-4 text-primary" /> CDN 加速
+            <FolderOpen className="h-4 w-4" /> 存储位置
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="grid grid-cols-2 gap-x-8 gap-y-2 text-sm">
+          {STORAGE_FIELDS.map((item) => (
+            <div key={item.key} className="flex min-w-0 items-center gap-1.5">
+              <span className="shrink-0 text-muted-foreground">{item.label}：</span>
+              <Input
+                value={storageDrafts[item.key] ?? ''}
+                onChange={(event) => {
+                  delete storageAttemptRef.current[item.key]
+                  const value = event.target.value
+                  storageEditingRef.current[item.key] =
+                    value.trim() !== (status.storage[item.infoKey] ?? '').trim()
+                  setStorageDrafts((current) => ({ ...current, [item.key]: value }))
+                }}
+                className="min-w-0 flex-1 font-mono text-xs"
+                disabled={coreLocked || busy === `storage-${item.key}`}
+              />
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+
+      <Card className="gap-0">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Globe2 className="h-4 w-4" /> CDN 加速
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -712,20 +884,18 @@ export function CoreView({
             />
             <div className="flex shrink-0 gap-2">
               <Button
-                size="sm"
                 disabled={busy !== null || mirrorInput.trim().length === 0}
                 onClick={addMirror}
               >
-                添加镜像
+                添加
               </Button>
               <Button
-                size="sm"
                 variant="outline"
                 disabled={busy !== null}
                 onClick={() => void probeMirrors()}
               >
                 <Gauge className="h-3.5 w-3.5" />
-                {busy === 'probe' ? '探测中…' : '探测延迟'}
+                {busy === 'probe' ? '探测中…' : '探测'}
               </Button>
             </div>
           </div>
@@ -798,27 +968,39 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader className="pb-3">
+      <Card className="gap-0">
+        <CardHeader className="pb-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-2 text-base">
-              <Server className="h-4 w-4 text-primary" /> 核心列表
+              <Server className="h-4 w-4" /> 核心列表
             </CardTitle>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy !== null}
-              onClick={() => void checkUpdates()}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              {busy === 'check-updates' ? '检查中…' : '检查更新'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy !== null || selectedDownloadTargets.length === 0}
+                onClick={startSelectedDownloads}
+              >
+                <CloudDownload className="h-3.5 w-3.5" />
+                下载所选{selectedDownloadTargets.length > 0 ? ` (${selectedDownloadTargets.length})` : ''}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy !== null}
+                onClick={() => void checkUpdates()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {busy === 'check-updates' ? '检查中…' : '检查更新'}
+              </Button>
+            </div>
           </div>
         </CardHeader>
         <CardContent className="space-y-2">
           <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
             <Table className="min-w-[1080px] table-fixed">
               <colgroup>
+                <col style={{ width: 40 }} />
                 <col style={{ width: 110 }} />
                 <col style={{ width: 120 }} />
                 <col />
@@ -827,6 +1009,7 @@ export function CoreView({
               </colgroup>
               <TableHeader className="bg-muted">
                 <TableRow>
+                  <TableHead className="text-center" aria-label="选择" />
                   <TableHead>软件</TableHead>
                   <TableHead>状态</TableHead>
                   <TableHead>路径</TableHead>
@@ -840,12 +1023,26 @@ export function CoreView({
                   const rowStatus = job ? 'downloading' : core.status
                   const rowStatusLabel = job ? '下载中' : core.statusLabel
                   const percent = job?.percent ?? (core.status === 'ready' ? 100 : 0)
+                  const selectable = rowStatus !== 'downloading' && !(core.active && coreLocked)
+                  const selected = selectable && selectedTargets.includes(core.kind)
                   return (
                     <TableRow
                       key={core.kind}
                       ref={index === selectedIndex ? selectedListRowRef : undefined}
                       className={cn(index === selectedIndex && 'bg-muted/60')}
                     >
+                      <TableCell className="text-center">
+                        <input
+                          type="checkbox"
+                          className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
+                          aria-label={`选择 ${core.label}`}
+                          checked={selected}
+                          disabled={!selectable || busy !== null}
+                          onChange={(event) =>
+                            toggleTargetSelection(core.kind, event.target.checked)
+                          }
+                        />
+                      </TableCell>
                       <TableCell className="font-medium">{core.label}</TableCell>
                       <TableCell>
                         <Badge variant="outline" className={assetStatusClass(rowStatus)}>
@@ -940,6 +1137,16 @@ export function CoreView({
                   ref={coreList.length === selectedIndex ? selectedListRowRef : undefined}
                   className={cn(coreList.length === selectedIndex && 'bg-muted/60')}
                 >
+                  <TableCell className="text-center">
+                    <input
+                      type="checkbox"
+                      className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
+                      aria-label="选择 Geo 数据"
+                      checked={!geoBusy && selectedTargets.includes('geo')}
+                      disabled={geoBusy || busy !== null}
+                      onChange={(event) => toggleTargetSelection('geo', event.target.checked)}
+                    />
+                  </TableCell>
                   <TableCell className="font-medium">Geo 数据</TableCell>
                   <TableCell>
                     <Badge variant="outline" className={assetStatusClass(displayGeoStatus)}>
@@ -1011,10 +1218,10 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader className="pb-3">
+      <Card className="gap-0">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Wifi className="h-4 w-4 text-primary" /> 局域共享
+            <Wifi className="h-4 w-4" /> 局域共享
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">

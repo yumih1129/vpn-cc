@@ -128,16 +128,18 @@ pub enum CoreField {
     Kind,
     Dir,
     Port,
+    Storage,
     Cdn,
     Download,
     Lan,
 }
 
 impl CoreField {
-    pub const ALL: [CoreField; 6] = [
+    pub const ALL: [CoreField; 7] = [
         CoreField::Kind,
         CoreField::Dir,
         CoreField::Port,
+        CoreField::Storage,
         CoreField::Cdn,
         CoreField::Download,
         CoreField::Lan,
@@ -330,6 +332,10 @@ pub enum AppCommand {
     ResetRules,
     SetCoreKind(CoreKind),
     SetCoreDir(String),
+    SetStorageField {
+        field: crate::paths::StorageField,
+        value: String,
+    },
     SetRefreshMinutes(u32),
     SetProxyPort(u16),
     InstallCore(InstallTarget),
@@ -346,7 +352,7 @@ pub struct BackgroundResult {
     pub core_version: Option<String>,
     pub platform_info: Option<PlatformInfo>,
     pub mirror_probe: Option<Vec<crate::install::MirrorProbe>>,
-    pub install_done: bool,
+    pub install_done: Option<InstallTarget>,
     pub install_failed: Option<(InstallTarget, String)>,
     pub update_versions: Option<Vec<(InstallTarget, Option<String>)>>,
     pub rules_saved: bool,
@@ -397,6 +403,9 @@ pub struct App {
     pub core_focus: CoreField,
     pub core_dir_input: String,
     pub core_dir_editing: bool,
+    pub storage_selected: usize,
+    pub storage_editing: bool,
+    pub storage_input: String,
     pub port_input: String,
     pub port_editing: bool,
     pub subscription_input: String,
@@ -416,9 +425,9 @@ pub struct App {
     pub platform_info_pending: bool,
     pub cdn_selected: usize,
     pub list_selected: usize,
-    pub install_task: Option<InstallTask>,
-    pub install_failed: Option<(InstallTarget, String)>,
-    pub install_request: Option<InstallTarget>,
+    pub install_tasks: Vec<InstallTask>,
+    pub install_failed: Vec<(InstallTarget, String)>,
+    pub install_requests: Vec<InstallTarget>,
     pub mirror_edit: Option<MirrorEdit>,
     pub mirror_probe: HashMap<String, MirrorProbeState>,
     pub update_state: HashMap<InstallTarget, UpdateState>,
@@ -471,6 +480,9 @@ impl App {
             core_focus: CoreField::Kind,
             core_dir_input: String::new(),
             core_dir_editing: false,
+            storage_selected: 0,
+            storage_editing: false,
+            storage_input: String::new(),
             port_input: String::new(),
             port_editing: false,
             subscription_input: String::new(),
@@ -490,9 +502,9 @@ impl App {
             platform_info_pending: true,
             cdn_selected: 0,
             list_selected: 0,
-            install_task: None,
-            install_failed: None,
-            install_request: None,
+            install_tasks: Vec::new(),
+            install_failed: Vec::new(),
+            install_requests: Vec::new(),
             mirror_edit: None,
             mirror_probe: HashMap::new(),
             update_state: HashMap::new(),
@@ -580,11 +592,6 @@ impl App {
         self.background_generation
     }
 
-    pub fn bump_install_generation(&mut self) -> u64 {
-        self.install_generation = self.install_generation.wrapping_add(1);
-        self.install_generation
-    }
-
     pub fn install_generation(&self) -> u64 {
         self.install_generation
     }
@@ -649,16 +656,17 @@ impl App {
             self.push_toast(result.level, message);
         }
         self.apply_probe_fields(&mut result);
-        if result.install_done {
-            self.install_task = None;
-            self.install_failed = None;
+        if let Some(target) = result.install_done {
+            self.install_tasks.retain(|task| task.target != target);
+            self.install_failed
+                .retain(|(failed_target, _)| *failed_target != target);
             self.reset_core_runtime_state();
             self.core_stamp = None;
             self.core_probe_at = None;
             self.reload_core_stamp();
         }
         if let Some(failed) = result.install_failed {
-            self.install_failed = Some(failed);
+            self.install_failed.push(failed);
         }
         if result.rules_saved {
             let current = self.rules_text.clone();
@@ -734,10 +742,8 @@ impl App {
     }
 
     pub fn target_status(&self, target: InstallTarget) -> AssetStatus {
-        if self
-            .install_task
-            .as_ref()
-            .is_some_and(|task| task.target == target)
+        if self.install_tasks.iter().any(|task| task.target == target)
+            || self.install_requests.contains(&target)
         {
             return AssetStatus::Downloading;
         }
@@ -758,9 +764,13 @@ impl App {
 
     fn core_change_blocked(&mut self, action: &str) -> bool {
         let local_installing = self
-            .install_task
-            .as_ref()
-            .is_some_and(|task| matches!(task.target, InstallTarget::Core(_)));
+            .install_tasks
+            .iter()
+            .any(|task| matches!(task.target, InstallTarget::Core(_)))
+            || self
+                .install_requests
+                .iter()
+                .any(|target| matches!(target, InstallTarget::Core(_)));
         if let Some(message) = core_change_blocked_message(
             local_installing,
             crate::install::core_install_in_progress(),
@@ -1289,6 +1299,9 @@ impl App {
         if self.core_dir_editing {
             return self.handle_core_dir_edit(key);
         }
+        if self.storage_editing {
+            return self.handle_storage_edit(key);
+        }
         if self.port_editing {
             return self.handle_port_edit(key);
         }
@@ -1610,6 +1623,9 @@ impl App {
     }
 
     fn handle_core_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        if self.core_focus == CoreField::Storage {
+            return self.handle_storage_key(key);
+        }
         if self.core_focus == CoreField::Cdn {
             return self.handle_cdn_key(key);
         }
@@ -1620,7 +1636,13 @@ impl App {
             return self.handle_lan_key(key);
         }
         match key.code {
-            KeyCode::Down | KeyCode::Char('j') => self.core_focus = self.core_focus.next(),
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = self.core_focus.next();
+                self.core_focus = next;
+                if next == CoreField::Storage {
+                    self.storage_selected = 0;
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => self.core_focus = self.core_focus.previous(),
             KeyCode::Left | KeyCode::Right if self.core_focus == CoreField::Kind => {
                 if self.core_locked("切换核心类型") {
@@ -1655,8 +1677,63 @@ impl App {
                     self.port_input = self.status.mixed_port.to_string();
                     self.port_editing = true;
                 }
-                CoreField::Cdn | CoreField::Download | CoreField::Lan => {}
+                CoreField::Storage | CoreField::Cdn | CoreField::Download | CoreField::Lan => {}
             },
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_storage_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        let fields = crate::paths::StorageField::ALL;
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.storage_selected + 1 >= fields.len() {
+                    self.core_focus = CoreField::Cdn;
+                    self.cdn_selected = 0;
+                } else {
+                    self.storage_selected += 1;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.storage_selected == 0 {
+                    self.core_focus = CoreField::Port;
+                } else {
+                    self.storage_selected -= 1;
+                }
+            }
+            KeyCode::Enter => {
+                let field = fields[self.storage_selected.min(fields.len() - 1)];
+                self.storage_input = crate::paths::storage_display_value(field);
+                self.storage_editing = true;
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_storage_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        match key.code {
+            KeyCode::Esc => self.storage_editing = false,
+            KeyCode::Enter => {
+                let value = self.storage_input.trim().to_string();
+                self.storage_editing = false;
+                let field = crate::paths::StorageField::ALL
+                    [self.storage_selected.min(crate::paths::StorageField::ALL.len() - 1)];
+                return vec![AppCommand::SetStorageField { field, value }];
+            }
+            KeyCode::Backspace => {
+                self.storage_input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.storage_input.clear();
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.storage_input.chars().count() < 1024 =>
+            {
+                self.storage_input.push(character);
+            }
             _ => {}
         }
         Vec::new()
@@ -1715,7 +1792,8 @@ impl App {
             }
             KeyCode::Up | KeyCode::Char('k') if rows > 0 => {
                 if self.cdn_selected == 0 {
-                    self.core_focus = CoreField::Port;
+                    self.core_focus = CoreField::Storage;
+                    self.storage_selected = crate::paths::StorageField::ALL.len() - 1;
                 } else {
                     self.cdn_selected -= 1;
                 }
@@ -1855,13 +1933,6 @@ impl App {
                 let Some(target) = InstallTarget::ALL.get(self.list_selected).copied() else {
                     return Vec::new();
                 };
-                if self.install_task.is_some() {
-                    self.push_toast(
-                        ToastLevel::Info,
-                        "已有下载任务进行中，请稍后再检查更新".to_string(),
-                    );
-                    return Vec::new();
-                }
                 let target_status = self.target_status(target);
                 if target_status == AssetStatus::Downloading {
                     self.push_toast(
@@ -1928,18 +1999,28 @@ impl App {
                 }
             }
             KeyCode::Esc => {
-                let Some(task) = self.install_task.as_ref() else {
+                let Some(target) = InstallTarget::ALL.get(self.list_selected).copied() else {
                     return Vec::new();
                 };
-                let target = task.target;
-                if InstallTarget::ALL.get(self.list_selected).copied() != Some(target) {
+                if !self.install_tasks.iter().any(|task| task.target == target)
+                    && !self.install_requests.contains(&target)
+                {
                     self.push_toast(
                         ToastLevel::Info,
                         "选中正在下载的项后按 Esc 可取消下载".to_string(),
                     );
                     return Vec::new();
                 }
-                if crate::ui::cancel_active_install() {
+                if self.install_requests.contains(&target) {
+                    self.install_requests.retain(|item| *item != target);
+                    self.install_tasks.retain(|task| task.target != target);
+                    self.push_toast(
+                        ToastLevel::Info,
+                        format!("已取消下载：{}", target.label()),
+                    );
+                    return Vec::new();
+                }
+                if crate::ui::cancel_install(target) {
                     self.push_toast(
                         ToastLevel::Info,
                         format!("正在取消下载：{}", target.label()),
@@ -2086,8 +2167,11 @@ impl App {
     }
 
     pub fn apply_install_progress(&mut self, progress: InstallProgress) {
-        if let Some(task) = self.install_task.as_mut() {
-            task.target = progress.target;
+        if let Some(task) = self
+            .install_tasks
+            .iter_mut()
+            .find(|task| task.target == progress.target)
+        {
             if progress.percent.is_some() {
                 task.percent = progress.percent;
                 task.speed = progress.speed;
@@ -2175,10 +2259,20 @@ impl App {
     }
 
     pub fn execute(&mut self, command: AppCommand) -> AppResult<CommandOutcome> {
+        if crate::storage::restart_required()
+            && !matches!(&command, AppCommand::Quit | AppCommand::RefreshAll)
+        {
+            self.push_toast(
+                ToastLevel::Error,
+                "存储路径已修改，请重启 vpn-cc 后继续操作".to_string(),
+            );
+            return Ok(CommandOutcome::Done);
+        }
         let _settings_guard = match &command {
             AppCommand::SetCoreKind(_)
             | AppCommand::SetProxyPort(_)
             | AppCommand::SetCoreDir(_)
+            | AppCommand::SetStorageField { .. }
             | AppCommand::SetRefreshMinutes(_)
             | AppCommand::SetLanShare(_) => match self.action_lock.clone().try_lock_owned() {
                 Ok(guard) => Some(guard),
@@ -2328,7 +2422,7 @@ impl App {
                 {
                     return Ok(CommandOutcome::Done);
                 }
-                let _install_lock = match acquire_core_install_guard("切换核心类型") {
+                let _install_lock = match acquire_all_core_install_guard("切换核心类型") {
                     Ok(lock) => lock,
                     Err(message) => {
                         self.push_toast(ToastLevel::Error, message);
@@ -2439,17 +2533,23 @@ impl App {
                     self.push_toast(ToastLevel::Error, reason);
                     return Ok(CommandOutcome::Done);
                 }
-                if self.install_task.is_some() {
-                    self.push_toast(ToastLevel::Error, "已有下载任务进行中".to_string());
+                if self.install_tasks.iter().any(|task| task.target == target)
+                    || self.install_requests.contains(&target)
+                {
+                    self.push_toast(
+                        ToastLevel::Error,
+                        format!("{} 已有下载任务进行中", target.label()),
+                    );
                     return Ok(CommandOutcome::Done);
                 }
-                self.install_task = Some(InstallTask {
+                self.install_tasks.push(InstallTask {
                     target,
                     percent: None,
                     speed: None,
                 });
-                self.install_failed = None;
-                self.install_request = Some(target);
+                self.install_failed
+                    .retain(|(failed_target, _)| *failed_target != target);
+                self.install_requests.push(target);
                 self.push_toast(ToastLevel::Info, format!("开始下载：{}", target.label()));
             }
             AppCommand::ProbeMirrors => {
@@ -2464,17 +2564,18 @@ impl App {
                 {
                     return Ok(CommandOutcome::Done);
                 }
-                let _install_lock = match acquire_core_install_guard("修改核心目录") {
+                let _install_lock = match acquire_all_core_install_guard("修改核心目录") {
                     Ok(lock) => lock,
                     Err(message) => {
                         self.push_toast(ToastLevel::Error, message);
                         return Ok(CommandOutcome::Done);
                     }
                 };
-                let save_result = paths::save_core_dir(&value);
+                let save_result =
+                    crate::storage::set_storage_field_unchecked(paths::StorageField::Core, &value);
                 drop(_install_lock);
                 match save_result {
-                    Ok(()) => {
+                    Ok(_) => {
                         self.reset_core_runtime_state();
                         self.reload_config_env_stamp();
                         self.reload_core_stamp();
@@ -2504,6 +2605,31 @@ impl App {
                     Err(error) => self.push_toast(ToastLevel::Error, error.message),
                 }
             }
+            AppCommand::SetStorageField { field, value } => {
+                if self.core_change_blocked("修改存储目录")
+                    || self.core_locked("修改存储目录")
+                {
+                    return Ok(CommandOutcome::Done);
+                }
+                match crate::storage::set_storage_field(field, &value, true) {
+                    Ok(outcome) => {
+                        self.config_env_files = paths::env_file_paths();
+                        self.reset_core_runtime_state();
+                        self.reload_config_env_stamp();
+                        self.reload_core_stamp();
+                        let message = if outcome.restart_required {
+                            format!(
+                                "已保存{}：{}（重启 vpn-cc 后完全生效）",
+                                outcome.field_label, outcome.config
+                            )
+                        } else {
+                            format!("已保存{}：{}", outcome.field_label, outcome.config)
+                        };
+                        self.push_toast(ToastLevel::Success, message);
+                    }
+                    Err(error) => self.push_toast(ToastLevel::Error, error.message),
+                }
+            }
         }
         self.refresh_local();
         self.sync_texts();
@@ -2512,8 +2638,16 @@ impl App {
     }
 }
 
-fn acquire_core_install_guard(action: &str) -> Result<crate::install::InstallLock, String> {
-    crate::install::acquire_core_install_lock()
+fn acquire_core_install_guard(
+    kind: CoreKind,
+    action: &str,
+) -> Result<crate::install::InstallLock, String> {
+    crate::install::acquire_core_install_lock(kind)
+        .map_err(|error| core_install_lock_message(action, &error))
+}
+
+fn acquire_all_core_install_guard(action: &str) -> Result<crate::install::CoreInstallLocks, String> {
+    crate::install::acquire_all_core_install_locks()
         .map_err(|error| core_install_lock_message(action, &error))
 }
 
@@ -2569,7 +2703,7 @@ fn background_result(
         core_version: None,
         platform_info: None,
         mirror_probe: None,
-        install_done: false,
+        install_done: None,
         install_failed: None,
         update_versions: None,
         rules_saved: false,
@@ -2627,7 +2761,7 @@ pub fn background_probe_version(core: Arc<MihomoCore>) -> BackgroundFuture {
             core_version: Some(core.detect_version().await.unwrap_or_default()),
             platform_info: None,
             mirror_probe: None,
-            install_done: false,
+            install_done: None,
             install_failed: None,
             update_versions: None,
             rules_saved: false,
@@ -2645,7 +2779,7 @@ pub fn background_detect_platform() -> BackgroundFuture {
             core_version: None,
             platform_info: Some(crate::platform_info::detect().await),
             mirror_probe: None,
-            install_done: false,
+            install_done: None,
             install_failed: None,
             update_versions: None,
             rules_saved: false,
@@ -2663,7 +2797,7 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
             core_version: None,
             platform_info: None,
             mirror_probe: Some(crate::install::probe_mirrors(mirrors, true).await),
-            install_done: false,
+            install_done: None,
             install_failed: None,
             update_versions: None,
             rules_saved: false,
@@ -2701,7 +2835,7 @@ pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
             core_version: None,
             platform_info: None,
             mirror_probe: None,
-            install_done: false,
+            install_done: None,
             install_failed: None,
             update_versions: Some(versions),
             rules_saved: false,
@@ -2768,7 +2902,7 @@ fn background_start(
     Box::pin(async move {
         let runtime_dir = crate::paths::runtime_dir();
         let geo_missing = !crate::core::geo::is_ready_for(&runtime_dir, core.core_kind());
-        let _install_guard = match acquire_core_install_guard("启动核心") {
+        let _install_guard = match acquire_core_install_guard(core.core_kind(), "启动核心") {
             Ok(guard) => guard,
             Err(message) => return background_result(ToastLevel::Error, message, false),
         };

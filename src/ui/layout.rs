@@ -217,6 +217,9 @@ fn view_hint(app: &App) -> &'static str {
                 return "↑↓ 选择 Enter 下载 u 检查/更新 Esc 取消下载"
             }
             crate::app::CoreField::Lan => return "←→/Enter 切换局域共享 r 刷新状态",
+            crate::app::CoreField::Storage => {
+                return "↑↓ 选择存储项 Enter 编辑/保存 Esc 取消";
+            }
             _ => {}
         }
     }
@@ -231,6 +234,6 @@ fn action_hint(view: View) -> &'static str {
         }
         View::Connections => "r 刷新 s 启动/停止核心",
         View::Subscription => "↑↓ 选择设置项 Enter 确认/编辑 ←→ 切换选项 r 刷新订阅 x 重置默认规则",
-        View::Core => "↑↓ 选择 ←→/Enter 切换类型 Enter 编辑目录/端口 s 启动/停止核心",
+        View::Core => "↑↓ 选择 ←→/Enter 切换类型 Enter 编辑目录/端口/存储 s 启动/停止核心",
     }
 }

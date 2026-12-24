@@ -1,6 +1,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ pub struct WebInfo {
 
 impl WebInfo {
     pub fn open_url(&self) -> String {
-        format!("{}/?token={}", self.url.trim_end_matches('/'), self.token)
+        format!("{}?token={}", self.url.trim_end_matches('/'), self.token)
     }
 }
 
@@ -285,16 +285,41 @@ pub async fn open_browser(url: &str) -> bool {
     }
 }
 
-async fn wait_ready(info_path: &Path, child_pid: u32, port: u16) -> Option<WebInfo> {
+enum WaitReady {
+    Ready(WebInfo),
+    Exited,
+    TimedOut,
+}
+
+fn ensure_web_port_available(port: u16) -> AppResult<()> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpListener::bind(address) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(AppError::conflict(
+            format!("Web 端口 {port} 已被占用；可关闭占用程序或使用 --web-port 指定其他端口"),
+        )),
+        Err(error) => Err(AppError::internal(format!(
+            "Web 端口 {port} 启动失败：{error}"
+        ))),
+    }
+}
+
+async fn wait_ready(info_path: &Path, child_pid: u32, port: u16) -> WaitReady {
     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
     loop {
         if let Some(info) = read_info(info_path) {
             if info.pid == child_pid && info.port == port && info_is_live(&info) {
-                return Some(info);
+                return WaitReady::Ready(info);
             }
         }
-        if !process_is_running(child_pid) || tokio::time::Instant::now() >= deadline {
-            return None;
+        if !process_is_running(child_pid) {
+            return WaitReady::Exited;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return WaitReady::TimedOut;
         }
         tokio::time::sleep(READY_POLL).await;
     }
@@ -329,6 +354,7 @@ pub async fn launch(port: u16, base_args: &[String], log_path: &Path) -> AppResu
     if let Some(error) = missing_lock_conflict(Some(&paths::web_path()), &paths::web_lock_path()) {
         return Err(error);
     }
+    ensure_web_port_available(port)?;
     let mut args = base_args.to_vec();
     args.push("__web-serve".to_string());
     args.push("--web-port".to_string());
@@ -336,11 +362,17 @@ pub async fn launch(port: u16, base_args: &[String], log_path: &Path) -> AppResu
     let child = daemon::spawn_detached_args(&args, log_path)?;
     let child_identity = process_start_key(child);
     match wait_ready(&paths::web_path(), child, port).await {
-        Some(info) => Ok(LaunchOutcome {
+        WaitReady::Ready(info) => Ok(LaunchOutcome {
             info,
             already_running: false,
         }),
-        None => {
+        outcome => {
+            let timed_out = matches!(outcome, WaitReady::TimedOut);
+            let state_text = if timed_out {
+                format!("在 {} 秒内未就绪", READY_TIMEOUT.as_secs())
+            } else {
+                "启动后提前退出".to_string()
+            };
             let mut stopped = !process_is_running(child);
             let mut force_attempted = false;
             if !stopped {
@@ -381,14 +413,12 @@ pub async fn launch(port: u16, base_args: &[String], log_path: &Path) -> AppResu
                     "无法确认进程身份，已保留信息文件并拒绝强制终止"
                 };
                 return Err(AppError::internal(format!(
-                    "Web 服务在 {} 秒内未就绪，{reason}（PID {child}），请查看日志：{}",
-                    READY_TIMEOUT.as_secs(),
+                    "Web 服务{state_text}，{reason}（PID {child}），请查看日志：{}",
                     log_path.display()
                 )));
             }
             Err(AppError::internal(format!(
-                "Web 服务在 {} 秒内未就绪，请查看日志：{}",
-                READY_TIMEOUT.as_secs(),
+                "Web 服务{state_text}，请查看日志：{}",
                 log_path.display()
             )))
         }
@@ -713,6 +743,18 @@ mod tests {
             }
         });
         (port, handle)
+    }
+
+    #[test]
+    fn occupied_web_port_is_rejected_before_spawn() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("绑定测试端口");
+        let port = listener.local_addr().unwrap().port();
+        let error = ensure_web_port_available(port).expect_err("端口占用必须报错");
+        assert_eq!(error.code, 409);
+        assert!(error.message.contains(&format!("Web 端口 {port} 已被占用")));
+        assert!(error.message.contains("--web-port"));
+        drop(listener);
+        ensure_web_port_available(port).expect("端口释放后应可用");
     }
 
     #[test]

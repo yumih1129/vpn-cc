@@ -103,6 +103,13 @@ export interface WebInfo {
   logPath: string
 }
 
+export interface StorageInfo {
+  binDir: string
+  configDir: string
+  coreDir: string
+  dataDir: string
+}
+
 export interface StatusSnapshot {
   core: CoreStatus
   kind: string
@@ -119,6 +126,7 @@ export interface StatusSnapshot {
   lan: LanInfo
   platform: PlatformInfo
   dataDir: string
+  storage: StorageInfo
   time: string
 }
 

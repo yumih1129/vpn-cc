@@ -2272,13 +2272,13 @@ fn platform_block_shows_detected_info_and_cycles_two_fields() {
     assert_eq!(memory_x, platform_x, "运行内存应与平台类型同处左列起点");
 
     app.core_focus = vpn_cc::app::CoreField::Kind;
-    for _ in 0..3 {
+    for _ in 0..4 {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
     assert_eq!(
         app.core_focus,
         vpn_cc::app::CoreField::Cdn,
-        "三次下移（核心目录 → 监听端口 → CDN 加速）应聚焦到 CDN 加速面板"
+        "四次下移（核心类型 → 核心目录 → 监听端口 → 存储位置 → CDN 加速）应聚焦到 CDN 加速面板"
     );
     for _ in 0..app.cdn_row_count() {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -2542,11 +2542,11 @@ fn cdn_and_core_list_panels_and_keys() {
         );
     }
 
-    app.install_task = Some(vpn_cc::app::InstallTask {
+    app.install_tasks = vec![vpn_cc::app::InstallTask {
         target: vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
         percent: Some(45),
         speed: Some("1.8 MB/s".to_string()),
-    });
+    }];
     let terminal = render_sized(&mut app, 120, 40);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
@@ -2561,35 +2561,35 @@ fn cdn_and_core_list_panels_and_keys() {
         compact_text.contains("Esc取消"),
         "下载中选中行只提示 Esc 取消，不再内嵌下载日志：{compact_text}"
     );
-    app.install_task = Some(vpn_cc::app::InstallTask {
+    app.install_tasks = vec![vpn_cc::app::InstallTask {
         target: vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
         percent: Some(100),
         speed: Some("1.8 MB/s".to_string()),
-    });
+    }];
     let terminal = render_sized(&mut app, 120, 40);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
         !compact_text.contains("/s"),
         "下载结束（100%）后的安装阶段不应再显示速度：{compact_text}"
     );
-    app.install_task = Some(vpn_cc::app::InstallTask {
+    app.install_tasks = vec![vpn_cc::app::InstallTask {
         target: vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Mihomo),
         percent: Some(45),
         speed: Some("12.3 MB/s".to_string()),
-    });
+    }];
     let terminal = render_sized(&mut app, 120, 40);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
         compact_text.contains("█████░░░░░45%12.3MB/s"),
         "进度列应能完整容纳两位整数速度：{compact_text}"
     );
-    app.install_task = None;
+    app.install_tasks.clear();
 
     for target in [
         vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Mihomo),
         vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
     ] {
-        app.install_failed = Some((target, "下载文件大小异常".to_string()));
+        app.install_failed = vec![(target, "下载文件大小异常".to_string())];
         let terminal = render_sized(&mut app, 120, 40);
         assert!(
             compact(&buffer_text(&terminal)).contains("下载失败：下载文件大小异常"),
@@ -2597,7 +2597,7 @@ fn cdn_and_core_list_panels_and_keys() {
             target.label()
         );
     }
-    app.install_failed = None;
+    app.install_failed.clear();
 
     app.update_state.clear();
     if let Some(index) = (0..vpn_cc::app::InstallTarget::ALL.len())
@@ -2699,7 +2699,7 @@ fn cdn_and_core_list_panels_and_keys() {
             core_version: None,
             platform_info: None,
             mirror_probe: None,
-            install_done: false,
+            install_done: None,
             install_failed: None,
             update_versions: Some(vec![(vpn_cc::app::InstallTarget::Geo, None)]),
             rules_saved: false,
@@ -2726,11 +2726,11 @@ fn cdn_and_core_list_panels_and_keys() {
     app.update_state.clear();
     app.list_selected = 0;
 
-    app.install_task = Some(vpn_cc::app::InstallTask {
+    app.install_tasks = vec![vpn_cc::app::InstallTask {
         target: vpn_cc::app::InstallTarget::Core(vpn_cc::core::CoreKind::Xray),
         percent: Some(10),
         speed: None,
-    });
+    }];
     app.toast = None;
     app.list_selected = 0;
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -2741,17 +2741,17 @@ fn cdn_and_core_list_panels_and_keys() {
         "未选中正在下载的项时按 Esc 应提示如何取消"
     );
     assert!(
-        app.install_task.is_some(),
+        !app.install_tasks.is_empty(),
         "未命中下载项时 Esc 不应清掉下载任务"
     );
     app.list_selected = 1;
     app.toast = None;
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(
-        app.install_task.is_some(),
+        !app.install_tasks.is_empty(),
         "测试环境没有真实下载进程，Esc 取消请求不应误清任务"
     );
-    app.install_task = None;
+    app.install_tasks.clear();
     app.list_selected = 0;
     let commands = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
     assert!(commands.is_empty());
@@ -3352,11 +3352,11 @@ fn start_core_is_rejected_while_current_core_install_is_running() {
     );
     let kind = core.core_kind();
     let mut app = App::new(core, store);
-    app.install_task = Some(vpn_cc::app::InstallTask {
+    app.install_tasks = vec![vpn_cc::app::InstallTask {
         target: vpn_cc::app::InstallTarget::Core(kind),
         percent: Some(42),
         speed: Some("1.0 MB/s".to_string()),
-    });
+    }];
     assert!(matches!(
         app.execute(AppCommand::StartCore),
         Ok(vpn_cc::app::CommandOutcome::Done)

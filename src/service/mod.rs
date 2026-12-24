@@ -207,6 +207,7 @@ pub struct StatusSnapshot {
     pub lan: LanDto,
     pub platform: PlatformDto,
     pub data_dir: String,
+    pub storage: paths::StorageInfo,
     pub time: String,
 }
 
@@ -789,7 +790,7 @@ impl ControlService {
             .any(|state| state.job.status == "running" && state.job.target == target)
     }
 
-    fn ensure_core_config_change_allowed(&self) -> AppResult<install::InstallLock> {
+    fn ensure_core_config_change_allowed(&self) -> AppResult<install::CoreInstallLocks> {
         let local_installing = {
             let jobs = self
                 .jobs
@@ -802,7 +803,7 @@ impl ControlService {
         if let Some(message) = core_config_change_blocked_message(local_installing, false) {
             return Err(AppError::conflict(message));
         }
-        install::acquire_core_install_lock().map_err(core_install_lock_error)
+        install::acquire_all_core_install_locks().map_err(core_install_lock_error)
     }
 
     fn traffic_snapshot(&self) -> TrafficSnapshot {
@@ -1032,6 +1033,7 @@ impl ControlService {
             lan,
             platform,
             data_dir: paths::data_directory().display().to_string(),
+            storage: paths::storage_info(),
             time: crate::store::now_iso(),
         }
     }
@@ -1385,7 +1387,7 @@ impl ControlService {
         }
         let runtime = paths::runtime_dir();
         let geo_missing = !geo::is_ready_for(&runtime, kind);
-        let install_guard = install::acquire_core_install_lock().map_err(|error| {
+        let install_guard = install::acquire_core_install_lock(kind).map_err(|error| {
             if error.code == 409 {
                 AppError::conflict("核心正在安装或更新，请等待下载任务完成后再启动")
             } else {
@@ -1692,7 +1694,7 @@ impl ControlService {
             return Err(AppError::conflict("请先停止核心，再修改核心目录"));
         }
         let _install_lock = self.ensure_core_config_change_allowed()?;
-        paths::save_core_dir(raw)?;
+        crate::storage::set_storage_field_unchecked(paths::StorageField::Core, raw)?;
         drop(_install_lock);
         self.invalidate_core_identity();
         let dir = paths::core_dir();
@@ -2584,20 +2586,26 @@ impl ControlService {
                 }
             }
         }
+        let target_code = download_target.target_code();
         let local_job_running = {
             let jobs = self
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            jobs.iter().any(|state| state.job.status == "running")
+            jobs.iter()
+                .any(|state| state.job.status == "running" && state.job.target == target_code)
         };
         if local_job_running {
-            return Err(AppError::conflict("已有下载任务进行中"));
+            return Err(AppError::conflict(format!(
+                "{} 已有下载任务进行中",
+                download_target.label()
+            )));
         }
         let install_lock = match download_target {
-            DownloadTarget::Core(_) => {
-                Some(install::acquire_core_install_lock().map_err(core_install_job_lock_error)?)
-            }
+            DownloadTarget::Core(kind) => Some(
+                install::acquire_core_install_lock(kind)
+                    .map_err(core_install_job_lock_error)?,
+            ),
             DownloadTarget::Geo => None,
         };
         let exe = std::env::current_exe()
@@ -2639,8 +2647,14 @@ impl ControlService {
                 .jobs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if jobs.iter().any(|state| state.job.status == "running") {
-                return Err(AppError::conflict("已有下载任务进行中"));
+            if jobs
+                .iter()
+                .any(|state| state.job.status == "running" && state.job.target == target_code)
+            {
+                return Err(AppError::conflict(format!(
+                    "{} 已有下载任务进行中",
+                    job.label
+                )));
             }
             if jobs.len() >= 20 {
                 if let Some(index) = jobs.iter().position(|state| state.job.status != "running") {

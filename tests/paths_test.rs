@@ -16,7 +16,7 @@ fn resolves_data_directory_next_to_exe() {
     let dist_dir = Path::new("/opt/vpn");
     assert_eq!(
         paths::resolve_data_directory(Some(dist_dir), manifest, None, platform.clone()),
-        Path::new("/opt/vpn").join("data")
+        dist_dir.join("data")
     );
 
     assert_eq!(
@@ -33,6 +33,33 @@ fn resolves_data_directory_next_to_exe() {
         paths::resolve_data_directory(None, manifest, None, platform.clone()),
         platform
     );
+}
+
+#[test]
+fn normalizes_storage_subdir_relative_or_absolute() {
+    assert_eq!(
+        paths::normalize_storage_subdir(paths::StorageField::Core, "cores/xray").unwrap(),
+        "cores/xray"
+    );
+    let core_absolute = paths::layout_root().join("cores/xray");
+    assert_eq!(
+        paths::normalize_storage_subdir(
+            paths::StorageField::Core,
+            core_absolute.to_string_lossy().as_ref()
+        )
+        .unwrap(),
+        "cores/xray"
+    );
+    let external = std::env::temp_dir().join("vpn-cc-core-external");
+    assert_eq!(
+        paths::normalize_storage_subdir(
+            paths::StorageField::Core,
+            external.to_string_lossy().as_ref()
+        )
+        .unwrap(),
+        paths::simplify_path(external).display().to_string()
+    );
+    assert!(paths::normalize_storage_subdir(paths::StorageField::Core, "../core").is_err());
 }
 
 #[test]

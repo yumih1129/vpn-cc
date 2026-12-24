@@ -191,6 +191,21 @@ async fn auth_middleware(State(state): State<WebState>, request: Request, next: 
         )
             .into_response();
     }
+    let path = request.uri().path();
+    if crate::storage::restart_required()
+        && request.method() != Method::GET
+        && !path.ends_with("/storage")
+        && !path.ends_with("/web/exit")
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": { "code": 409, "message": "存储路径已修改，请重启 vpn-cc 后继续操作" }
+            })),
+        )
+            .into_response();
+    }
     next.run(request).await
 }
 
@@ -541,6 +556,86 @@ async fn api_core_install(
     Ok(Json(json!({ "ok": true, "job": job })))
 }
 
+#[derive(Deserialize)]
+struct BatchInstallItem {
+    target: String,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Deserialize)]
+struct BatchInstallPayload {
+    targets: Vec<BatchInstallItem>,
+}
+
+async fn api_cores_install(
+    State(state): State<WebState>,
+    payload: Result<Json<BatchInstallPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    if payload.targets.is_empty() {
+        return Err(ApiError(AppError::bad_request("请选择至少一个核心")));
+    }
+    let mut jobs = Vec::new();
+    let mut failed = Vec::new();
+    for item in payload.targets {
+        match state.service.start_download_job(&item.target, item.force) {
+            Ok(job) => jobs.push(job),
+            Err(error) => failed.push(json!({
+                "target": item.target,
+                "code": error.code,
+                "message": error.message,
+            })),
+        }
+    }
+    let started = jobs.len();
+    let failure_count = failed.len();
+    let message = if failure_count == 0 {
+        format!("已开始 {started} 个下载任务")
+    } else {
+        format!("已开始 {started} 个下载任务，{failure_count} 个启动失败")
+    };
+    Ok(Json(json!({
+        "ok": failure_count == 0,
+        "jobs": jobs,
+        "failed": failed,
+        "message": message,
+    })))
+}
+
+#[derive(Deserialize)]
+struct StorageFieldPayload {
+    field: String,
+    value: String,
+}
+
+async fn api_storage_set(
+    State(_state): State<WebState>,
+    payload: Result<Json<StorageFieldPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    let field = paths::StorageField::parse(&payload.field).ok_or_else(|| {
+        ApiError(AppError::bad_request(
+            "字段仅支持：bin（程序目录） / config（配置目录） / core（核心目录） / data（数据目录）",
+        ))
+    })?;
+    let outcome = crate::storage::set_storage_field(field, &payload.value, false)
+        .map_err(ApiError)?;
+    let message = if outcome.restart_required {
+        format!("已保存{}，重启 vpn-cc 后完全生效", outcome.field_label)
+    } else {
+        format!("已保存{}", outcome.field_label)
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "field": outcome.field,
+        "fieldLabel": outcome.field_label,
+        "restartRequired": outcome.restart_required,
+        "storage": paths::storage_info(),
+        "message": message,
+    })))
+}
+
 async fn api_check_updates(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
     api_ok(state.service.check_updates().await)
 }
@@ -629,8 +724,10 @@ fn build_router(state: WebState) -> Router {
         .route("/rules", put(api_rules_set))
         .route("/rules/reset", post(api_rules_reset))
         .route("/config", put(api_config_patch))
+        .route("/storage", put(api_storage_set))
         .route("/cores/use", post(api_core_use))
         .route("/cores/install", post(api_core_install))
+        .route("/cores/install-batch", post(api_cores_install))
         .route("/cores/check-updates", post(api_check_updates))
         .route("/mirrors", post(api_mirror_add))
         .route("/mirrors/remove", post(api_mirror_remove))

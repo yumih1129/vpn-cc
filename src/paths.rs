@@ -1,12 +1,16 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use crate::config::mihomo::restrict_dir;
 use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
 
 const CORE_DIR_KEY: &str = "CORE_DIR";
 const ENV_FILE_KEYS_ENV: &str = "VPN_CC_ENV_FILE_KEYS";
+const STORAGE_CONFIG_FILE: &str = ".vpn-cc-storage";
+const DEFAULT_BIN_SUBDIR: &str = "bin";
+const DEFAULT_CORE_SUBDIR: &str = "core";
+const DEFAULT_CONFIG_SUBDIR: &str = "config";
+const DEFAULT_DATA_SUBDIR: &str = "data";
 
 /// 解析可选 export、标准变量名、引号值与空白后的 # 注释，不做变量展开。
 /// 双引号仅解义反斜杠和双引号，其余反斜杠按字面保留。
@@ -76,7 +80,7 @@ fn parse_env_value(raw: &str) -> String {
     raw[..end].trim().to_string()
 }
 
-fn quote_env_value(value: &str) -> String {
+pub(crate) fn quote_env_value(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len() + 2);
     encoded.push('"');
     for ch in value.chars() {
@@ -192,6 +196,332 @@ pub fn platform_data_directory() -> PathBuf {
     base.join("relayscope")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageField {
+    Bin,
+    Config,
+    Core,
+    Data,
+}
+
+impl StorageField {
+    pub const ALL: [StorageField; 4] = [
+        StorageField::Bin,
+        StorageField::Config,
+        StorageField::Core,
+        StorageField::Data,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bin => "程序目录",
+            Self::Config => "配置目录",
+            Self::Core => "核心目录",
+            Self::Data => "数据目录",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bin" | "bin-dir" | "bin_dir" => Some(Self::Bin),
+            "core" | "core-dir" | "core_dir" => Some(Self::Core),
+            "config" | "config-dir" | "config_dir" => Some(Self::Config),
+            "data" | "data-dir" | "data_dir" => Some(Self::Data),
+            _ => None,
+        }
+    }
+
+    pub fn default_subdir(self) -> Option<&'static str> {
+        match self {
+            Self::Bin => Some(DEFAULT_BIN_SUBDIR),
+            Self::Config => Some(DEFAULT_CONFIG_SUBDIR),
+            Self::Core => Some(DEFAULT_CORE_SUBDIR),
+            Self::Data => Some(DEFAULT_DATA_SUBDIR),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StorageLayoutConfig {
+    pub bin_dir: Option<String>,
+    pub config_dir: Option<String>,
+    pub core_dir: Option<String>,
+    pub data_dir: Option<String>,
+}
+
+impl StorageLayoutConfig {
+    pub fn value(&self, field: StorageField) -> Option<&str> {
+        match field {
+            StorageField::Bin => self.bin_dir.as_deref(),
+            StorageField::Config => self.config_dir.as_deref(),
+            StorageField::Core => self.core_dir.as_deref(),
+            StorageField::Data => self.data_dir.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, field: StorageField, value: Option<String>) {
+        match field {
+            StorageField::Bin => self.bin_dir = value,
+            StorageField::Config => self.config_dir = value,
+            StorageField::Core => self.core_dir = value,
+            StorageField::Data => self.data_dir = value,
+        }
+    }
+
+    fn normalized(mut self) -> Self {
+        for field in StorageField::ALL {
+            let default = field.default_subdir().unwrap_or("");
+            let value = self
+                .value(field)
+                .map(|raw| normalize_relative_value(raw, default))
+                .filter(|value| !value.is_empty() && value != default);
+            self.set(field, value.map(|value| value.to_string()));
+        }
+        self
+    }
+
+    fn is_default(&self) -> bool {
+        self.bin_dir.is_none()
+            && self.config_dir.is_none()
+            && self.core_dir.is_none()
+            && self.data_dir.is_none()
+    }
+}
+
+fn normalize_relative_value(raw: &str, default: &str) -> String {
+    let value = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if value.is_empty() {
+        return default.to_string();
+    }
+    let mut normalized = value.trim_end_matches(['/', '\\']);
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
+    if normalized.is_empty() {
+        default.to_string()
+    } else {
+        normalized.to_string()
+    }
+}
+
+pub fn normalize_storage_dir(raw: &str) -> String {
+    let value = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    let expanded = normalize_core_dir(value);
+    let mut normalized = expanded.as_str();
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest;
+    }
+    normalized.trim_end_matches(['/', '\\']).to_string()
+}
+
+pub fn normalize_storage_subdir(field: StorageField, raw: &str) -> AppResult<String> {
+    let value = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    if value.is_empty() {
+        return Err(AppError::bad_request(format!(
+            "{}不能为空",
+            field.label()
+        )));
+    }
+    if value.contains('\n') || value.contains('\r') {
+        return Err(AppError::bad_request(format!(
+            "{}不能包含换行符",
+            field.label()
+        )));
+    }
+    let default = field.default_subdir().unwrap_or("");
+    let path = Path::new(value);
+    if path.is_absolute() {
+        let normalized = normalize_storage_dir(value);
+        if normalized.is_empty() {
+            return Err(AppError::bad_request(format!(
+                "{}不能为空",
+                field.label()
+            )));
+        }
+        let root = layout_root();
+        let resolved = simplify_path(PathBuf::from(&normalized));
+        if resolved == root {
+            return Err(AppError::bad_request(format!(
+                "{}不能与可执行文件目录相同",
+                field.label()
+            )));
+        }
+        if let Ok(relative) = resolved.strip_prefix(&root) {
+            let text = relative.to_string_lossy().trim_matches(['/', '\\']).to_string();
+            if !text.is_empty() {
+                return Ok(normalize_relative_value(&text, default));
+            }
+        }
+        return Ok(normalized);
+    }
+    if value.starts_with('~') || value == "." || value == "./" {
+        return Err(AppError::bad_request(format!(
+            "{}必须是相对可执行文件目录的路径",
+            field.label()
+        )));
+    }
+    let path = Path::new(value);
+    if path.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(AppError::bad_request(format!(
+            "{}必须是相对可执行文件目录的路径",
+            field.label()
+        )));
+    }
+    let normalized = normalize_relative_value(value, default);
+    if normalized.is_empty() {
+        return Err(AppError::bad_request(format!(
+            "{}不能为空",
+            field.label()
+        )));
+    }
+    Ok(normalized)
+}
+
+pub fn storage_layout_config_path() -> PathBuf {
+    storage_base_dir().join(STORAGE_CONFIG_FILE)
+}
+
+pub fn read_storage_layout_config() -> StorageLayoutConfig {
+    let Ok(raw) = fs::read_to_string(storage_layout_config_path()) else {
+        return StorageLayoutConfig::default();
+    };
+    serde_json::from_str::<StorageLayoutConfig>(&raw)
+        .map(StorageLayoutConfig::normalized)
+        .unwrap_or_default()
+}
+
+pub fn save_storage_layout_config(config: &StorageLayoutConfig) -> AppResult<()> {
+    let config = config.clone().normalized();
+    let path = storage_layout_config_path();
+    if config.is_default() {
+        match fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut body = serde_json::to_string_pretty(&config)
+        .map_err(|error| AppError::internal(format!("序列化存储配置失败：{error}")))?;
+    body.push('\n');
+    crate::store::atomic_write_text(&path, &body, false)
+}
+
+pub fn storage_config_value(field: StorageField) -> String {
+    let config = read_storage_layout_config();
+    let value = config.value(field);
+    match field {
+        StorageField::Core => {
+            if let Some(raw) = value {
+                normalize_relative_value(raw, DEFAULT_CORE_SUBDIR)
+            } else if let Some(raw) = core_dir_override().or_else(|| env_value(CORE_DIR_KEY)) {
+                let normalized = normalize_core_dir(&raw);
+                if normalized.is_empty() {
+                    DEFAULT_CORE_SUBDIR.to_string()
+                } else {
+                    normalized
+                }
+            } else {
+                DEFAULT_CORE_SUBDIR.to_string()
+            }
+        }
+        StorageField::Data => {
+            if let Some(raw) = value {
+                normalize_relative_value(raw, DEFAULT_DATA_SUBDIR)
+            } else if let Some(raw) = env_value("RELAYSCOPE_DATA_DIR") {
+                simplify_path(PathBuf::from(raw)).display().to_string()
+            } else {
+                DEFAULT_DATA_SUBDIR.to_string()
+            }
+        }
+        _ => {
+            let default = field.default_subdir().unwrap_or("");
+            normalize_relative_value(value.unwrap_or(default), default)
+        }
+    }
+}
+
+pub fn clear_config_env_key(key: &str) {
+    let file = config_file();
+    let Ok(existing) = fs::read_to_string(&file) else {
+        return;
+    };
+    let mut lines = Vec::new();
+    let mut changed = false;
+    for line in existing.lines() {
+        let is_key = line
+            .split_once('=')
+            .map(|(name, _)| name.trim() == key)
+            .unwrap_or(false);
+        if is_key {
+            let blank = format!("{key}=");
+            if line.trim() != blank.as_str() {
+                changed = true;
+            }
+            lines.push(blank);
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if changed {
+        let mut body = lines.join("\n");
+        body.push('\n');
+        let _ = crate::store::atomic_write_text(&file, &body, true);
+    }
+}
+
+pub fn clear_legacy_core_dir_override() {
+    std::env::remove_var(CORE_DIR_KEY);
+    let slot = CORE_DIR_OVERRIDE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(DEFAULT_CORE_SUBDIR.to_string());
+    }
+    clear_config_env_key(CORE_DIR_KEY);
+}
+
+pub fn clear_legacy_data_dir_override() {
+    std::env::remove_var("RELAYSCOPE_DATA_DIR");
+    clear_config_env_key("RELAYSCOPE_DATA_DIR");
+}
+
+fn resolve_child_path(root: &Path, raw: &str) -> PathBuf {
+    let path = PathBuf::from(raw);
+    if path.is_absolute() {
+        simplify_path(path)
+    } else {
+        root.join(path)
+    }
+}
+
+pub fn storage_base_dir() -> PathBuf {
+    exe_dir().unwrap_or_else(project_root)
+}
+
+pub fn storage_pointer_path() -> PathBuf {
+    storage_layout_config_path()
+}
+
 pub fn resolve_data_directory(
     exe_dir: Option<&Path>,
     _manifest: &Path,
@@ -202,30 +532,64 @@ pub fn resolve_data_directory(
         return dir;
     }
     match exe_dir {
-        Some(dir) => dir.join("data"),
+        Some(dir) => dir.join(DEFAULT_DATA_SUBDIR),
         None => platform,
     }
 }
 
 pub fn data_directory() -> PathBuf {
-    resolve_data_directory(
-        exe_dir().as_deref(),
-        &manifest_dir(),
-        env_value("RELAYSCOPE_DATA_DIR").map(|value| simplify_path(PathBuf::from(value))),
-        platform_data_directory(),
-    )
+    let config = read_storage_layout_config();
+    if let Some(raw) = config.data_dir.as_deref() {
+        return resolve_child_path(&layout_root(), &normalize_relative_value(raw, DEFAULT_DATA_SUBDIR));
+    }
+    if let Some(explicit) = env_value("RELAYSCOPE_DATA_DIR") {
+        return simplify_path(PathBuf::from(explicit));
+    }
+    match exe_dir() {
+        Some(_) => layout_root().join(DEFAULT_DATA_SUBDIR),
+        None => platform_data_directory(),
+    }
 }
 
 pub fn layout_root() -> PathBuf {
-    exe_dir().unwrap_or_else(project_root)
+    storage_base_dir()
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageInfo {
+    pub bin_dir: String,
+    pub config_dir: String,
+    pub core_dir: String,
+    pub data_dir: String,
+}
+
+pub fn storage_display_value(field: StorageField) -> String {
+    match field {
+        StorageField::Bin => bin_dir(),
+        StorageField::Config => config_dir(),
+        StorageField::Core => core_dir(),
+        StorageField::Data => data_directory(),
+    }
+    .display()
+    .to_string()
+}
+
+pub fn storage_info() -> StorageInfo {
+    StorageInfo {
+        bin_dir: storage_display_value(StorageField::Bin),
+        config_dir: storage_display_value(StorageField::Config),
+        core_dir: storage_display_value(StorageField::Core),
+        data_dir: storage_display_value(StorageField::Data),
+    }
 }
 
 pub fn bin_dir() -> PathBuf {
-    layout_root().join("bin")
+    resolve_child_path(&layout_root(), &storage_config_value(StorageField::Bin))
 }
 
 pub fn default_core_dir() -> PathBuf {
-    layout_root().join("core")
+    core_dir()
 }
 
 pub fn resolve_core_dir(root: &Path, raw: Option<&str>) -> PathBuf {
@@ -412,10 +776,14 @@ pub fn env_file_paths() -> Vec<PathBuf> {
 }
 
 pub fn core_dir_raw() -> String {
+    let config = read_storage_layout_config();
+    if let Some(raw) = config.core_dir.as_deref() {
+        return normalize_relative_value(raw, DEFAULT_CORE_SUBDIR);
+    }
     core_dir_override()
         .or_else(|| env_value(CORE_DIR_KEY))
         .map(|value| normalize_core_dir(&value))
-        .unwrap_or_else(|| "core".to_string())
+        .unwrap_or_else(|| DEFAULT_CORE_SUBDIR.to_string())
 }
 
 pub fn effective_core_dir_env() -> String {
@@ -465,57 +833,17 @@ fn home_directory() -> Option<PathBuf> {
 }
 
 pub fn save_core_dir(raw: &str) -> AppResult<()> {
-    if raw.contains('\n') || raw.contains('\r') {
-        return Err(AppError::bad_request("核心目录不能包含换行符".to_string()));
-    }
-    let normalized = normalize_core_dir(raw);
-    let value = normalized.as_str();
-    let value = if value.is_empty() { "core" } else { value };
-    let encoded = quote_env_value(value);
-    let file = config_file();
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
-        restrict_dir(parent);
-    }
-    let (existing, existed) = match fs::read_to_string(&file) {
-        Ok(content) => (content, true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
-        Err(error) => return Err(error.into()),
-    };
-    let mut lines: Vec<String> = Vec::new();
-    let mut replaced = false;
-    for line in existing.lines() {
-        let is_key = line
-            .split_once('=')
-            .map(|(key, _)| key.trim() == CORE_DIR_KEY)
-            .unwrap_or(false);
-        if is_key {
-            lines.push(format!("{CORE_DIR_KEY}={encoded}"));
-            replaced = true;
-        } else if !line.is_empty() {
-            lines.push(line.to_string());
-        }
-    }
-    if !replaced {
-        lines.push(format!("{CORE_DIR_KEY}={encoded}"));
-    }
-    let mut body = lines.join("\n");
-    body.push('\n');
-    if existed {
-        if !crate::store::replace_text_file_if_matches(&file, &existing, &body) {
-            return Err(AppError::conflict(
-                "环境配置文件已被其他进程修改，请重试".to_string(),
-            ));
-        }
-    } else {
-        crate::store::atomic_write_text(&file, &body, true)?;
-    }
-    set_core_dir_override(value);
+    let value = normalize_storage_subdir(StorageField::Core, raw)?;
+    let mut config = read_storage_layout_config();
+    let stored = (value != DEFAULT_CORE_SUBDIR).then(|| value.clone());
+    config.set(StorageField::Core, stored);
+    save_storage_layout_config(&config)?;
+    set_core_dir_override(&value);
     Ok(())
 }
 
 pub fn config_dir() -> PathBuf {
-    layout_root().join("config")
+    resolve_child_path(&layout_root(), &storage_config_value(StorageField::Config))
 }
 
 pub fn config_file() -> PathBuf {
@@ -570,8 +898,12 @@ pub fn daemon_lock_path() -> PathBuf {
     runtime_dir().join("daemon.lock")
 }
 
+pub fn log_dir() -> PathBuf {
+    data_directory().join("logs")
+}
+
 pub fn daemon_log_path() -> PathBuf {
-    data_directory().join("logs").join("daemon.log")
+    log_dir().join("daemon.log")
 }
 
 pub fn default_web_port() -> u16 {
@@ -591,7 +923,7 @@ pub fn web_stop_request_path() -> PathBuf {
 }
 
 pub fn web_log_path() -> PathBuf {
-    data_directory().join("logs").join("web.log")
+    log_dir().join("web.log")
 }
 
 pub fn stop_request_path() -> PathBuf {

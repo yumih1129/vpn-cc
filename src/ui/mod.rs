@@ -167,25 +167,70 @@ async fn pump_install<R>(
     }
 }
 
-static ACTIVE_INSTALL_PID: AtomicU32 = AtomicU32::new(0);
-static INSTALL_CANCELLED: AtomicBool = AtomicBool::new(false);
-static INSTALL_EXITED: AtomicBool = AtomicBool::new(false);
-static INSTALL_PROCESS_START: Mutex<Option<String>> = Mutex::new(None);
+#[derive(Default)]
+struct InstallControl {
+    pid: AtomicU32,
+    process_start: Mutex<Option<String>>,
+    cancelled: AtomicBool,
+    exited: AtomicBool,
+}
+
+static INSTALL_CONTROLS: Mutex<Vec<(InstallTarget, Arc<InstallControl>)>> =
+    Mutex::new(Vec::new());
 
 fn terminate_pid(pid: u32, expected_start: Option<&str>) {
     crate::service::terminate_download_tree_verified(pid, expected_start);
 }
 
-pub fn cancel_active_install() -> bool {
-    if INSTALL_EXITED.load(Ordering::SeqCst) {
+fn register_install_control(
+    target: InstallTarget,
+    control: Arc<InstallControl>,
+) -> Result<(), Arc<InstallControl>> {
+    let mut controls = INSTALL_CONTROLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, existing)) = controls.iter().find(|(item, _)| *item == target) {
+        if !existing.exited.load(Ordering::SeqCst) {
+            return Err(control);
+        }
+    }
+    controls.retain(|(item, _)| *item != target);
+    controls.push((target, control));
+    Ok(())
+}
+
+fn unregister_install_control(target: InstallTarget, control: &Arc<InstallControl>) {
+    let mut controls = INSTALL_CONTROLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    controls.retain(|(item, existing)| {
+        *item != target || !Arc::ptr_eq(existing, control)
+    });
+}
+
+pub fn cancel_install(target: InstallTarget) -> bool {
+    let control = {
+        let controls = INSTALL_CONTROLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        controls
+            .iter()
+            .find(|(item, _)| *item == target)
+            .map(|(_, control)| control.clone())
+    };
+    let Some(control) = control else {
+        return false;
+    };
+    if control.exited.load(Ordering::SeqCst) {
         return false;
     }
-    let pid = ACTIVE_INSTALL_PID.swap(0, Ordering::SeqCst);
+    let pid = control.pid.swap(0, Ordering::SeqCst);
     if pid == 0 {
         return false;
     }
-    INSTALL_CANCELLED.store(true, Ordering::SeqCst);
-    let expected_start = INSTALL_PROCESS_START
+    control.cancelled.store(true, Ordering::SeqCst);
+    let expected_start = control
+        .process_start
         .lock()
         .ok()
         .and_then(|start| start.clone());
@@ -193,11 +238,23 @@ pub fn cancel_active_install() -> bool {
     true
 }
 
+fn cancel_all_installs() {
+    let targets: Vec<InstallTarget> = INSTALL_CONTROLS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .map(|(target, _)| *target)
+        .collect();
+    for target in targets {
+        cancel_install(target);
+    }
+}
+
 fn acquire_install_guard(
     target: InstallTarget,
 ) -> Result<Option<crate::install::InstallLock>, String> {
     match target {
-        InstallTarget::Core(_) => crate::install::acquire_core_install_lock()
+        InstallTarget::Core(kind) => crate::install::acquire_core_install_lock(kind)
             .map(Some)
             .map_err(|error| install_lock_error_message(&error)),
         InstallTarget::Geo => Ok(None),
@@ -220,12 +277,28 @@ fn spawn_install(
     sender: &mpsc::UnboundedSender<UiEvent>,
 ) {
     let sender = sender.clone();
+    let control = Arc::new(InstallControl::default());
+    if register_install_control(target, control.clone()).is_err() {
+        let result = BackgroundResult {
+            level: ToastLevel::Error,
+            message: format!("{} 已有下载任务进行中", target.label()),
+            refresh: true,
+            settings_saved: false,
+            install_failed: Some((target, "已有下载任务进行中".to_string())),
+            core_version: None,
+            platform_info: None,
+            mirror_probe: None,
+            install_done: Some(target),
+            update_versions: None,
+            rules_saved: false,
+        };
+        let _ = sender.send(UiEvent::InstallDone(generation, result));
+        return;
+    }
     tokio::spawn(async move {
         let outcome: Result<(), String> = async {
             let exe =
                 std::env::current_exe().map_err(|error| format!("无法定位运行文件：{error}"))?;
-            INSTALL_CANCELLED.store(false, Ordering::SeqCst);
-            INSTALL_EXITED.store(false, Ordering::SeqCst);
             let install_lock = acquire_install_guard(target)?;
             let mut command = tokio::process::Command::new(exe);
             command
@@ -249,7 +322,7 @@ fn spawn_install(
                 .map_err(|error| format!("无法启动下载进程：{error}"))?;
             let pid = child.id().unwrap_or(0);
             let process_start = crate::daemon::process_start_key(pid);
-            if let Ok(mut slot) = INSTALL_PROCESS_START.lock() {
+            if let Ok(mut slot) = control.process_start.lock() {
                 *slot = process_start.clone();
             }
             #[cfg(windows)]
@@ -261,8 +334,8 @@ fn spawn_install(
             }
             #[cfg(windows)]
             let _download_job = download_job;
-            ACTIVE_INSTALL_PID.store(pid, Ordering::SeqCst);
-            if INSTALL_CANCELLED.load(Ordering::SeqCst) {
+            control.pid.store(pid, Ordering::SeqCst);
+            if control.cancelled.load(Ordering::SeqCst) {
                 crate::service::terminate_download_tree_verified(pid, process_start.as_deref());
             }
             let stdout = child.stdout.take();
@@ -290,10 +363,10 @@ fn spawn_install(
             let status = match child.wait().await {
                 Ok(status) => status,
                 Err(error) => {
-                    INSTALL_EXITED.store(true, Ordering::SeqCst);
+                    control.exited.store(true, Ordering::SeqCst);
                     crate::service::terminate_download_tree_verified(pid, process_start.as_deref());
                     if pid != 0 {
-                        let _ = ACTIVE_INSTALL_PID.compare_exchange(
+                        let _ = control.pid.compare_exchange(
                             pid,
                             0,
                             Ordering::SeqCst,
@@ -303,10 +376,10 @@ fn spawn_install(
                     return Err(format!("等待下载进程失败：{error}"));
                 }
             };
-            INSTALL_EXITED.store(true, Ordering::SeqCst);
+            control.exited.store(true, Ordering::SeqCst);
             if pid != 0 {
                 let _ =
-                    ACTIVE_INSTALL_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+                    control.pid.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
             }
             #[cfg(windows)]
             drop(_download_job);
@@ -323,7 +396,7 @@ fn spawn_install(
             }
             install_outcome(
                 status.success(),
-                INSTALL_CANCELLED.swap(false, Ordering::SeqCst),
+                control.cancelled.load(Ordering::SeqCst),
                 last_line
                     .lock()
                     .map(|slot| slot.clone())
@@ -332,6 +405,7 @@ fn spawn_install(
             )
         }
         .await;
+        unregister_install_control(target, &control);
         let (level, message, install_failed) = match outcome {
             Ok(()) => (
                 ToastLevel::Success,
@@ -363,7 +437,7 @@ fn spawn_install(
                 core_version: None,
                 platform_info: None,
                 mirror_probe: None,
-                install_done: true,
+                install_done: Some(target),
                 update_versions: None,
                 rules_saved: false,
             },
@@ -417,7 +491,7 @@ fn control_result(
         core_version: None,
         platform_info: None,
         mirror_probe: None,
-        install_done: false,
+        install_done: None,
         install_failed: None,
         update_versions: None,
         rules_saved: false,
@@ -696,9 +770,10 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 app.begin_lan();
                 spawn_lan_detect(port, program, &sender);
             }
-            if let Some(target) = app.install_request.take() {
+            while let Some(target) = app.install_requests.pop() {
                 if let Some(reason) = app.install_blocked_reason(target) {
-                    app.install_task = None;
+                    app.install_tasks
+                        .retain(|task| task.target != target);
                     app.push_toast(ToastLevel::Error, reason);
                 } else {
                     let (mirror_env, mirror_mode) = {
@@ -711,7 +786,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                     };
                     spawn_install(
                         target,
-                        app.bump_install_generation(),
+                        app.install_generation(),
                         mirror_env,
                         mirror_mode,
                         &sender,
@@ -904,7 +979,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         }
     }
     .await;
-    cancel_active_install();
+    cancel_all_installs();
     drop(cursor_guard);
     ratatui::restore();
     let _action_guard = app.action_lock.clone().try_lock_owned().ok();

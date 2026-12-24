@@ -48,8 +48,11 @@ fn absolute_path(path: std::path::PathBuf) -> std::path::PathBuf {
 }
 
 fn main() {
-    load_env_files();
     let mut cli = Cli::parse();
+    if !matches!(cli.command.as_ref(), Some(cli::Command::Storage { .. })) {
+        vpn_cc::storage::auto_migrate_legacy();
+    }
+    load_env_files();
     if let Some(path) = cli.core_path.take() {
         let path = absolute_path(path);
         std::env::set_var("MIHOMO_PATH", &path);

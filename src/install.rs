@@ -883,8 +883,12 @@ pub fn install_lock_held_by_parent() -> bool {
     std::env::var(INSTALL_LOCK_HELD_ENV).as_deref() == Ok("1")
 }
 
-pub fn core_install_lock_path() -> PathBuf {
-    paths::runtime_dir().join("install.lock")
+pub struct CoreInstallLocks {
+    _locks: Vec<InstallLock>,
+}
+
+pub fn core_install_lock_path(kind: CoreKind) -> PathBuf {
+    paths::runtime_dir().join(format!("install-{}.lock", kind.label()))
 }
 
 fn parse_install_lock_holder(raw: &str) -> InstallLockHolder {
@@ -936,8 +940,16 @@ fn install_lock_holder_active(holder: &InstallLockHolder, age: Duration) -> bool
     }
 }
 
-pub fn acquire_core_install_lock() -> AppResult<InstallLock> {
-    acquire_install_lock_at(&core_install_lock_path())
+pub fn acquire_core_install_lock(kind: CoreKind) -> AppResult<InstallLock> {
+    acquire_install_lock_at(&core_install_lock_path(kind))
+}
+
+pub fn acquire_all_core_install_locks() -> AppResult<CoreInstallLocks> {
+    let mut locks = Vec::with_capacity(CoreKind::ALL.len());
+    for kind in CoreKind::ALL {
+        locks.push(acquire_core_install_lock(kind)?);
+    }
+    Ok(CoreInstallLocks { _locks: locks })
 }
 
 fn acquire_install_lock_at(path: &Path) -> AppResult<InstallLock> {
@@ -997,9 +1009,9 @@ fn parent_lock_owner_from_env() -> AppResult<InstallLockOwner> {
     Ok(InstallLockOwner { pid, process_start })
 }
 
-pub fn adopt_core_install_lock_from_parent() -> AppResult<InstallLock> {
+pub fn adopt_core_install_lock_from_parent(kind: CoreKind) -> AppResult<InstallLock> {
     let parent = parent_lock_owner_from_env()?;
-    adopt_install_lock_at(&core_install_lock_path(), &parent)
+    adopt_install_lock_at(&core_install_lock_path(kind), &parent)
 }
 
 fn adopt_install_lock_at(path: &Path, parent: &InstallLockOwner) -> AppResult<InstallLock> {
@@ -1031,15 +1043,17 @@ fn adopt_install_lock_at(path: &Path, parent: &InstallLockOwner) -> AppResult<In
 }
 
 pub fn core_install_in_progress() -> bool {
-    let path = core_install_lock_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return false;
-    };
-    install_lock_holder_active(&parse_install_lock_holder(&raw), install_lock_age(&path))
+    CoreKind::ALL.into_iter().any(|kind| {
+        let path = core_install_lock_path(kind);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return false;
+        };
+        install_lock_holder_active(&parse_install_lock_holder(&raw), install_lock_age(&path))
+    })
 }
 
 pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
-    let _lock = acquire_core_install_lock()?;
+    let _lock = acquire_core_install_lock(kind)?;
     install_core_locked(kind, force).await
 }
 

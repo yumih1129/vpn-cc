@@ -1,4 +1,4 @@
-import type { DashboardSnapshot, MirrorProbe } from './types'
+import type { DashboardSnapshot, MirrorProbe, StorageInfo } from './types'
 
 const TOKEN_KEY = 'vpn-cc-token'
 const API_BASE = '/api/v1'
@@ -112,9 +112,21 @@ export const api = {
   saveRules: (rules: string[]) => put('/rules', { rules }),
   resetRules: () => post('/rules/reset'),
   patchConfig: (patch: Record<string, unknown>) => put('/config', patch),
+  setStorageField: (field: string, value: string) =>
+    put<{ ok: boolean; fieldLabel: string; storage: StorageInfo; message?: string }>(
+      '/storage',
+      { field, value },
+    ),
   useCore: (kind: string) => post('/cores/use', { kind }),
   installCore: (target: string, force = false) =>
     post<{ ok: boolean; job: any }>('/cores/install', { target, force }),
+  installCores: (targets: Array<{ target: string; force: boolean }>) =>
+    post<{
+      ok: boolean
+      jobs: any[]
+      failed: Array<{ target: string; code: number; message: string }>
+      message?: string
+    }>('/cores/install-batch', { targets }, { allowOkFalse: true }),
   installGeo: (force = false) =>
     post<{ ok: boolean; job: any }>('/geo/install', { force }),
   checkUpdates: () =>

@@ -19,19 +19,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let (lan_share, port) = lan_config(app);
     let entries = lan_entries(app, lan_share, port);
     let lan_want = 5 + entries.len().max(1) as u16;
-    let lan_room = area.height.saturating_sub(11 + 3 + 5);
+    let storage_compact = area.height < 38;
+    let storage_height = if storage_compact { 3 } else { 4 };
+    let base_height = 11 + storage_height;
+    let lan_room = area.height.saturating_sub(base_height + 3 + 5);
     let lan_height = if lan_room >= 3 {
         lan_want.min(lan_room)
     } else {
         0
     };
     let cdn_want = 6 + app.mirrors().len() as u16;
-    let avail = area.height.saturating_sub(11 + lan_height + 5);
+    let avail = area.height.saturating_sub(base_height + lan_height + 5);
     let cdn_height = cdn_want.min(avail).max(3);
     let mut constraints = vec![
         Constraint::Length(4),
         Constraint::Length(3),
         Constraint::Length(4),
+        Constraint::Length(storage_height),
         Constraint::Length(cdn_height),
         Constraint::Min(5),
     ];
@@ -42,10 +46,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     info_block(frame, chunks[0], app);
     runtime_block(frame, chunks[1], app);
     platform_block(frame, chunks[2], app);
-    cdn_block(frame, chunks[3], app);
-    core_list_block(frame, chunks[4], app);
-    if lan_height > 0 && chunks.len() > 5 {
-        lan_block(frame, chunks[5], app);
+    storage_block(frame, chunks[3], app, storage_compact);
+    cdn_block(frame, chunks[4], app);
+    core_list_block(frame, chunks[5], app);
+    if lan_height > 0 && chunks.len() > 6 {
+        lan_block(frame, chunks[6], app);
     }
 }
 
@@ -393,6 +398,109 @@ fn platform_block(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
+fn storage_block(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
+    let theme = app.theme;
+    let focused = app.core_focus == CoreField::Storage;
+    let block = Block::bordered()
+        .title(" 存储位置 ")
+        .border_style(block_style(focused, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let padded = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+        ..inner
+    };
+    if padded.width == 0 {
+        return;
+    }
+    let fields = crate::paths::StorageField::ALL;
+    let selected = app.storage_selected.min(fields.len() - 1);
+    let values: Vec<String> = fields
+        .iter()
+        .map(|field| crate::paths::storage_display_value(*field))
+        .collect();
+    let pairs: Vec<[usize; 2]> = if compact {
+        let base = (selected / 2) * 2;
+        vec![[base, (base + 1).min(fields.len() - 1)]]
+    } else {
+        vec![[0, 1], [2, 3]]
+    };
+    let row_heights: Vec<Constraint> = pairs
+        .iter()
+        .map(|_| Constraint::Length(1))
+        .collect();
+    let rows = Layout::vertical(row_heights).split(padded);
+    let selected_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let glyph = cursor::glyph(app.cursor_glyph_fallback);
+    for (index, pair) in pairs.iter().enumerate() {
+        let Some(row) = rows.get(index) else {
+            continue;
+        };
+        let cells = Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .spacing(1)
+            .split(*row);
+        for (column, field_index) in pair.iter().enumerate() {
+            let Some(cell) = cells.get(column) else {
+                continue;
+            };
+            let field = fields[*field_index];
+            let item_selected = focused && selected == *field_index;
+            let editing = item_selected && app.storage_editing;
+            let label = format!("{}：", field.label());
+            let value_width = (cell.width as usize)
+                .saturating_sub(1 + display_width(&label));
+            let mut cursor_offset = None;
+            let (value_text, value_style) = if editing {
+                let tail = tail_fit(&app.storage_input, value_width.saturating_sub(1));
+                cursor_offset = Some(1 + display_width(&label) + display_width(&tail));
+                (
+                    format!("{tail}{glyph}"),
+                    Style::default().fg(theme.accent),
+                )
+            } else {
+                (
+                    truncate_width(&values[*field_index], value_width),
+                    Style::default().fg(theme.fg),
+                )
+            };
+            let caret = if item_selected { "›" } else { " " };
+            let label_style = if item_selected {
+                selected_style
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        caret,
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(label, label_style),
+                    Span::styled(value_text, value_style),
+                ])),
+                *cell,
+            );
+            if let Some(offset) = cursor_offset {
+                if !app.cursor_glyph_fallback && cell.width > 0 {
+                    let limit = cell.width.saturating_sub(1) as usize;
+                    let cursor_x = cell.x + offset.min(limit) as u16;
+                    frame.set_cursor_position(Position::new(cursor_x, cell.y));
+                }
+            }
+        }
+    }
+}
+
 fn mode_line(app: &App, selected: bool, width: usize) -> Vec<Span<'static>> {
     let theme = app.theme;
     let mode = app.mirror_mode();
@@ -654,9 +762,9 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
         let status = app.target_status(*target);
         let installed = status.is_ready();
         let installing = app
-            .install_task
-            .as_ref()
-            .filter(|task| task.target == *target);
+            .install_tasks
+            .iter()
+            .find(|task| task.target == *target);
         let tail_text = match target {
             InstallTarget::Core(kind) => {
                 display_path(&app.core.core_file_target(*kind))
@@ -665,8 +773,8 @@ fn core_list_block(frame: &mut Frame, area: Rect, app: &App) {
         };
         let failed_reason = app
             .install_failed
-            .as_ref()
-            .filter(|(failed_target, _)| failed_target == target)
+            .iter()
+            .find(|(failed_target, _)| failed_target == target)
             .map(|(_, reason)| reason.clone());
         let mut tail_is_error = false;
         let tail_text = if installing.is_some() {

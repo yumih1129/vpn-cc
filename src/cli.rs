@@ -109,6 +109,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: CoreCommand,
     },
+    /// 存储位置管理
+    Storage {
+        #[command(subcommand)]
+        cmd: StorageCommand,
+    },
     /// 命令行入口（把 vpn-cc 注册到系统 PATH）
     #[command(name = "cli")]
     Cli {
@@ -243,11 +248,39 @@ pub enum CoreCommand {
         /// 核心类型
         kind: String,
     },
-    /// 查看或设置核心目录（相对运行文件目录或绝对路径）
+    /// 查看或设置核心目录（相对可执行文件目录或绝对路径）
     Dir {
         /// 目录；省略时为查看
         value: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StorageCommand {
+    /// 查看程序目录 / 配置目录 / 核心目录 / 数据目录配置
+    Show,
+    /// 修改程序目录（bin）并迁移现有文件（支持相对路径和绝对路径）
+    Set {
+        /// 程序目录；相对路径基于可执行文件目录
+        path: String,
+    },
+    /// 修改目录路径并迁移现有文件
+    SetField {
+        /// 字段：bin（程序目录） / config（配置目录） / core（核心目录） / data（数据目录）
+        field: String,
+        /// 相对可执行文件目录的路径或绝对路径
+        path: String,
+    },
+    /// 将旧版 vpn-cc-data 目录迁移到当前目录配置
+    Migrate {
+        /// 只显示迁移计划，不实际移动
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// 初始化或修复目录结构
+    Repair,
+    /// 打开可执行文件所在目录
+    Open,
 }
 
 #[derive(Subcommand, Debug)]
@@ -279,6 +312,152 @@ fn print_json(value: &Value) {
     match serde_json::to_string_pretty(value) {
         Ok(text) => println!("{text}"),
         Err(_) => println!("{{}}"),
+    }
+}
+
+fn storage_command(cmd: &StorageCommand, json: bool) -> AppResult<()> {
+    match cmd {
+        StorageCommand::Show => {
+            let info = paths::storage_info();
+            if json {
+                print_json(&json!({
+                    "ok": true,
+                    "binDir": info.bin_dir,
+                    "configDir": info.config_dir,
+                    "coreDir": info.core_dir,
+                    "dataDir": info.data_dir,
+                }));
+            } else {
+                println!("程序目录：{}", info.bin_dir);
+                println!("配置目录：{}", info.config_dir);
+                println!("核心目录：{}", info.core_dir);
+                println!("数据目录：{}", info.data_dir);
+            }
+            Ok(())
+        }
+        StorageCommand::Set { path } => {
+            let outcome = crate::storage::set_storage_dir(path)?;
+            if json {
+                print_json(&json!({
+                    "ok": true,
+                    "field": outcome.field,
+                    "fieldLabel": outcome.field_label,
+                    "config": outcome.config,
+                    "from": outcome.from,
+                    "to": outcome.to,
+                    "moved": outcome.moved,
+                    "restartRequired": outcome.restart_required,
+                }));
+            } else {
+                if outcome.moved {
+                    println!("已迁移{}：{} → {}", outcome.field_label, outcome.from, outcome.to);
+                } else {
+                    println!("{}未变化：{}", outcome.field_label, outcome.to);
+                }
+                println!("{}：{}", outcome.field_label, outcome.config);
+                if outcome.restart_required {
+                    println!("提示：路径已变化，若存在运行中的进程请重启 vpn-cc 后生效");
+                }
+            }
+            Ok(())
+        }
+        StorageCommand::SetField { field, path } => {
+            let parsed = paths::StorageField::parse(field).ok_or_else(|| {
+                AppError::bad_request(
+                    "字段仅支持：bin（程序目录） / config（配置目录） / core（核心目录） / data（数据目录）",
+                )
+            })?;
+            let outcome = crate::storage::set_storage_field(parsed, path, true)?;
+            if json {
+                print_json(&json!({
+                    "ok": true,
+                    "field": outcome.field,
+                    "fieldLabel": outcome.field_label,
+                    "config": outcome.config,
+                    "from": outcome.from,
+                    "to": outcome.to,
+                    "moved": outcome.moved,
+                    "restartRequired": outcome.restart_required,
+                }));
+            } else {
+                if outcome.moved {
+                    println!(
+                        "已迁移{}：{} → {}",
+                        outcome.field_label, outcome.from, outcome.to
+                    );
+                } else {
+                    println!("{}未变化：{}", outcome.field_label, outcome.to);
+                }
+                println!("{}：{}", outcome.field_label, outcome.config);
+                if outcome.restart_required {
+                    println!("提示：路径已变化，若存在运行中的进程请重启 vpn-cc 后生效");
+                }
+            }
+            Ok(())
+        }
+        StorageCommand::Migrate { dry_run } => {
+            let report = crate::storage::migrate_legacy(*dry_run)?;
+            if json {
+                print_json(&json!({
+                    "ok": true,
+                    "dryRun": report.dry_run,
+                    "moved": &report.moved,
+                    "skipped": &report.skipped,
+                    "conflicts": &report.conflicts,
+                }));
+            } else {
+                if report.dry_run {
+                    println!("迁移计划（未执行）：");
+                }
+                if report.moved.is_empty() {
+                    println!("没有需要迁移的旧目录");
+                } else {
+                    for item in &report.moved {
+                        println!("{}：{}", if report.dry_run { "将移动" } else { "已移动" }, item);
+                    }
+                }
+                if !report.conflicts.is_empty() {
+                    println!("存在冲突（已保留原文件）：{}", report.conflicts.join("、"));
+                }
+            }
+            if report.conflicts.is_empty() {
+                Ok(())
+            } else {
+                Err(AppError::conflict(format!(
+                    "部分旧目录存在冲突：{}",
+                    report.conflicts.join("、")
+                )))
+            }
+        }
+        StorageCommand::Repair => {
+            let report = crate::storage::repair_layout()?;
+            if json {
+                print_json(&json!({
+                    "ok": true,
+                    "initialized": report.initialized,
+                    "root": report.root.display().to_string(),
+                    "dataDir": report.data_dir.display().to_string(),
+                }));
+            } else {
+                if report.initialized {
+                    println!("目录结构已初始化：{}", report.root.display());
+                } else {
+                    println!("目录结构已就绪：{}", report.root.display());
+                }
+                println!("数据目录：{}", report.data_dir.display());
+            }
+            Ok(())
+        }
+        StorageCommand::Open => {
+            let dir = paths::layout_root();
+            crate::storage::open_storage_dir()?;
+            if json {
+                print_json(&json!({ "ok": true, "storageDir": dir.display().to_string() }));
+            } else {
+                println!("已打开可执行文件所在目录：{}", dir.display());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -541,7 +720,7 @@ async fn serve_daemon(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppRes
     daemon::write_info(&info_path, &base)?;
     let outcome = async {
         core.set_host_mode(crate::core::HOST_MODE_DAEMON);
-        let install_guard = acquire_core_install_guard("启动核心")?;
+        let install_guard = acquire_core_install_guard(core.core_kind(), "启动核心")?;
         core.start().await?;
         drop(install_guard);
         let started = daemon::DaemonInfo {
@@ -968,16 +1147,27 @@ fn daemon_extra_args(core_path: &Option<PathBuf>) -> Vec<String> {
     extra_args
 }
 
-fn command_install_lock(parent_held: bool) -> AppResult<crate::install::InstallLock> {
+fn command_install_lock(
+    parent_held: bool,
+    kind: CoreKind,
+) -> AppResult<crate::install::InstallLock> {
     if parent_held {
-        crate::install::adopt_core_install_lock_from_parent()
+        crate::install::adopt_core_install_lock_from_parent(kind)
     } else {
-        crate::install::acquire_core_install_lock()
+        crate::install::acquire_core_install_lock(kind)
     }
 }
 
-fn acquire_core_install_guard(action: &str) -> AppResult<crate::install::InstallLock> {
-    crate::install::acquire_core_install_lock()
+fn acquire_core_install_guard(
+    kind: CoreKind,
+    action: &str,
+) -> AppResult<crate::install::InstallLock> {
+    crate::install::acquire_core_install_lock(kind)
+        .map_err(|error| core_install_lock_error(action, error))
+}
+
+fn acquire_all_core_install_guard(action: &str) -> AppResult<crate::install::CoreInstallLocks> {
+    crate::install::acquire_all_core_install_locks()
         .map_err(|error| core_install_lock_error(action, error))
 }
 
@@ -1130,6 +1320,9 @@ fn geo_status_json(
 }
 
 pub async fn run(cli: Cli) -> AppResult<()> {
+    if let Some(Command::Storage { cmd }) = cli.command.as_ref() {
+        return storage_command(cmd, cli.json);
+    }
     let report = crate::bootstrap::ensure_initialized()?;
     if report.initialized {
         eprintln!(
@@ -1207,7 +1400,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 return start_background(&core, &store, &cli.core_path, json).await;
             }
             core.set_host_mode(crate::core::HOST_MODE_START);
-            let install_guard = acquire_core_install_guard("启动核心")?;
+            let install_guard = acquire_core_install_guard(core.core_kind(), "启动核心")?;
             core.start().await?;
             drop(install_guard);
             let status = core.status();
@@ -1371,6 +1564,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             .map(|node| node.name.clone()),
                     },
                     "dataDir": paths::data_directory().display().to_string(),
+                    "storage": paths::storage_info(),
                 }));
                 return Ok(());
             }
@@ -1392,6 +1586,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             };
             println!("运行方式：{run_mode_text}");
             println!("本地代理地址：{}", status.proxy_address);
+            println!("可执行目录：{}", paths::layout_root().display());
             println!("数据目录：{}", paths::data_directory().display());
             println!("核心类型：{}", kind.label());
             println!("核心目录：{}", paths::core_dir().display());
@@ -2005,12 +2200,26 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         ));
                     }
                 }
-                let _install_lock =
-                    command_install_lock(crate::install::install_lock_held_by_parent())?;
+                let parent_held = crate::install::install_lock_held_by_parent();
+                if parent_held && selected.len() > 1 {
+                    return Err(AppError::conflict(
+                        "由父进程启动核心安装时只能指定一个核心",
+                    ));
+                }
+                let results = futures_util::future::join_all(selected.iter().copied().map(|kind| async move {
+                    let install_lock = match command_install_lock(parent_held, kind) {
+                        Ok(lock) => lock,
+                        Err(error) => return (kind, Err(error)),
+                    };
+                    let result = crate::install::install_core_locked(kind, force).await;
+                    drop(install_lock);
+                    (kind, result)
+                }))
+                .await;
                 let mut failures = Vec::new();
                 let mut installed: Vec<Value> = Vec::new();
-                for kind in selected {
-                    match crate::install::install_core_locked(kind, force).await {
+                for (kind, result) in results {
+                    match result {
                         Ok(path) => installed.push(json!({
                             "kind": kind.label(),
                             "path": path.display().to_string(),
@@ -2101,7 +2310,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 if core.status().state != CoreState::Stopped {
                     return Err(AppError::conflict("请先停止核心，再切换核心类型"));
                 }
-                let _install_lock = acquire_core_install_guard("切换核心类型")?;
+                let _install_lock = acquire_all_core_install_guard("切换核心类型")?;
                 {
                     let mut store = lock_store(&store);
                     store.set_core_kind(parsed)?;
@@ -2150,8 +2359,11 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     if core.status().state != CoreState::Stopped {
                         return Err(AppError::conflict("请先停止核心，再修改核心目录"));
                     }
-                    let _install_lock = acquire_core_install_guard("修改核心目录")?;
-                    paths::save_core_dir(&raw)?;
+                    let _install_lock = acquire_all_core_install_guard("修改核心目录")?;
+                    crate::storage::set_storage_field_unchecked(
+                        paths::StorageField::Core,
+                        &raw,
+                    )?;
                     drop(_install_lock);
                     let dir = paths::core_dir();
                     let kind = core.core_kind();
@@ -2179,6 +2391,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 }
             },
         },
+        Command::Storage { cmd } => storage_command(&cmd, json),
         Command::Geo { cmd } => match cmd {
             GeoCommand::Install { files, force } => {
                 let runtime = paths::runtime_dir();
@@ -2374,7 +2587,7 @@ mod tests {
 
     #[test]
     fn core_install_child_requires_parent_lock_owner_context() {
-        match command_install_lock(true) {
+        match command_install_lock(true, CoreKind::Mihomo) {
             Err(error) => assert_eq!(error.code, 409),
             Ok(_) => panic!("缺少父锁信息时不应跳过锁校验"),
         }
