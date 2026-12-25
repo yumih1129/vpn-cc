@@ -119,6 +119,8 @@ if ! cat > "$stage/Contents/Info.plist" <<EOF
   <string>$version</string>
   <key>LSMinimumSystemVersion</key>
   <string>10.15</string>
+  <key>LSUIElement</key>
+  <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

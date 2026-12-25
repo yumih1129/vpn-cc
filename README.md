@@ -118,7 +118,7 @@ vpn-cc tui                # 打开终端 TUI
 ```
 
 - Web 服务默认只监听 `127.0.0.1:7891`。每次启动会随机生成访问令牌，服务存活期间有效；访问地址形如 `http://127.0.0.1:7891/?token=...`，可通过 `vpn-cc web status` 重新查看。
-- Web 服务为后台进程，关闭浏览器标签页不会停止服务。停止 Web 服务使用 `vpn-cc web stop`；`web stop` 或页面「退出」会尝试停止当前运行的核心（包括由后台守护、CLI 或 TUI 托管的核心）并还原系统代理，再关闭 Web 服务。只想停止核心时使用页面顶部「停止」或 `vpn-cc stop`，Web 服务会继续运行。
+- Web 服务为后台进程，关闭浏览器标签页不会停止服务。停止 Web 服务使用 `vpn-cc web stop`；`web stop` 或页面「退出」按「还原隧道网络配置（如启用，并重置隧道模式配置为系统代理）→ 停止核心并还原系统代理 → 关闭 Web 服务」同步串行执行，准备失败时保持 Web 服务运行并返回错误；Web 停止后页面倒计时 3 秒尝试关闭界面。只想停止核心时使用页面顶部「停止」或 `vpn-cc stop`，Web 服务会继续运行。
 - 只有 Web 启动方式会监听 Web 端口；`vpn-cc tui`、`vpn-cc status`、`vpn-cc node ...` 等命令不会启动 Web 端口。
 - 无论核心由 Web、TUI 还是 CLI（前台 `start` / 后台守护）启动，新打开的 Web / TUI 都会探测现有核心会话并续接运行状态、节点、连接、流量与日志，不会重复启动核心；没有运行中的核心时显示空运行态。
 - 源码构建 Web UI 需要 Node.js 20+ 与 pnpm（或 npm）；发布产物仍是单一可执行文件，前端静态资源在 release 编译时嵌入二进制。
@@ -376,7 +376,8 @@ bash scripts/linux/package-icon.sh      # Linux  → dist/vpn-cc-linux-icon/、d
 scripts\windows\package-icon.cmd        # Windows cmd 转发入口，行为与 package-icon.ps1 相同
 ```
 
-- 图标资源位于 `src/assets/icons/`；Windows 通过 `build.rs` 仅在 `package-icon.ps1` 设置 `VPN_CC_EMBED_ICON=1` 时写入 PE 资源，macOS 将 `AppIcon.icns` 与 `Info.plist` 写入 `.app`，Linux 生成含 `vpn-cc.desktop`、`hicolor` 图标与 `install.sh` 的目录和压缩包。
+- 图标资源位于 `src/assets/icons/`；Windows 通过 `build.rs` 仅在 `package-icon.ps1` 设置 `VPN_CC_EMBED_ICON=1` 时写入 PE 资源，macOS 将 `AppIcon.icns` 与 `Info.plist` 写入 `.app`（`LSUIElement` 声明为辅助型应用，双击后不在 Dock 显示图标，以普通用户启动 Web 服务并打开默认浏览器；Web 中首次切换到隧道模式时弹出系统管理员授权并安装按需 root Helper，后续隧道模式免密启动，取消授权保持原模式；macOS 非图标版 `package.sh` 产物不受影响），Linux 生成含 `vpn-cc.desktop`、`hicolor` 图标与 `install.sh` 的目录和压缩包。
+- macOS 隧道模式 Helper 安装位置为 `/Library/PrivilegedHelperTools/com.relayscope.vpn-cc.tun-helper` 与 `/Library/LaunchDaemons/com.relayscope.vpn-cc.tun-helper.plist`，按需通过 `/var/run/com.relayscope.vpn-cc.tun-helper.sock` 触发，空闲时不保留 Helper 进程。
 - Linux 图标包进入 `dist/vpn-cc-linux-icon/` 后执行 `bash install.sh`，将程序、启动器与图标安装到当前用户目录（`~/.local/share/vpn-cc`、`~/.local/share/applications`、`~/.local/share/icons/hicolor` 与 `~/.local/bin/vpn-cc`）。
 
 上传到 Release 时即用上述附件名；也可用 `gh release upload v0.2.3 dist/vpn-cc#vpn-cc-0.2.3-macos-arm64` 上传时改名。

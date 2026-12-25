@@ -1256,6 +1256,7 @@ pub fn atomic_write_bytes(file_path: &Path, body: &[u8], private: bool) -> AppRe
         return Err(AppError::internal("无法收紧设置文件权限"));
     }
     replace_file(&temporary, file_path)?;
+    crate::paths::apply_helper_owner(file_path);
     #[cfg(unix)]
     if let Some(parent) = file_path.parent() {
         if let Ok(dir) = fs::File::open(parent) {

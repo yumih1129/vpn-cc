@@ -190,82 +190,17 @@ pub(crate) fn process_start_key(pid: u32) -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        #[repr(C)]
-        struct ProcBsdInfo {
-            flags: u32,
-            status: u32,
-            xstatus: u32,
-            pid: u32,
-            ppid: u32,
-            uid: u32,
-            gid: u32,
-            ruid: u32,
-            rgid: u32,
-            svuid: u32,
-            svgid: u32,
-            reserved: u32,
-            command: [u8; 16],
-            name: [u8; 32],
-            nfiles: u32,
-            pgid: u32,
-            pjobc: u32,
-            tdev: u32,
-            tpgid: u32,
-            nice: i32,
-            start_seconds: u64,
-            start_micros: u64,
-        }
-        #[link(name = "c")]
-        extern "C" {
-            fn proc_pidinfo(
-                pid: i32,
-                flavor: i32,
-                arg: u64,
-                buffer: *mut std::ffi::c_void,
-                size: i32,
-            ) -> i32;
-        }
-        let mut info = ProcBsdInfo {
-            flags: 0,
-            status: 0,
-            xstatus: 0,
-            pid: 0,
-            ppid: 0,
-            uid: 0,
-            gid: 0,
-            ruid: 0,
-            rgid: 0,
-            svuid: 0,
-            svgid: 0,
-            reserved: 0,
-            command: [0; 16],
-            name: [0; 32],
-            nfiles: 0,
-            pgid: 0,
-            pjobc: 0,
-            tdev: 0,
-            tpgid: 0,
-            nice: 0,
-            start_seconds: 0,
-            start_micros: 0,
-        };
-        let size = std::mem::size_of::<ProcBsdInfo>() as i32;
-        let read = unsafe {
-            proc_pidinfo(
-                pid as i32,
-                3,
-                0,
-                (&mut info as *mut ProcBsdInfo).cast(),
-                size,
-            )
-        };
-        if read < size || info.pid != pid {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .output()
+            .ok()?;
+        if !output.status.success() {
             return None;
         }
-        return Some(format!(
-            "macos:{}.{}",
-            info.start_seconds, info.start_micros
-        ));
+        let text = String::from_utf8_lossy(&output.stdout);
+        let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        return (!normalized.is_empty()).then(|| format!("macos-ps:{normalized}"));
     }
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {

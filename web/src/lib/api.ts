@@ -104,6 +104,7 @@ export const api = {
     ),
   exitWeb: () =>
     post<{ ok: boolean; message?: string; core?: any }>('/web/exit'),
+  confirmExitWeb: () => post<{ ok: boolean; message?: string }>('/web/exit/confirm'),
   selectNode: (name: string) => post('/nodes/select', { name }),
   testNode: (name: string) => post('/nodes/test', { name }),
   testAllNodes: () => post('/nodes/test', { all: true }),

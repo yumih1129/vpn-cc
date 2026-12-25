@@ -143,10 +143,86 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 }
 
 pub fn exe_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        if unsafe { geteuid() } == 0 {
+            if let Ok(root) = std::env::var("VPN_CC_HELPER_LAYOUT_ROOT") {
+                let root = root.trim();
+                if !root.is_empty() {
+                    let path = PathBuf::from(root);
+                    if path.is_absolute() {
+                        return Some(simplify_path(path));
+                    }
+                }
+            }
+        }
+    }
     let exe = std::env::current_exe().ok()?;
     let exe = canonical_path(&exe);
     exe.parent().map(Path::to_path_buf)
 }
+
+#[cfg(target_os = "macos")]
+fn helper_owner_uid() -> Option<u32> {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    if unsafe { geteuid() } != 0 {
+        return None;
+    }
+    std::env::var("VPN_CC_HELPER_OWNER_UID")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|uid| *uid != 0)
+}
+
+#[cfg(target_os = "macos")]
+pub fn apply_helper_owner(path: &Path) {
+    extern "C" {
+        fn chown(path: *const std::ffi::c_char, owner: u32, group: u32) -> i32;
+    }
+    let Some(uid) = helper_owner_uid() else {
+        return;
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    unsafe {
+        chown(path.as_ptr(), uid, u32::MAX);
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn reclaim_helper_ownership(root: &Path) {
+    fn walk(path: &Path) {
+        apply_helper_owner(path);
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !metadata.is_dir() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            walk(&entry.path());
+        }
+    }
+    if helper_owner_uid().is_some() {
+        walk(root);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn apply_helper_owner(_path: &Path) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reclaim_helper_ownership(_root: &Path) {}
 
 fn is_dev_build(exe_dir: &Path, manifest: &Path) -> bool {
     exe_dir.starts_with(manifest.join("build"))
@@ -922,6 +998,10 @@ pub fn web_stop_request_path() -> PathBuf {
     runtime_dir().join("web.stop.request")
 }
 
+pub fn web_stop_result_path() -> PathBuf {
+    runtime_dir().join("web.stop.result.json")
+}
+
 pub fn web_log_path() -> PathBuf {
     log_dir().join("web.log")
 }
@@ -932,6 +1012,14 @@ pub fn stop_request_path() -> PathBuf {
 
 pub fn reload_request_path() -> PathBuf {
     runtime_dir().join("reload.request")
+}
+
+pub fn tun_restore_request_path() -> PathBuf {
+    runtime_dir().join("tun-restore.request")
+}
+
+pub fn tun_restore_result_path() -> PathBuf {
+    runtime_dir().join("tun-restore.result.json")
 }
 
 pub fn default_mixed_port() -> u16 {

@@ -461,17 +461,53 @@ async fn stop_with_paths(
         }
         return Err(unverified_stop_conflict(Some(&info), lock_path));
     }
+    let result_path = paths::web_stop_result_path();
+    let _ = fs::remove_file(&result_path);
     let request = daemon::write_request_with_token(request_path, info.pid)?;
     let process_start = if info.process_start.is_empty() {
         process_start_key(info.pid).unwrap_or_default()
     } else {
         info.process_start.clone()
     };
-    let mut stopped = wait_exit(info.pid, &process_start, STOP_WAIT_TIMEOUT).await;
+    let deadline = tokio::time::Instant::now() + STOP_WAIT_TIMEOUT;
+    let mut stopped = false;
+    let mut prepared = false;
+    let mut stop_error: Option<String> = None;
+    loop {
+        if let Some((ok, message)) = read_stop_result(&result_path, &request.token) {
+            let _ = fs::remove_file(&result_path);
+            if !ok {
+                stop_error = Some(if message.is_empty() {
+                    "Web 服务退出准备失败".to_string()
+                } else {
+                    message
+                });
+                break;
+            }
+            prepared = true;
+        }
+        if !process_identity_matches(info.pid, &process_start) {
+            stopped = true;
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    if let Some(message) = stop_error {
+        daemon::clear_request_if_matches(request_path, &request);
+        let _ = fs::remove_file(&result_path);
+        return Err(AppError::conflict(message));
+    }
+    let _ = fs::remove_file(&result_path);
     if !stopped {
-        if !info_identity_live_at(&info, lock_path, true) {
+        if !prepared || !info_identity_live_at(&info, lock_path, true) {
             daemon::clear_request_if_matches(request_path, &request);
-            return Err(unverified_stop_conflict(Some(&info), lock_path));
+            return Err(AppError::conflict(format!(
+                "Web 服务（PID {}）退出准备未完成，已拒绝强制终止",
+                info.pid
+            )));
         }
         if process_start.is_empty() {
             daemon::clear_request_if_matches(request_path, &request);
@@ -490,6 +526,21 @@ async fn stop_with_paths(
             info.pid
         )))
     }
+}
+
+fn read_stop_result(path: &Path, token: &str) -> Option<(bool, String)> {
+    let content = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+    if value.get("token").and_then(|item| item.as_str()) != Some(token) {
+        return None;
+    }
+    let ok = value.get("ok").and_then(|item| item.as_bool())?;
+    let message = value
+        .get("message")
+        .and_then(|item| item.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Some((ok, message))
 }
 
 fn parse_lock_owner(raw: &str) -> Option<WebLockOwner> {

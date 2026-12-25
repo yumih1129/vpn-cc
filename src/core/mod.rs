@@ -1517,6 +1517,19 @@ impl MihomoCore {
         self.lock().host_mode = mode.to_string();
     }
 
+    fn uses_macos_tun_helper(&self) -> bool {
+        let web_host = {
+            let inner = self.lock();
+            inner.host_mode == HOST_MODE_WEB
+        };
+        web_host && crate::helper::can_use_tun_helper()
+    }
+
+    pub fn needs_tun_helper_start(&self) -> bool {
+        self.uses_macos_tun_helper()
+            && lock_store(&self.store).settings().capture_mode == CaptureMode::Tun
+    }
+
     fn controller(&self) -> AppResult<Controller> {
         let owned = {
             let inner = self.lock();
@@ -1573,6 +1586,12 @@ impl MihomoCore {
     }
 
     pub async fn start(self: &Arc<Self>) -> AppResult<()> {
+        if self.needs_tun_helper_start() {
+            crate::helper::start_tun_daemon()?;
+            self.attach_live_monitor();
+            self.emit_status();
+            return Ok(());
+        }
         let _transition = self.transition_lock.lock().await;
         self.start_internal(true).await
     }
@@ -2752,10 +2771,21 @@ impl MihomoCore {
             .as_ref()
             .is_some_and(|value| value.capture_mode == CaptureMode::Tun);
         self.emit_status();
+        if was_tun || tun_state_exists() {
+            if cleanup_tun_interface("停止前还原 TUN").await {
+                clear_tun_state();
+            }
+        }
         let child_error = self.stop_child().await.err();
         self.clear_xray_snapshot();
-        self.cleanup_tun_after_stop("停止后清理 TUN 残留", was_tun)
+        let tun_restored = self
+            .cleanup_tun_after_stop("停止后清理 TUN 残留", was_tun)
             .await;
+        let mode_reset_error = if was_tun && tun_restored {
+            self.reset_tun_capture_mode().err()
+        } else {
+            None
+        };
         let release = self.release_proxy_port(&tracked, port).await;
         self.lock().last_error.clear();
         let _cleanup = self.exit_cleanup_lock.lock().await;
@@ -2801,6 +2831,11 @@ impl MihomoCore {
             self.emit_status();
             return Err(AppError::internal(error));
         }
+        if let Some(error) = mode_reset_error {
+            self.add_log(&error.message, "error");
+            self.emit_status();
+            return Err(error);
+        }
         self.add_log("本地代理已停止，系统代理已还原为原设置", "info");
         let owned_runtime = {
             let mut inner = self.lock();
@@ -2815,9 +2850,9 @@ impl MihomoCore {
         Ok(())
     }
 
-    async fn cleanup_tun_after_stop(&self, reason: &str, was_tun: bool) {
+    async fn cleanup_tun_after_stop(&self, reason: &str, was_tun: bool) -> bool {
         if !was_tun && !tun_state_exists() {
-            return;
+            return true;
         }
         let cleaned = cleanup_tun_interface(reason).await;
         if cleaned {
@@ -2832,6 +2867,111 @@ impl MihomoCore {
                     "warn",
                 );
             }
+        }
+        cleaned
+    }
+
+    pub(crate) async fn cleanup_tun_for_exit_strict(&self) -> AppResult<()> {
+        for attempt in 0..3 {
+            let reason = if attempt == 0 {
+                "退出前还原隧道网络配置"
+            } else {
+                "退出前重试还原隧道网络配置"
+            };
+            if cleanup_tun_interface(reason).await {
+                clear_tun_state();
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        Err(AppError::internal(
+            "隧道网络配置还原失败：无法确认 TUN 接口已清理",
+        ))
+    }
+
+    fn reset_tun_capture_mode(&self) -> AppResult<()> {
+        let changed = {
+            let mut store = lock_store(&self.store);
+            if store.settings().capture_mode == CaptureMode::Tun {
+                store.set_capture_mode(CaptureMode::SystemProxy)?;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.add_log("隧道模式配置已还原为系统代理", "info");
+        }
+        Ok(())
+    }
+
+    pub async fn restore_tun_for_exit(self: &Arc<Self>) -> AppResult<()> {
+        let settings_tun = lock_store(&self.store).settings().capture_mode == CaptureMode::Tun;
+        let live_tun = self
+            .live_session()
+            .is_some_and(|session| session.capture_mode == Some(CaptureMode::Tun));
+        if !settings_tun && !live_tun && !tun_state_exists() {
+            return Ok(());
+        }
+        if let Some(session) = self.foreign_session() {
+            if session.mode == HOST_MODE_DAEMON {
+                let owner_start = self.session_owner_start(&session);
+                self.request_tun_restore(session.owner_pid, owner_start).await?;
+                self.reset_tun_capture_mode()?;
+                self.add_log("退出前已还原隧道网络配置", "info");
+                self.emit_status();
+                return Ok(());
+            }
+        }
+        self.cleanup_tun_for_exit_strict().await?;
+        self.reset_tun_capture_mode()?;
+        self.add_log("退出前已还原隧道网络配置", "info");
+        self.emit_status();
+        Ok(())
+    }
+
+    async fn request_tun_restore(
+        self: &Arc<Self>,
+        owner: u32,
+        owner_start: Option<String>,
+    ) -> AppResult<()> {
+        if !Self::owner_process_verified(owner, owner_start.as_deref()) {
+            return self.cleanup_tun_for_exit_strict().await;
+        }
+        let request_path = paths::tun_restore_request_path();
+        let result_path = paths::tun_restore_result_path();
+        let _ = std::fs::remove_file(&result_path);
+        let request = crate::daemon::write_request_with_token(&request_path, owner)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(content) = std::fs::read_to_string(&result_path) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
+                    let owner_matches = value.get("ownerPid").and_then(|item| item.as_u64())
+                        == Some(owner as u64);
+                    let token_matches = value.get("token").and_then(|item| item.as_str())
+                        == Some(request.token.as_str());
+                    if owner_matches && token_matches {
+                        let _ = std::fs::remove_file(&result_path);
+                        if value.get("ok").and_then(|item| item.as_bool()) == Some(true) {
+                            return Ok(());
+                        }
+                        let message = value
+                            .get("message")
+                            .and_then(|item| item.as_str())
+                            .unwrap_or("隧道网络配置还原失败");
+                        return Err(AppError::internal(message.to_string()));
+                    }
+                }
+            }
+            if !Self::owner_process_verified(owner, owner_start.as_deref()) {
+                crate::daemon::clear_request_if_matches(&request_path, &request);
+                return self.cleanup_tun_for_exit_strict().await;
+            }
+            if Instant::now() >= deadline {
+                crate::daemon::clear_request_if_matches(&request_path, &request);
+                return Err(AppError::conflict("隧道网络配置还原超时，请稍后重试"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -2949,8 +3089,15 @@ impl MihomoCore {
         }
         self.clear_xray_snapshot();
         let was_tun = tun_state_exists();
-        self.cleanup_tun_after_stop("停止托管核心后清理 TUN 残留", was_tun)
-            .await;
+        if self
+            .cleanup_tun_after_stop("停止托管核心后清理 TUN 残留", was_tun)
+            .await
+            && was_tun
+        {
+            if let Err(error) = self.reset_tun_capture_mode() {
+                self.add_log(&error.message, "error");
+            }
+        }
         let (message, level) = if proxy_failed {
             (
                 format!(
@@ -3058,8 +3205,15 @@ impl MihomoCore {
         let release = self.release_proxy_port(&tracked, port).await;
         self.clear_xray_snapshot();
         let was_tun = tun_state_exists();
-        self.cleanup_tun_after_stop("停止外部托管核心后清理 TUN 残留", was_tun)
-            .await;
+        if self
+            .cleanup_tun_after_stop("停止外部托管核心后清理 TUN 残留", was_tun)
+            .await
+            && was_tun
+        {
+            if let Err(error) = self.reset_tun_capture_mode() {
+                self.add_log(&error.message, "error");
+            }
+        }
         let mut proxy_failed = false;
         if self.live_session().is_some_and(|session| {
             session.owner_pid != owner || !self.session_matches_tracked(&session, &tracked)
@@ -3368,6 +3522,11 @@ impl MihomoCore {
             .running_settings
             .as_ref()
             .is_some_and(|value| value.capture_mode == CaptureMode::Tun);
+        if was_tun || tun_state_exists() {
+            if cleanup_tun_interface("退出前还原 TUN").await {
+                clear_tun_state();
+            }
+        }
         {
             let mut inner = self.lock();
             inner.state = CoreState::Stopping;
@@ -3412,9 +3571,15 @@ impl MihomoCore {
             inner.running_settings = None;
             inner.secret.clear();
         }
-        self.cleanup_tun_after_stop("退出后清理 TUN 残留", was_tun)
+        let tun_restored = self
+            .cleanup_tun_after_stop("退出后清理 TUN 残留", was_tun)
             .await;
         let mut errors = Vec::new();
+        if was_tun && tun_restored {
+            if let Err(error) = self.reset_tun_capture_mode() {
+                errors.push(error.message);
+            }
+        }
         if remaining.is_empty() {
             for process in &tracked {
                 if let Err(error) = self.remove_session_if_process(process) {
@@ -3475,6 +3640,9 @@ impl MihomoCore {
     }
 
     pub async fn set_capture_mode(self: &Arc<Self>, mode: CaptureMode) -> AppResult<CaptureMode> {
+        if self.uses_macos_tun_helper() {
+            return self.set_capture_mode_via_helper(mode).await;
+        }
         {
             let mut store = lock_store(&self.store);
             store.set_capture_mode(mode)?;
@@ -3486,6 +3654,71 @@ impl MihomoCore {
                 error.message
             )));
         }
+        Ok(mode)
+    }
+
+    async fn set_capture_mode_via_helper(
+        self: &Arc<Self>,
+        mode: CaptureMode,
+    ) -> AppResult<CaptureMode> {
+        let previous = lock_store(&self.store).settings().capture_mode;
+        if mode == previous {
+            return Ok(mode);
+        }
+        if mode == CaptureMode::Tun {
+            crate::helper::ensure_tun_helper()?;
+            let was_running = self.is_running();
+            if was_running {
+                self.stop().await?;
+            }
+            {
+                let mut store = lock_store(&self.store);
+                store.set_capture_mode(mode)?;
+            }
+            self.add_log(&format!("接管模式已切换为 {}", mode.label()), "info");
+            if was_running {
+                if let Err(error) = crate::helper::start_tun_daemon() {
+                    let _ = lock_store(&self.store).set_capture_mode(previous);
+                    if let Err(restore_error) = self.start().await {
+                        self.add_log(
+                            &format!(
+                                "恢复{}模式失败：{}",
+                                previous.label(),
+                                restore_error.message
+                            ),
+                            "error",
+                        );
+                    }
+                    return Err(AppError::conflict(format!(
+                        "隧道模式启动失败，已恢复{}模式：{}",
+                        previous.label(),
+                        error.message
+                    )));
+                }
+                self.attach_live_monitor();
+            }
+            self.emit_status();
+            return Ok(mode);
+        }
+        let was_running = self.is_running();
+        let hosted = self.hosted_by_daemon();
+        if hosted {
+            self.stop().await?;
+        }
+        {
+            let mut store = lock_store(&self.store);
+            store.set_capture_mode(mode)?;
+        }
+        self.add_log(&format!("接管模式已切换为 {}", mode.label()), "info");
+        if was_running {
+            if let Err(error) = self.start().await {
+                return Err(AppError::conflict(format!(
+                    "接管模式已保存，但重启核心失败：{}",
+                    error.message
+                )));
+            }
+        }
+        self.emit_status();
         Ok(mode)
     }
 

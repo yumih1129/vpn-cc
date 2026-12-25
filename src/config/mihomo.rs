@@ -696,7 +696,11 @@ pub fn restrict_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        return fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_ok();
+        let ok = fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_ok();
+        if ok {
+            crate::paths::apply_helper_owner(path);
+        }
+        return ok;
     }
     #[cfg(windows)]
     {
@@ -713,7 +717,11 @@ pub fn restrict_dir(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        return fs::set_permissions(path, fs::Permissions::from_mode(0o700)).is_ok();
+        let ok = fs::set_permissions(path, fs::Permissions::from_mode(0o700)).is_ok();
+        if ok {
+            crate::paths::apply_helper_owner(path);
+        }
+        return ok;
     }
     #[cfg(windows)]
     {

@@ -1423,13 +1423,20 @@ impl ControlService {
         }
         let runtime = paths::runtime_dir();
         let geo_missing = !geo::is_ready_for(&runtime, kind);
-        let install_guard = install::acquire_core_install_lock(kind).map_err(|error| {
-            if error.code == 409 {
-                AppError::conflict("核心正在安装或更新，请等待下载任务完成后再启动")
-            } else {
-                error
-            }
-        })?;
+        let delegated_tun = self.core.needs_tun_helper_start();
+        let install_guard = if delegated_tun {
+            None
+        } else {
+            Some(
+                install::acquire_core_install_lock(kind).map_err(|error| {
+                    if error.code == 409 {
+                        AppError::conflict("核心正在安装或更新，请等待下载任务完成后再启动")
+                    } else {
+                        error
+                    }
+                })?,
+            )
+        };
         self.core.start().await?;
         drop(install_guard);
         drop(_guard);
@@ -1448,6 +1455,29 @@ impl ControlService {
         self.emit_nodes().await;
         self.announce("success", &message);
         Ok(json!({ "ok": true, "message": message, "status": self.status_snapshot() }))
+    }
+
+    pub async fn prepare_web_exit(self: &Arc<Self>) -> AppResult<Value> {
+        let _guard = self.action_lock.clone().lock_owned().await;
+        self.reload_store_if_changed();
+        self.core.restore_tun_for_exit().await?;
+        let core = self.stop_core().await?;
+        if core.get("ok").and_then(|item| item.as_bool()) != Some(true) {
+            let message = core
+                .get("message")
+                .and_then(|item| item.as_str())
+                .unwrap_or("核心停止未完成");
+            return Err(AppError::internal(message.to_string()));
+        }
+        if self.core.status().state != crate::core::CoreState::Stopped {
+            return Err(AppError::internal("核心尚未停止，无法退出 Web 服务"));
+        }
+        self.cancel_and_wait_download_jobs().await;
+        Ok(json!({
+            "ok": true,
+            "message": "隧道网络配置已还原，核心已停止",
+            "core": core,
+        }))
     }
 
     pub async fn stop_core(&self) -> AppResult<Value> {

@@ -15,6 +15,7 @@ import {
 import { Toaster } from '@/components/ui/toast'
 import { AppSidebar } from '@/components/app-sidebar'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { GeoStatusToast } from '@/components/geo-status-toast'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import {
   Breadcrumb,
@@ -135,12 +136,16 @@ export default function App() {
   const connectedRef = useRef(connected)
   const hasConnectedRef = useRef(false)
   const wasConnectedRef = useRef(false)
+  const exitWaitAbort = useRef<AbortController | null>(null)
+  const exitWaitStarted = useRef(false)
   connectedRef.current = connected
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      exitWaitAbort.current?.abort()
+      exitWaitAbort.current = null
     }
   }, [])
 
@@ -282,6 +287,7 @@ export default function App() {
 
   const finishExit = useCallback(
     (message: string) => {
+      exitWaitAbort.current = null
       invalidateSnapshotRequest()
       unsubscribeRef.current?.()
       unsubscribeRef.current = null
@@ -299,6 +305,67 @@ export default function App() {
       setExitNotice(message)
     },
     [invalidateSnapshotRequest],
+  )
+
+  const beginExitWait = useCallback(
+    (message: string, confirmExit = false) => {
+      if (exitWaitStarted.current) return
+      exitWaitStarted.current = true
+      unsubscribeRef.current?.()
+      unsubscribeRef.current = null
+      invalidateSnapshotRequest()
+      if (refreshTimer.current) {
+        window.clearTimeout(refreshTimer.current)
+        refreshTimer.current = null
+      }
+      hasConnectedRef.current = false
+      wasConnectedRef.current = false
+      setConnected(false)
+      const abort = new AbortController()
+      exitWaitAbort.current = abort
+      let needConfirm = confirmExit
+      const waitForStopped = async () => {
+        while (!abort.signal.aborted) {
+          if (needConfirm) {
+            const confirmed = await Promise.race([
+              api.confirmExitWeb().then(
+                () => true,
+                () => false,
+              ),
+              new Promise<boolean>((resolve) => {
+                window.setTimeout(() => resolve(false), 2000)
+              }),
+            ])
+            if (confirmed) needConfirm = false
+          }
+          const probe = new AbortController()
+          let timedOut = false
+          const timer = window.setTimeout(() => {
+            timedOut = true
+            probe.abort()
+          }, 800)
+          let stopped = false
+          try {
+            await fetch('/api/v1/health', {
+              headers: { 'X-VPN-CC-Token': getToken() },
+              cache: 'no-store',
+              signal: probe.signal,
+            })
+          } catch {
+            if (!timedOut && !abort.signal.aborted) stopped = true
+          } finally {
+            window.clearTimeout(timer)
+          }
+          if (stopped) {
+            if (!abort.signal.aborted) finishExit(message)
+            return
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 150))
+        }
+      }
+      void waitForStopped()
+    },
+    [finishExit, invalidateSnapshotRequest],
   )
 
   useEffect(() => {
@@ -392,7 +459,7 @@ export default function App() {
           (name, payload) => {
             if (disposed) return
             if (name === 'exit') {
-              finishExit(
+              beginExitWait(
                 typeof payload?.message === 'string' && payload.message
                   ? payload.message
                   : 'Web 服务已退出',
@@ -447,7 +514,7 @@ export default function App() {
       unsubscribeRef.current = null
       if (refreshTimer.current) window.clearTimeout(refreshTimer.current)
     }
-  }, [finishExit, invalidateSnapshotRequest])
+  }, [beginExitWait, invalidateSnapshotRequest])
 
   useEffect(() => {
     if (refreshTimer.current) window.clearTimeout(refreshTimer.current)
@@ -524,7 +591,8 @@ export default function App() {
     setExiting(true)
     try {
       const result = await api.exitWeb()
-      toast.success(result.message ?? 'Web 服务正在退出')
+      toast.success(result.message ?? '隧道网络配置已还原，核心已停止，Web 服务正在退出')
+      beginExitWait('Web 服务已退出', true)
       return true
     } catch (error) {
       setExiting(false)
@@ -539,7 +607,7 @@ export default function App() {
       }
       return false
     }
-  }, [invalidateSnapshotRequest])
+  }, [beginExitWait, invalidateSnapshotRequest])
 
   const confirmExitAction = useCallback(async () => {
     const succeeded = await exitWeb()
@@ -864,6 +932,7 @@ export default function App() {
         initialFocus={false}
         onConfirm={confirmViewChange}
       />
+      <GeoStatusToast geo={data.status.geo} view={view} />
       <Toaster />
     </SidebarProvider>
   )

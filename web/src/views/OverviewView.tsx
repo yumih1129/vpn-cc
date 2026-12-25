@@ -10,11 +10,8 @@ import {
   Link2,
   Network,
   Timer,
-  TriangleAlert,
   Waypoints,
 } from 'lucide-react'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card'
 import {
   Item,
@@ -89,7 +86,6 @@ function logChainClass(chain?: string | null) {
 export function OverviewView({
   data,
   refresh,
-  onNavigate,
   coreBusy,
   onStartCore,
   onStopCore,
@@ -135,19 +131,6 @@ export function OverviewView({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 text-sm">
-      {status.geo.status !== 'ready' && (
-        <Alert className="shrink-0">
-          <TriangleAlert className="h-4 w-4" />
-          <AlertTitle>Geo 数据{status.geo.statusLabel}</AlertTitle>
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span>{status.geo.hint ?? 'GEOSITE / GEOIP 规则将暂时不生效'}</span>
-            <Button size="sm" variant="outline" onClick={() => onNavigate('core')}>
-              前往核心管理
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
-
       <div className="grid shrink-0 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Item variant="muted" className="flex-nowrap justify-between">
           <ItemContent className="flex-row items-center gap-2 self-center">

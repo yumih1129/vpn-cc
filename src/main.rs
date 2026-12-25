@@ -48,6 +48,9 @@ fn absolute_path(path: std::path::PathBuf) -> std::path::PathBuf {
 }
 
 fn main() {
+    if vpn_cc::helper::run_helper_if_requested() {
+        return;
+    }
     let mut cli = Cli::parse();
     if !matches!(cli.command.as_ref(), Some(cli::Command::Storage { .. })) {
         vpn_cc::storage::auto_migrate_legacy();

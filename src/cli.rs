@@ -881,6 +881,7 @@ async fn serve_daemon(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppRes
         core.stop().await
     }
     .await;
+    paths::reclaim_helper_ownership(&paths::layout_root());
     daemon::clear_info(&info_path, owner);
     drop(lock);
     outcome
@@ -947,6 +948,28 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
                 }
             }
             _ = tokio::time::sleep(daemon::CONTROL_POLL) => {
+                if let Some(request) = daemon::take_request(&paths::tun_restore_request_path(), owner) {
+                    let result = core.cleanup_tun_for_exit_strict().await;
+                    let body = match &result {
+                        Ok(()) => serde_json::json!({
+                            "ownerPid": request.owner_pid,
+                            "ownerProcessStart": request.owner_process_start,
+                            "token": request.token,
+                            "ok": true,
+                            "message": "隧道网络配置已还原",
+                        }),
+                        Err(error) => serde_json::json!({
+                            "ownerPid": request.owner_pid,
+                            "ownerProcessStart": request.owner_process_start,
+                            "token": request.token,
+                            "ok": false,
+                            "message": error.message,
+                        }),
+                    };
+                    if let Err(error) = crate::store::atomic_write_json(&paths::tun_restore_result_path(), &body) {
+                        eprintln!("[daemon] 写入隧道网络配置还原结果失败：{}", error.message);
+                    }
+                }
                 if daemon::take_request(&paths::stop_request_path(), owner).is_some() {
                     if reload_pending {
                         let _ = reload.as_mut().await;

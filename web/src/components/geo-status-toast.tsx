@@ -1,0 +1,71 @@
+import { useEffect, useRef } from 'react'
+import { toast } from '@/lib/toast'
+import type { GeoInfo, ViewKey } from '@/lib/types'
+
+const GEO_TOAST_ID = 'geo-status'
+
+type GeoToastCopy = {
+  title: string
+  description: string
+}
+
+function geoToastCopy(status: GeoInfo['status']): GeoToastCopy | null {
+  switch (status) {
+    case 'downloading':
+      return {
+        title: 'Geo 数据下载中',
+        description: '完成后自动恢复规则。',
+      }
+    case 'invalid':
+      return {
+        title: 'Geo 数据校验失败',
+        description: '请重新下载 Geo 数据。',
+      }
+    case 'not_ready':
+      return {
+        title: 'Geo 数据未就绪',
+        description: '请下载 Geo 数据后重启核心。',
+      }
+    case 'ready':
+      return null
+  }
+}
+
+type GeoStatusToastProps = {
+  geo: GeoInfo
+  view: ViewKey
+}
+
+export function GeoStatusToast({ geo, view }: GeoStatusToastProps) {
+  const dismissedStatus = useRef<GeoInfo['status'] | null>(null)
+  const status = geo.status
+
+  useEffect(() => {
+    if (status === 'ready' || view === 'core') {
+      toast.dismiss(GEO_TOAST_ID)
+      return
+    }
+    if (dismissedStatus.current === status) return
+    const copy = geoToastCopy(status)
+    if (!copy) return
+    toast.warning(copy.title, {
+      id: GEO_TOAST_ID,
+      description: copy.description,
+      timeout: 0,
+      data: {
+        onManualClose: () => {
+          dismissedStatus.current = status
+        },
+      },
+    })
+  }, [status, view])
+
+  useEffect(
+    () => () => {
+      toast.dismiss(GEO_TOAST_ID)
+    },
+    [],
+  )
+
+  return null
+}

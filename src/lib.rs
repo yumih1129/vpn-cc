@@ -7,6 +7,7 @@ pub mod core;
 pub mod daemon;
 pub mod editor;
 pub mod error;
+pub mod helper;
 pub mod install;
 pub mod lan;
 pub mod paths;
