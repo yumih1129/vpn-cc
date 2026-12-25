@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -10,12 +12,15 @@ pub struct Controller {
     base: String,
     secret: String,
     client: reqwest::Client,
+    gate: Option<Arc<tokio::sync::RwLock<()>>>,
+    controller_epoch: Option<(Arc<AtomicU64>, u64)>,
 }
 
 impl Controller {
     pub fn new(port: u16, secret: &str) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .pool_max_idle_per_host(0)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self::with_client(port, secret, client)
@@ -26,6 +31,25 @@ impl Controller {
             base: format!("http://127.0.0.1:{port}"),
             secret: secret.to_string(),
             client,
+            gate: None,
+            controller_epoch: None,
+        }
+    }
+
+    pub fn with_client_gate(
+        port: u16,
+        secret: &str,
+        client: reqwest::Client,
+        gate: Arc<tokio::sync::RwLock<()>>,
+        controller_epoch: Arc<AtomicU64>,
+    ) -> Self {
+        let epoch = controller_epoch.load(Ordering::SeqCst);
+        Self {
+            base: format!("http://127.0.0.1:{port}"),
+            secret: secret.to_string(),
+            client,
+            gate: Some(gate),
+            controller_epoch: Some((controller_epoch, epoch)),
         }
     }
 
@@ -43,6 +67,20 @@ impl Controller {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder, timeout: Duration) -> AppResult<Value> {
+        if let Some((epoch, expected)) = &self.controller_epoch {
+            if epoch.load(Ordering::SeqCst) != *expected {
+                return Err(AppError::conflict("核心已停止或正在切换模式"));
+            }
+        }
+        let _guard = match &self.gate {
+            Some(gate) => Some(gate.read().await),
+            None => None,
+        };
+        if let Some((epoch, expected)) = &self.controller_epoch {
+            if epoch.load(Ordering::SeqCst) != *expected {
+                return Err(AppError::conflict("核心已停止或正在切换模式"));
+            }
+        }
         let response = request
             .header("Authorization", format!("Bearer {}", self.secret))
             .header("Content-Type", "application/json")

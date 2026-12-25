@@ -84,7 +84,7 @@ pub(super) fn spawn(
     secret: String,
     events: broadcast::Sender<CoreEvent>,
     mut cancel: watch::Receiver<bool>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             if *cancel.borrow() {
@@ -98,7 +98,7 @@ pub(super) fn spawn(
                 break;
             }
         }
-    });
+    })
 }
 
 pub(super) fn spawn_session(
@@ -106,7 +106,7 @@ pub(super) fn spawn_session(
     fallback_port: u16,
     events: broadcast::Sender<CoreEvent>,
     mut cancel: watch::Receiver<bool>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             if *cancel.borrow() {
@@ -122,7 +122,7 @@ pub(super) fn spawn_session(
                 break;
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

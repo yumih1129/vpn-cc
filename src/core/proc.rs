@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub fn resolve(ports: &[u16]) -> HashMap<u16, String> {
     let mut wanted = ports.to_vec();
@@ -18,6 +18,16 @@ pub fn resolve_pids(ports: &[u16]) -> HashMap<u16, Vec<u32>> {
         return HashMap::new();
     }
     platform::resolve_pids(&wanted)
+}
+
+pub fn listening(ports: &[u16]) -> HashSet<u16> {
+    let mut wanted = ports.to_vec();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return HashSet::new();
+    }
+    platform::listening(&wanted)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -40,6 +50,51 @@ fn parse_proc_net(content: &str, ports: &[u16]) -> Vec<(String, u16)> {
         sockets.push((fields[9].to_string(), port));
     }
     sockets
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_listening(content: &str, ports: &[u16]) -> Vec<u16> {
+    let mut matched = Vec::new();
+    for line in content.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 || fields[3] != "0A" {
+            continue;
+        }
+        let Some(port) = fields[1]
+            .rsplit_once(':')
+            .and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
+        else {
+            continue;
+        };
+        if ports.contains(&port) && !matched.contains(&port) {
+            matched.push(port);
+        }
+    }
+    matched
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_netstat_listening(output: &str, ports: &[u16]) -> Vec<u16> {
+    let mut matched = Vec::new();
+    for line in output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4
+            || !fields[0].eq_ignore_ascii_case("TCP")
+            || !fields[3].eq_ignore_ascii_case("LISTENING")
+        {
+            continue;
+        }
+        let Some(port) = fields[1]
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        if ports.contains(&port) && !matched.contains(&port) {
+            matched.push(port);
+        }
+    }
+    matched
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -151,7 +206,7 @@ fn parse_tasklist(output: &str) -> HashMap<u32, String> {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
 
     const TABLES: [&str; 4] = [
@@ -213,6 +268,17 @@ mod platform {
             }
         }
         result
+    }
+
+    pub(super) fn listening(ports: &[u16]) -> HashSet<u16> {
+        let mut matched: HashSet<u16> = HashSet::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            let Ok(content) = fs::read_to_string(table) else {
+                continue;
+            };
+            matched.extend(super::parse_proc_net_listening(&content, ports));
+        }
+        matched
     }
 
     pub(super) fn resolve_pids(ports: &[u16]) -> HashMap<u16, Vec<u32>> {
@@ -282,7 +348,7 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::process::Command;
 
     const LSOF: &str = "/usr/sbin/lsof";
@@ -329,6 +395,18 @@ mod platform {
         result
     }
 
+    pub(super) fn listening(ports: &[u16]) -> HashSet<u16> {
+        let Some(output) = run([LSOF, "lsof"], &["-nP", "-Fpn", "-iTCP", "-sTCP:LISTEN"])
+        else {
+            return HashSet::new();
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        super::parse_lsof(&text, ports)
+            .into_iter()
+            .map(|(port, _)| port)
+            .collect()
+    }
+
     pub(super) fn resolve_pids(ports: &[u16]) -> HashMap<u16, Vec<u32>> {
         let mut result: HashMap<u16, Vec<u32>> = HashMap::new();
         let Some(output) = run([LSOF, "lsof"], &["-nP", "-Fpn", "-i"]) else {
@@ -347,7 +425,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
@@ -388,6 +466,24 @@ mod platform {
         result
     }
 
+    pub(super) fn listening(ports: &[u16]) -> HashSet<u16> {
+        let mut matched: HashSet<u16> = HashSet::new();
+        for protocol in ["tcp", "tcpv6"] {
+            let Ok(output) = Command::new("netstat")
+                .args(["-ano", "-p", protocol])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                continue;
+            };
+            matched.extend(super::parse_windows_netstat_listening(
+                &crate::console::decode_output(&output.stdout),
+                ports,
+            ));
+        }
+        matched
+    }
+
     pub(super) fn resolve_pids(ports: &[u16]) -> HashMap<u16, Vec<u32>> {
         let mut result: HashMap<u16, Vec<u32>> = HashMap::new();
         for protocol in ["tcp", "udp", "tcpv6", "udpv6"] {
@@ -413,7 +509,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod platform {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     pub(super) fn resolve(_ports: &[u16]) -> HashMap<u16, String> {
         HashMap::new()
@@ -421,6 +517,14 @@ mod platform {
 
     pub(super) fn resolve_pids(_ports: &[u16]) -> HashMap<u16, Vec<u32>> {
         HashMap::new()
+    }
+
+    pub(super) fn listening(ports: &[u16]) -> HashSet<u16> {
+        ports
+            .iter()
+            .copied()
+            .filter(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_err())
+            .collect()
     }
 }
 
@@ -449,14 +553,20 @@ mod tests {
             vec![("123456".to_string(), 57376)]
         );
         assert!(parse_proc_net(table, &[9090]).is_empty());
+        let listening = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:2382 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 123456 1 0 100 0 0 10 0\n   1: 0100007F:2383 00000000:0000 06 00000000:00000000 00:00000000 00000000  1000        0 654321 1 0 100 0 0 10 0\n";
+        assert_eq!(parse_proc_net_listening(listening, &[9090, 9091]), vec![9090]);
     }
 
     #[test]
     fn parses_windows_tools_output() {
-        let netstat = "\n活动连接\n\n  协议  本地地址          外部地址        状态           PID\n  TCP    127.0.0.1:57428        127.0.0.1:7890         ESTABLISHED     27427\n  UDP    [::1]:5353         *:*                                    1234\n";
+        let netstat = "\n活动连接\n\n  协议  本地地址          外部地址        状态           PID\n  TCP    127.0.0.1:57428        127.0.0.1:7890         ESTABLISHED     27427\n  UDP    [::1]:5353         *:*                                    1234\n  TCP    127.0.0.1:9090         0.0.0.0:0              LISTENING       4321\n";
         assert_eq!(
             parse_netstat(netstat, &[57428, 5353]),
             vec![(57428, 27427), (5353, 1234)]
+        );
+        assert_eq!(
+            parse_windows_netstat_listening(netstat, &[9090, 7890]),
+            vec![9090]
         );
         let tasklist = "\"curl.exe\",\"27427\",\"Console\",\"1\",\"12,345 K\"\r\n\"chrome.exe\",\"1234\",\"Console\",\"1\",\"99,000 K\"\r\n";
         let table = parse_tasklist(tasklist);

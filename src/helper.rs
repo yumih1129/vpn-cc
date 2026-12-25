@@ -270,6 +270,17 @@ done
         install_helper(layout_root, owner_uid, &exe)
     }
 
+    pub fn ensure_tun_helper_once() -> AppResult<()> {
+        static VERIFIED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if VERIFIED.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        ensure_tun_helper()?;
+        VERIFIED.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
     fn connect_helper_socket() -> AppResult<UnixStream> {
         let mut last_error = None;
         for _ in 0..30 {
@@ -290,7 +301,7 @@ done
     }
 
     pub fn start_tun_daemon() -> AppResult<()> {
-        ensure_tun_helper()?;
+        ensure_tun_helper_once()?;
         let mut stream = connect_helper_socket()?;
         stream
             .set_read_timeout(Some(Duration::from_secs(90)))
@@ -508,7 +519,10 @@ done
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{can_use_tun_helper, ensure_tun_helper, is_bundle_executable, run_helper_if_requested, start_tun_daemon};
+pub use imp::{
+    can_use_tun_helper, ensure_tun_helper, ensure_tun_helper_once, is_bundle_executable,
+    run_helper_if_requested, start_tun_daemon,
+};
 
 #[cfg(not(target_os = "macos"))]
 pub fn is_bundle_executable(_path: &std::path::Path) -> bool {
@@ -522,6 +536,11 @@ pub fn can_use_tun_helper() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn ensure_tun_helper() -> AppResult<()> {
+    Err(AppError::conflict("隧道模式管理员服务仅支持 macOS"))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ensure_tun_helper_once() -> AppResult<()> {
     Err(AppError::conflict("隧道模式管理员服务仅支持 macOS"))
 }
 

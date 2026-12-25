@@ -11,6 +11,7 @@ pub mod traffic;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -99,7 +100,7 @@ fn tun_state_path() -> PathBuf {
 
 fn write_tun_state(kind: CoreKind, pid: u32) {
     let content = serde_json::json!({
-        "interface": TUN_INTERFACE_NAME,
+        "interface": tun_interface_name(),
         "coreKind": kind.label(),
         "pid": pid,
     });
@@ -110,6 +111,58 @@ fn write_tun_state(kind: CoreKind, pid: u32) {
     let _ = crate::store::atomic_write_text(
         &path,
         &serde_json::to_string(&content).unwrap_or_default(),
+        true,
+    );
+}
+
+fn valid_tun_interface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+}
+
+fn tun_interface_name() -> String {
+    if let Ok(content) = std::fs::read_to_string(tun_state_path()) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Some(name) = value.get("interface").and_then(|item| item.as_str()) {
+                if valid_tun_interface_name(name) {
+                    return name.to_string();
+                }
+            }
+        }
+    }
+    TUN_INTERFACE_NAME.to_string()
+}
+
+fn record_tun_interface_from_log(line: &str) {
+    let marker = "Tun adapter listening at:";
+    let Some(index) = line.find(marker) else {
+        return;
+    };
+    let rest = line[index + marker.len()..].trim_start();
+    let name = rest
+        .split(|ch: char| ch == '(' || ch == '[' || ch.is_whitespace())
+        .next()
+        .unwrap_or("");
+    if !valid_tun_interface_name(name) {
+        return;
+    }
+    let path = tun_state_path();
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return;
+    };
+    if value.get("interface").and_then(|item| item.as_str()) == Some(name) {
+        return;
+    }
+    value["interface"] = serde_json::Value::String(name.to_string());
+    let _ = crate::store::atomic_write_text(
+        &path,
+        &serde_json::to_string(&value).unwrap_or_default(),
         true,
     );
 }
@@ -148,10 +201,11 @@ async fn run_tun_cleanup_command(
 
 async fn cleanup_tun_interface(reason: &str) -> bool {
     let _ = reason;
+    let interface = tun_interface_name();
     #[cfg(windows)]
     {
         let script = format!(
-            "$adapter = Get-NetAdapter -Name '{TUN_INTERFACE_NAME}' -ErrorAction SilentlyContinue\nif ($null -eq $adapter) {{ exit 0 }}\n$adapter | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue\nStart-Sleep -Milliseconds 200\nif (Get-NetAdapter -Name '{TUN_INTERFACE_NAME}' -ErrorAction SilentlyContinue) {{ exit 1 }}\nexit 0"
+            "$adapter = Get-NetAdapter -Name '{interface}' -ErrorAction SilentlyContinue\nif ($null -eq $adapter) {{ exit 0 }}\n$adapter | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue\nStart-Sleep -Milliseconds 200\nif (Get-NetAdapter -Name '{interface}' -ErrorAction SilentlyContinue) {{ exit 1 }}\nexit 0"
         );
         return run_tun_cleanup_command(
             "powershell.exe",
@@ -163,14 +217,14 @@ async fn cleanup_tun_interface(reason: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
         let script = format!(
-            "ip link show dev {TUN_INTERFACE_NAME} >/dev/null 2>&1 || exit 0\nip link del dev {TUN_INTERFACE_NAME} >/dev/null 2>&1 || true\nif ip link show dev {TUN_INTERFACE_NAME} >/dev/null 2>&1; then exit 1; fi\nexit 0"
+            "ip link show dev {interface} >/dev/null 2>&1 || exit 0\nip link del dev {interface} >/dev/null 2>&1 || true\nif ip link show dev {interface} >/dev/null 2>&1; then exit 1; fi\nexit 0"
         );
         return run_tun_cleanup_command("sh", &["-c", &script], Duration::from_secs(5)).await;
     }
     #[cfg(target_os = "macos")]
     {
         let script = format!(
-            "ifconfig {TUN_INTERFACE_NAME} >/dev/null 2>&1 || exit 0\nifconfig {TUN_INTERFACE_NAME} destroy >/dev/null 2>&1 || true\nif ifconfig {TUN_INTERFACE_NAME} >/dev/null 2>&1; then exit 1; fi\nexit 0"
+            "ifconfig {interface} >/dev/null 2>&1 || exit 0\nifconfig {interface} destroy >/dev/null 2>&1 || true\nif ifconfig {interface} >/dev/null 2>&1; then exit 1; fi\nexit 0"
         );
         return run_tun_cleanup_command("sh", &["-c", &script], Duration::from_secs(5)).await;
     }
@@ -358,6 +412,7 @@ enum AutomaticStart {
 struct CoreInner {
     state: CoreState,
     busy: bool,
+    stopping: bool,
     pid: Option<u32>,
     process_start: Option<String>,
     secret: String,
@@ -366,6 +421,7 @@ struct CoreInner {
     delays: HashMap<String, (Option<u32>, bool)>,
     kill_tx: Option<oneshot::Sender<()>>,
     traffic_cancel: Option<watch::Sender<bool>>,
+    traffic_task: Option<tokio::task::JoinHandle<()>>,
     live_monitor_key: Option<String>,
     proxy_seen: HashMap<String, (u64, u64)>,
     proxy_upload_total: u64,
@@ -655,11 +711,24 @@ struct XrayConnectionSnapshot {
     connections: Connections,
 }
 
+struct StopTransitionGuard {
+    core: Arc<MihomoCore>,
+}
+
+impl Drop for StopTransitionGuard {
+    fn drop(&mut self) {
+        let mut inner = self.core.lock();
+        self.core.controller_epoch.fetch_add(1, Ordering::SeqCst);
+        inner.stopping = false;
+    }
+}
+
 impl Default for CoreInner {
     fn default() -> Self {
         Self {
             state: CoreState::Stopped,
             busy: false,
+            stopping: false,
             pid: None,
             process_start: None,
             secret: String::new(),
@@ -668,6 +737,7 @@ impl Default for CoreInner {
             delays: HashMap::new(),
             kill_tx: None,
             traffic_cancel: None,
+            traffic_task: None,
             live_monitor_key: None,
             proxy_seen: HashMap::new(),
             proxy_upload_total: 0,
@@ -710,6 +780,8 @@ pub struct MihomoCore {
     session_path: PathBuf,
     core_path: Option<PathBuf>,
     http: reqwest::Client,
+    controller_gate: Arc<tokio::sync::RwLock<()>>,
+    controller_epoch: Arc<AtomicU64>,
 }
 
 impl MihomoCore {
@@ -719,6 +791,7 @@ impl MihomoCore {
         let session_path = runtime_dir.join("session.json");
         let http = reqwest::Client::builder()
             .no_proxy()
+            .pool_max_idle_per_host(0)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Arc::new(Self {
@@ -735,6 +808,8 @@ impl MihomoCore {
             session_path,
             core_path: options.core_path,
             http,
+            controller_gate: Arc::new(tokio::sync::RwLock::new(())),
+            controller_epoch: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -952,6 +1027,7 @@ impl MihomoCore {
     }
 
     pub fn add_process_log(&self, line: &str, stream_level: &str) {
+        record_tun_interface_from_log(line);
         let parsed = logparse::parse_line(line, stream_level);
         if parsed.message.starts_with("from ") {
             if let Some(access) = logparse::parse_xray_access(&parsed.message) {
@@ -1413,7 +1489,9 @@ impl MihomoCore {
         let (local, owns_process) = {
             let inner = self.lock();
             (
-                inner.busy || matches!(inner.state, CoreState::Starting | CoreState::Stopping),
+                inner.stopping
+                    || inner.busy
+                    || matches!(inner.state, CoreState::Starting | CoreState::Stopping),
                 inner.pid.is_some(),
             )
         };
@@ -1441,8 +1519,11 @@ impl MihomoCore {
     }
 
     pub fn attach_live_monitor(self: &Arc<Self>) -> bool {
-        if self.lock().pid.is_some() {
-            return false;
+        {
+            let inner = self.lock();
+            if inner.pid.is_some() || inner.stopping {
+                return false;
+            }
         }
         let Some(session) = self.live_session().filter(|session| !session.starting) else {
             return false;
@@ -1475,13 +1556,15 @@ impl MihomoCore {
             }
         } else {
             let (cancel_tx, cancel_rx) = watch::channel(false);
-            self.lock().traffic_cancel = Some(cancel_tx);
-            traffic::spawn_session(
+            let task = traffic::spawn_session(
                 self.session_path.clone(),
                 session.controller_port,
                 self.events.clone(),
                 cancel_rx,
             );
+            let mut inner = self.lock();
+            inner.traffic_cancel = Some(cancel_tx);
+            inner.traffic_task = Some(task);
             true
         };
         if attached {
@@ -1533,6 +1616,9 @@ impl MihomoCore {
     fn controller(&self) -> AppResult<Controller> {
         let owned = {
             let inner = self.lock();
+            if inner.stopping {
+                return Err(AppError::conflict("核心正在停止，请稍后重试"));
+            }
             (inner.secret.clone(), inner.pid.is_some())
         };
         let (secret, controller_port) = if !owned.1 {
@@ -1547,10 +1633,12 @@ impl MihomoCore {
         if secret.is_empty() {
             return Err(AppError::conflict("请先启动本地代理"));
         }
-        Ok(Controller::with_client(
+        Ok(Controller::with_client_gate(
             controller_port,
             &secret,
             self.http.clone(),
+            self.controller_gate.clone(),
+            self.controller_epoch.clone(),
         ))
     }
 
@@ -1657,6 +1745,8 @@ impl MihomoCore {
                 self.add_log(&format!("启动失败：{}", error.message), "error");
                 let mut cleanup_failed = false;
                 if had_child {
+                    let _stop_transition = self.begin_stop_transition();
+                    let _controller_guard = self.controller_gate.write().await;
                     self.lock().state = CoreState::Stopping;
                     if let Err(cleanup_error) = self.stop_child().await {
                         cleanup_failed = true;
@@ -1778,8 +1868,8 @@ impl MihomoCore {
         let session_exe = paths::canonical_path(&executable)
             .to_string_lossy()
             .to_string();
-        assert_port_free(mixed_port, lan_share)?;
-        assert_port_free(self.controller_port, false)?;
+        assert_port_free(self, generation, mixed_port, lan_share).await?;
+        assert_port_free(self, generation, self.controller_port, false).await?;
         let xray_socks_port = if kind == CoreKind::Xray {
             next_free_port(mixed_port, lan_share, &[self.controller_port])
         } else {
@@ -2338,6 +2428,9 @@ impl MihomoCore {
             if let Some(cancel) = inner.traffic_cancel.take() {
                 let _ = cancel.send(true);
             }
+            if let Some(task) = inner.traffic_task.take() {
+                task.abort();
+            }
             was_running = inner.state == CoreState::Running;
             unexpected = !matches!(inner.state, CoreState::Stopping | CoreState::Stopped);
             inner.state = CoreState::Stopped;
@@ -2618,18 +2711,37 @@ impl MihomoCore {
         ))
     }
 
+    async fn listening_ports(ports: &[u16]) -> Vec<u16> {
+        let wanted = ports.to_vec();
+        let mut found: Vec<u16> = tokio::task::spawn_blocking(move || proc::listening(&wanted))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
     async fn release_proxy_port(&self, tracked: &[TrackedCoreProcess], port: u16) -> AppResult<()> {
+        let mut ports = vec![port];
+        if self.controller_port != port && !ports.contains(&self.controller_port) {
+            ports.push(self.controller_port);
+        }
         let deadline = Instant::now() + Duration::from_secs(8);
-        let bind_deadline = Instant::now() + Duration::from_secs(2);
+        let listener_deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let mut lingering: Vec<TrackedCoreProcess> = tracked
                 .iter()
                 .filter(|process| self.tracked_process_alive(process))
                 .cloned()
                 .collect();
-            let mut owners = self.port_core_owners(port).await;
-            if let Some(error) = self.port_owner_conflict(&owners, tracked) {
-                return Err(error);
+            let mut owners = Vec::new();
+            for port in &ports {
+                let mut port_owners = self.port_core_owners(*port).await;
+                if let Some(error) = self.port_owner_conflict(&port_owners, tracked) {
+                    return Err(error);
+                }
+                owners.append(&mut port_owners);
             }
             lingering.append(&mut owners);
             lingering.sort_by_key(|process| process.pid);
@@ -2637,17 +2749,19 @@ impl MihomoCore {
                 left.pid == right.pid && left.process_start == right.process_start
             });
             if lingering.is_empty() {
-                if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                let listening = Self::listening_ports(&ports).await;
+                if listening.is_empty() {
                     return Ok(());
                 }
-                if Instant::now() >= bind_deadline {
-                    self.add_log(
-                        &format!(
-                            "核心进程已停止，但监听端口 {port} 仍被其他程序占用（非 vpn-cc 核心）"
-                        ),
-                        "warn",
-                    );
-                    return Ok(());
+                if Instant::now() >= listener_deadline {
+                    let port_list = listening
+                        .iter()
+                        .map(|port| port.to_string())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    return Err(AppError::internal(format!(
+                        "本机端口 {port_list} 仍被占用，无法完成核心停止"
+                    )));
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
@@ -2663,16 +2777,21 @@ impl MihomoCore {
                     .filter(|process| self.tracked_process_alive(process))
                     .cloned()
                     .collect();
-                let mut owners = self.port_core_owners(port).await;
-                if let Some(error) = self.port_owner_conflict(&owners, tracked) {
-                    return Err(error);
+                let mut owners = Vec::new();
+                for port in &ports {
+                    let mut port_owners = self.port_core_owners(*port).await;
+                    if let Some(error) = self.port_owner_conflict(&port_owners, tracked) {
+                        return Err(error);
+                    }
+                    owners.append(&mut port_owners);
                 }
                 remaining.append(&mut owners);
                 remaining.sort_by_key(|process| process.pid);
                 remaining.dedup_by(|left, right| {
                     left.pid == right.pid && left.process_start == right.process_start
                 });
-                if remaining.is_empty() && TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                let listening = Self::listening_ports(&ports).await;
+                if remaining.is_empty() && listening.is_empty() {
                     return Ok(());
                 }
                 let list = remaining
@@ -2680,10 +2799,20 @@ impl MihomoCore {
                     .map(|process| process.pid.to_string())
                     .collect::<Vec<_>>()
                     .join("、");
-                let detail = if list.is_empty() {
-                    format!("监听端口 {port} 仍被核心进程占用")
+                let listed = if listening.is_empty() {
+                    ports.clone()
                 } else {
-                    format!("监听端口 {port} 仍被核心进程占用（PID {list}）")
+                    listening
+                };
+                let port_list = listed
+                    .iter()
+                    .map(|port| port.to_string())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let detail = if list.is_empty() {
+                    format!("本机端口 {port_list} 仍被占用，无法完成核心停止")
+                } else {
+                    format!("监听端口 {port_list} 仍被核心进程占用（PID {list}）")
                 };
                 return Err(AppError::internal(detail));
             }
@@ -2709,7 +2838,17 @@ impl MihomoCore {
         self.stop_locked().await
     }
 
+    fn begin_stop_transition(self: &Arc<Self>) -> StopTransitionGuard {
+        self.lock().stopping = true;
+        self.controller_epoch.fetch_add(1, Ordering::SeqCst);
+        StopTransitionGuard { core: self.clone() }
+    }
+
     async fn stop_locked(self: &Arc<Self>) -> AppResult<()> {
+        let _stop_transition = self.begin_stop_transition();
+        let _controller_guard = self.controller_gate.write().await;
+        self.cancel_traffic_and_wait().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         if let Some(session) = self.foreign_session() {
             let owner_start = self.session_owner_start(&session);
             if matches!(session.mode.as_str(), HOST_MODE_WEB | HOST_MODE_TUI) {
@@ -2771,11 +2910,6 @@ impl MihomoCore {
             .as_ref()
             .is_some_and(|value| value.capture_mode == CaptureMode::Tun);
         self.emit_status();
-        if was_tun || tun_state_exists() {
-            if cleanup_tun_interface("停止前还原 TUN").await {
-                clear_tun_state();
-            }
-        }
         let child_error = self.stop_child().await.err();
         self.clear_xray_snapshot();
         let tun_restored = self
@@ -2905,28 +3039,40 @@ impl MihomoCore {
         Ok(())
     }
 
-    pub async fn restore_tun_for_exit(self: &Arc<Self>) -> AppResult<()> {
+    async fn restore_tun_network_config(self: &Arc<Self>) -> AppResult<bool> {
         let settings_tun = lock_store(&self.store).settings().capture_mode == CaptureMode::Tun;
         let live_tun = self
             .live_session()
             .is_some_and(|session| session.capture_mode == Some(CaptureMode::Tun));
         if !settings_tun && !live_tun && !tun_state_exists() {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(session) = self.foreign_session() {
             if session.mode == HOST_MODE_DAEMON {
                 let owner_start = self.session_owner_start(&session);
                 self.request_tun_restore(session.owner_pid, owner_start).await?;
-                self.reset_tun_capture_mode()?;
-                self.add_log("退出前已还原隧道网络配置", "info");
-                self.emit_status();
-                return Ok(());
+                return Ok(true);
             }
         }
         self.cleanup_tun_for_exit_strict().await?;
+        Ok(true)
+    }
+
+    pub async fn restore_tun_for_exit(self: &Arc<Self>) -> AppResult<()> {
+        if !self.restore_tun_network_config().await? {
+            return Ok(());
+        }
         self.reset_tun_capture_mode()?;
         self.add_log("退出前已还原隧道网络配置", "info");
         self.emit_status();
+        Ok(())
+    }
+
+    async fn restore_original_network_config(self: &Arc<Self>) -> AppResult<()> {
+        self.restore_tun_network_config().await?;
+        if self.system_proxy.status().enabled {
+            self.system_proxy.disable().await?;
+        }
         Ok(())
     }
 
@@ -3296,12 +3442,9 @@ impl MihomoCore {
     }
 
     async fn stop_child(&self) -> AppResult<()> {
+        self.cancel_traffic_and_wait().await;
         let (kill_tx, target) = {
             let mut inner = self.lock();
-            inner.live_monitor_key = None;
-            if let Some(cancel) = inner.traffic_cancel.take() {
-                let _ = cancel.send(true);
-            }
             let target = inner
                 .pid
                 .map(|pid| TrackedCoreProcess::new(pid, inner.process_start.clone()));
@@ -3503,7 +3646,7 @@ impl MihomoCore {
         let _transition = self.transition_lock.lock().await;
         let _stop = self.stop_lock.lock().await;
         if self.foreign_session().is_some() {
-            self.cancel_traffic();
+            self.cancel_traffic_and_wait().await;
             return Ok(());
         }
         let port = self.runtime_port();
@@ -3516,17 +3659,15 @@ impl MihomoCore {
             }
             return result;
         }
+        let _stop_transition = self.begin_stop_transition();
+        let _controller_guard = self.controller_gate.write().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         let tracked = self.tracked_core_processes();
         let was_tun = self
             .lock()
             .running_settings
             .as_ref()
             .is_some_and(|value| value.capture_mode == CaptureMode::Tun);
-        if was_tun || tun_state_exists() {
-            if cleanup_tun_interface("退出前还原 TUN").await {
-                clear_tun_state();
-            }
-        }
         {
             let mut inner = self.lock();
             inner.state = CoreState::Stopping;
@@ -3640,70 +3781,19 @@ impl MihomoCore {
     }
 
     pub async fn set_capture_mode(self: &Arc<Self>, mode: CaptureMode) -> AppResult<CaptureMode> {
-        if self.uses_macos_tun_helper() {
-            return self.set_capture_mode_via_helper(mode).await;
-        }
-        {
-            let mut store = lock_store(&self.store);
-            store.set_capture_mode(mode)?;
-        }
-        self.add_log(&format!("接管模式已切换为 {}", mode.label()), "info");
-        if let Err(error) = self.restart().await {
-            return Err(AppError::conflict(format!(
-                "接管模式已保存，但重启核心失败：{}",
-                error.message
-            )));
-        }
-        Ok(mode)
-    }
-
-    async fn set_capture_mode_via_helper(
-        self: &Arc<Self>,
-        mode: CaptureMode,
-    ) -> AppResult<CaptureMode> {
         let previous = lock_store(&self.store).settings().capture_mode;
         if mode == previous {
             return Ok(mode);
         }
-        if mode == CaptureMode::Tun {
-            crate::helper::ensure_tun_helper()?;
-            let was_running = self.is_running();
-            if was_running {
-                self.stop().await?;
-            }
-            {
-                let mut store = lock_store(&self.store);
-                store.set_capture_mode(mode)?;
-            }
-            self.add_log(&format!("接管模式已切换为 {}", mode.label()), "info");
-            if was_running {
-                if let Err(error) = crate::helper::start_tun_daemon() {
-                    let _ = lock_store(&self.store).set_capture_mode(previous);
-                    if let Err(restore_error) = self.start().await {
-                        self.add_log(
-                            &format!(
-                                "恢复{}模式失败：{}",
-                                previous.label(),
-                                restore_error.message
-                            ),
-                            "error",
-                        );
-                    }
-                    return Err(AppError::conflict(format!(
-                        "隧道模式启动失败，已恢复{}模式：{}",
-                        previous.label(),
-                        error.message
-                    )));
-                }
-                self.attach_live_monitor();
-            }
-            self.emit_status();
-            return Ok(mode);
+        let helper_bundle = self.uses_macos_tun_helper();
+        if helper_bundle && mode == CaptureMode::Tun {
+            crate::helper::ensure_tun_helper_once()?;
         }
         let was_running = self.is_running();
-        let hosted = self.hosted_by_daemon();
-        if hosted {
+        let should_stop = was_running || self.owns_core_process() || self.is_busy();
+        if should_stop {
             self.stop().await?;
+            self.restore_original_network_config().await?;
         }
         {
             let mut store = lock_store(&self.store);
@@ -3711,11 +3801,20 @@ impl MihomoCore {
         }
         self.add_log(&format!("接管模式已切换为 {}", mode.label()), "info");
         if was_running {
-            if let Err(error) = self.start().await {
+            let result = if helper_bundle && mode == CaptureMode::Tun {
+                crate::helper::start_tun_daemon()
+            } else {
+                self.start().await
+            };
+            if let Err(error) = result {
+                self.emit_status();
                 return Err(AppError::conflict(format!(
                     "接管模式已保存，但重启核心失败：{}",
                     error.message
                 )));
+            }
+            if helper_bundle && mode == CaptureMode::Tun {
+                self.attach_live_monitor();
             }
         }
         self.emit_status();
@@ -4364,9 +4463,8 @@ impl MihomoCore {
             .map(|tags| tags.tags().into_iter().collect())
             .unwrap_or_default();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
-        self.lock().traffic_cancel = Some(cancel_tx);
         let core = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut previous: Option<(u64, u64, Instant)> = None;
             loop {
                 if *cancel_rx.borrow() {
@@ -4442,18 +4540,23 @@ impl MihomoCore {
                 }
             }
         });
+        let mut inner = self.lock();
+        inner.traffic_cancel = Some(cancel_tx);
+        inner.traffic_task = Some(task);
     }
 
     fn start_traffic(&self, secret: &str) {
         self.cancel_traffic();
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        self.lock().traffic_cancel = Some(cancel_tx);
-        traffic::spawn(
+        let task = traffic::spawn(
             self.controller_port,
             secret.to_string(),
             self.events.clone(),
             cancel_rx,
         );
+        let mut inner = self.lock();
+        inner.traffic_cancel = Some(cancel_tx);
+        inner.traffic_task = Some(task);
     }
 
     fn cancel_traffic(&self) {
@@ -4461,6 +4564,29 @@ impl MihomoCore {
         inner.live_monitor_key = None;
         if let Some(cancel) = inner.traffic_cancel.take() {
             let _ = cancel.send(true);
+        }
+        if let Some(task) = inner.traffic_task.take() {
+            task.abort();
+        }
+    }
+
+    async fn cancel_traffic_and_wait(&self) {
+        let (cancel, task) = {
+            let mut inner = self.lock();
+            inner.live_monitor_key = None;
+            (inner.traffic_cancel.take(), inner.traffic_task.take())
+        };
+        if let Some(cancel) = cancel {
+            let _ = cancel.send(true);
+        }
+        if let Some(mut task) = task {
+            if tokio::time::timeout(Duration::from_millis(600), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
@@ -4722,20 +4848,62 @@ fn parse_xray_stats_output_for(output: &str, proxy_tags: &HashSet<String>) -> Op
     found.then_some((up, down))
 }
 
-fn assert_port_free(port: u16, lan_share: bool) -> AppResult<()> {
+async fn assert_port_free(
+    core: &MihomoCore,
+    generation: u64,
+    port: u16,
+    lan_share: bool,
+) -> AppResult<()> {
     let host = if lan_share {
         std::net::Ipv4Addr::UNSPECIFIED
     } else {
         std::net::Ipv4Addr::LOCALHOST
     };
-    match TcpListener::bind((host, port)) {
-        Ok(listener) => {
-            drop(listener);
-            Ok(())
+    let deadline = Instant::now() + Duration::from_secs(65);
+    loop {
+        core.ensure_start_generation(generation)?;
+        match TcpListener::bind((host, port)) {
+            Ok(listener) => {
+                drop(listener);
+                return Ok(());
+            }
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    return Err(AppError::conflict(format!(
+                        "本机端口 {port} 已被占用或无权限监听；请关闭占用程序或更换端口后重试"
+                    )));
+                }
+                let listening =
+                    tokio::task::spawn_blocking(move || proc::listening(&[port]))
+                        .await
+                        .unwrap_or_default();
+                if listening.contains(&port) {
+                    return Err(AppError::conflict(format!(
+                        "本机端口 {port} 已被占用；请关闭占用程序后重试"
+                    )));
+                }
+                if !lan_share
+                    && matches!(
+                        tokio::time::timeout(
+                            Duration::from_millis(150),
+                            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    )
+                {
+                    return Err(AppError::conflict(format!(
+                        "本机端口 {port} 已被占用；请关闭占用程序后重试"
+                    )));
+                }
+                if Instant::now() >= deadline {
+                    return Err(AppError::conflict(format!(
+                        "本机端口 {port} 仍处于释放等待中，请稍后重试"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
         }
-        Err(_) => Err(AppError::conflict(format!(
-            "本机端口 {port} 已被占用；请关闭占用程序后重试"
-        ))),
     }
 }
 

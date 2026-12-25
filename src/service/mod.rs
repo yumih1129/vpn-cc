@@ -1177,7 +1177,8 @@ impl ControlService {
             loop {
                 ticker.tick().await;
                 let running = service.core.is_running();
-                if running {
+                let transitioning = service.core.is_transitioning();
+                if running && !transitioning {
                     service.core.attach_live_monitor();
                 }
                 if was_running && !running {
@@ -1247,17 +1248,19 @@ impl ControlService {
                     service.send(ServiceEvent::Logs(logs));
                 }
 
-                if running {
+                if running && !transitioning {
                     let connections = service.core.get_connections().await;
-                    if service.core.is_running() {
+                    if service.core.is_running() && !service.core.is_transitioning() {
                         service.send(ServiceEvent::Connections(connections));
                     }
                 }
 
                 nodes_tick = nodes_tick.wrapping_add(1);
-                if nodes_tick % 2 == 0 {
+                if nodes_tick % 2 == 0 && !transitioning {
                     let nodes = service.core.list_nodes().await;
-                    service.send(ServiceEvent::Nodes(nodes));
+                    if !service.core.is_transitioning() {
+                        service.send(ServiceEvent::Nodes(nodes));
+                    }
                 }
             }
         });
