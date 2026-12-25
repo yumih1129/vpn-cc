@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=vpn-cc
+Comment=多核心本地代理控制台（mihomo / xray / sing-box）
+Exec=vpn-cc
+Icon=vpn-cc
+Terminal=true
+Categories=Network;

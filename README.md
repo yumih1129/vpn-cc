@@ -342,7 +342,7 @@ mv vpn-cc-0.2.3-macos-arm64 vpn-cc
 仅编译：
 
 ```bash
-bash scripts/build-web.sh        # 构建 Web UI → web/dist（PowerShell: .\scripts\build-web.ps1）
+bash scripts/common/build-web.sh        # 构建 Web UI → web/dist（PowerShell: .\scripts\common\build-web.ps1）
 cargo build --release
 ```
 
@@ -351,21 +351,33 @@ cargo build --release
 一键打包（自动执行 Web UI 构建、Release 编译并输出到 `dist/`）：
 
 ```bash
-bash scripts/package-mac.sh      # macOS  → dist/vpn-cc
-bash scripts/package-linux.sh    # Linux  → dist/vpn-cc
-.\scripts\package.ps1            # Windows → dist\vpn-cc.exe
+bash scripts/macos/package.sh      # macOS  → dist/vpn-cc
+bash scripts/linux/package.sh      # Linux  → dist/vpn-cc
+.\scripts\windows\package.ps1      # Windows → dist\vpn-cc.exe
 ```
 
-- 打包脚本会先识别并停止本项目正在运行的实例（包括 `dist/` 下使用自定义输出名的产物），只处理仓库目录内进程并校验进程身份，不误杀其他 `vpn-cc` 或无关进程；无法确认退出时中止打包。`scripts\package.cmd` 是 `package.ps1` 的转发入口，具有相同行为。
+- 打包脚本会先识别并停止本项目正在运行的实例（包括 `dist/` 下使用自定义输出名的产物），只处理仓库目录内进程并校验进程身份，不误杀其他 `vpn-cc` 或无关进程；无法确认退出时中止打包。普通权限下若检测到疑似以管理员 / root 权限运行且无法验证路径或停止的 `vpn-cc` 进程，脚本会输出 PID 并中止打包，需先停止实例或使用对应管理员 / root 终端重新执行。`scripts\windows\package.cmd` 是 `package.ps1` 的转发入口，具有相同行为。
 - 脚本将前端资源嵌入可执行文件，最终产物仍是单一文件，无需随包携带前端静态目录；产物先写入 `dist/` 临时文件，完成权限 / 签名处理后原子替换目标文件。
 - 打包脚本默认输出 `vpn-cc`（Windows 为 `vpn-cc.exe`）；也可传入输出名直接得到 Release 附件名（Windows 自动补 `.exe`）。输出名仅允许字母、数字、`.`、`_`、`+`、`-`，且首字符必须是字母或数字：
 
 ```bash
-bash scripts/package-mac.sh vpn-cc-0.2.3-macos-arm64
-bash scripts/package-linux.sh vpn-cc-0.2.3-linux-x64
-.\scripts\package.ps1 -Name vpn-cc-0.2.3-windows-x64
-scripts\package.cmd vpn-cc-0.2.3-windows-x64
+bash scripts/macos/package.sh vpn-cc-0.2.3-macos-arm64
+bash scripts/linux/package.sh vpn-cc-0.2.3-linux-x64
+.\scripts\windows\package.ps1 -Name vpn-cc-0.2.3-windows-x64
+scripts\windows\package.cmd vpn-cc-0.2.3-windows-x64
 ```
+
+带图标的打包脚本保留上述裸单文件产物不变，并在 `dist/` 额外生成对应平台的图标产物：
+
+```bash
+bash scripts/macos/package-icon.sh      # macOS  → dist/vpn-cc.app、dist/vpn-cc.app.zip
+bash scripts/linux/package-icon.sh      # Linux  → dist/vpn-cc-linux-icon/、dist/vpn-cc-linux-icon.tar.gz
+.\scripts\windows\package-icon.ps1      # Windows → 带图标的 dist\vpn-cc.exe
+scripts\windows\package-icon.cmd        # Windows cmd 转发入口，行为与 package-icon.ps1 相同
+```
+
+- 图标资源位于 `src/assets/icons/`；Windows 通过 `build.rs` 仅在 `package-icon.ps1` 设置 `VPN_CC_EMBED_ICON=1` 时写入 PE 资源，macOS 将 `AppIcon.icns` 与 `Info.plist` 写入 `.app`，Linux 生成含 `vpn-cc.desktop`、`hicolor` 图标与 `install.sh` 的目录和压缩包。
+- Linux 图标包进入 `dist/vpn-cc-linux-icon/` 后执行 `bash install.sh`，将程序、启动器与图标安装到当前用户目录（`~/.local/share/vpn-cc`、`~/.local/share/applications`、`~/.local/share/icons/hicolor` 与 `~/.local/bin/vpn-cc`）。
 
 上传到 Release 时即用上述附件名；也可用 `gh release upload v0.2.3 dist/vpn-cc#vpn-cc-0.2.3-macos-arm64` 上传时改名。
 
@@ -378,20 +390,20 @@ cd web && pnpm dev                          # Vite 开发服务器，代理 /api
 
 ### 清理构建与打包产物
 
-与打包脚本对应，可直接运行一键清理脚本。默认先停止本项目运行中的实例，再清理 `build/`、`dist/`、`web/dist/`；`-Deps` / `--deps` 同时清理 `web/node_modules`，`-NoStop` / `--no-stop` 跳过停止步骤。脚本不会删除 `data/`、`config/`、`core/` 等运行数据。
+与打包脚本对应，可直接运行一键清理脚本。默认先停止本项目运行中的实例，再清理 `build/`、`dist/`、`web/dist/`；`-Deps` / `--deps` 同时清理 `web/node_modules`。`-NoStop` / `--no-stop` 跳过自动停止步骤，但仍会检查运行状态，检测到运行实例或疑似管理员 / root 实例时输出 PID 并中止清理。脚本不会删除 `data/`、`config/`、`core/` 等运行数据。
 
 ```powershell
 # Windows：PowerShell 或 cmd
-.\scripts\clean.ps1 [-Deps] [-NoStop]
-scripts\clean.cmd [-Deps] [-NoStop]
+.\scripts\windows\clean.ps1 [-Deps] [-NoStop]
+scripts\windows\clean.cmd [-Deps] [-NoStop]
 ```
 
 ```bash
 # macOS
-bash scripts/clean-mac.sh [--deps] [--no-stop]
+bash scripts/macos/clean.sh [--deps] [--no-stop]
 
 # Linux
-bash scripts/clean-linux.sh [--deps] [--no-stop]
+bash scripts/linux/clean.sh [--deps] [--no-stop]
 ```
 
 如需手动清理，等价目标为 `build/`、`dist/`、`web/dist/`；加上 `web/node_modules/` 时会同时清理前端依赖。

@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 
 usage() {
-  echo "usage: bash scripts/package-linux.sh [--stop-only] [output-name]"
+  echo "usage: bash scripts/linux/package.sh [--stop-only|--check-only] [output-name]"
   echo "  output-name defaults to vpn-cc; written to dist/<output-name>"
-  echo "  --stop-only  stop running vpn-cc instances and exit"
+  echo "  --stop-only   stop running vpn-cc instances and exit"
+  echo "  --check-only  check for running vpn-cc instances and exit without stopping"
 }
 
 stop_only=0
+check_only=0
 case "${1:-}" in
   -h|--help)
     usage
@@ -20,8 +22,12 @@ case "${1:-}" in
     stop_only=1
     shift
     ;;
+  --check-only)
+    check_only=1
+    shift
+    ;;
 esac
-if [ "$stop_only" -ne 0 ] && [ "$#" -gt 0 ]; then
+if { [ "$stop_only" -ne 0 ] || [ "$check_only" -ne 0 ]; } && [ "$#" -gt 0 ]; then
   echo "unexpected argument: '$1'" >&2
   usage >&2
   exit 1
@@ -43,11 +49,11 @@ if [ "$invalid_name" -ne 0 ]; then
 fi
 
 if [ "$(uname -s)" != "Linux" ]; then
-  echo "package-linux.sh runs on Linux only (current: $(uname -s))" >&2
+  echo "package.sh runs on Linux only (current: $(uname -s))" >&2
   exit 1
 fi
 
-if [ "$stop_only" -eq 0 ]; then
+if [ "$stop_only" -eq 0 ] && [ "$check_only" -eq 0 ]; then
   if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
     echo "cargo/rustc not found; install the Rust toolchain first (see README: 安装)" >&2
     exit 1
@@ -61,6 +67,29 @@ is_project_vpn_exe() {
     "$root"/dist/*|"$root"/build/debug/vpn-cc|"$root"/build/release/vpn-cc) return 0 ;;
   esac
   return 1
+}
+
+matches_vpn_process_name() {
+  local comm="$1" prefix="${name:0:15}"
+  case "$comm" in
+    vpn-cc|vpn-cc.exe|vpn-cc-*) return 0 ;;
+  esac
+  [ -n "$comm" ] && [ "$comm" = "$prefix" ]
+}
+
+collect_suspected_vpn_pids() {
+  local proc pid exe comm
+  for proc in /proc/[0-9]*; do
+    [ -d "$proc" ] || continue
+    pid="${proc#/proc/}"
+    exe="$(readlink "$proc/exe" 2>/dev/null || true)"
+    [ -n "$exe" ] && continue
+    pid_is_running "$pid" || continue
+    comm="$(cat "$proc/comm" 2>/dev/null | tr -d '\r\n' || true)"
+    if matches_vpn_process_name "$comm"; then
+      echo "$pid"
+    fi
+  done | sort -u
 }
 
 collect_vpn_pids() {
@@ -158,12 +187,23 @@ EOF
 }
 
 stop_running_vpn() {
-  local pids pid child raw_pids target_records exe start i
+  local pids pid child raw_pids target_records exe start i suspected
+  suspected="$(collect_suspected_vpn_pids)"
+  if [ -n "$suspected" ]; then
+    echo "detected vpn-cc process(es) that cannot be inspected (PID $(printf '%s' "$suspected" | tr '\n' ' ')); they may be running as root. Stop them with 'vpn-cc web stop' / 'vpn-cc stop' or rerun packaging as root." >&2
+    return 1
+  fi
   pids="$(collect_vpn_pids)"
   if [ -z "$pids" ]; then
     echo "vpn-cc is not running."
     return 0
   fi
+  for pid in $pids; do
+    if ! kill -0 "$pid" 2>/dev/null && pid_is_running "$pid"; then
+      echo "detected vpn-cc process(es) that cannot be stopped (PID $pid); they may be running as root. Stop them with 'vpn-cc web stop' / 'vpn-cc stop' or rerun packaging as root." >&2
+      return 1
+    fi
+  done
   echo "vpn-cc is running (PID $(printf '%s' "$pids" | tr '\n' ' ')); stopping..."
   raw_pids=""
   for pid in $pids; do
@@ -218,12 +258,35 @@ EOF
   return 1
 }
 
+check_running_vpn() {
+  local suspected pids
+  suspected="$(collect_suspected_vpn_pids)"
+  if [ -n "$suspected" ]; then
+    echo "detected vpn-cc process(es) that cannot be inspected (PID $(printf '%s' "$suspected" | tr '\n' ' ')); they may be running as root. Stop them with 'vpn-cc web stop' / 'vpn-cc stop' or rerun as root." >&2
+    return 1
+  fi
+  pids="$(collect_vpn_pids)"
+  if [ -n "$pids" ]; then
+    echo "vpn-cc is running (PID $(printf '%s' "$pids" | tr '\n' ' ')); stop it before cleaning, or run cleanup without --no-stop." >&2
+    return 1
+  fi
+  echo "vpn-cc is not running."
+  return 0
+}
+
+if [ "$check_only" -ne 0 ]; then
+  if ! check_running_vpn; then
+    exit 1
+  fi
+  exit 0
+fi
+
 stop_running_vpn
 if [ "$stop_only" -ne 0 ]; then
   exit 0
 fi
 
-if ! bash scripts/build-web.sh; then
+if ! bash "$root/scripts/common/build-web.sh"; then
   echo "Web UI build failed" >&2
   exit 1
 fi

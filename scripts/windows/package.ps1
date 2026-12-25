@@ -1,7 +1,8 @@
 param(
     [string]$Name = 'vpn-cc',
     [switch]$SkipBuild,
-    [switch]$StopOnly
+    [switch]$StopOnly,
+    [switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,7 +39,7 @@ function Resolve-RealPath {
     return $item.FullName
 }
 
-$root = Resolve-RealPath (Split-Path -Parent $PSScriptRoot)
+$root = Resolve-RealPath (Join-Path $PSScriptRoot '..\..')
 Set-Location -LiteralPath $root
 
 if ($env:OS -ne 'Windows_NT') {
@@ -46,7 +47,7 @@ if ($env:OS -ne 'Windows_NT') {
 }
 
 if ([string]::IsNullOrWhiteSpace($Name) -or $Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*\z') {
-    throw "invalid output name: '$Name'; usage: .\scripts\package.ps1 [-Name <name>] [-SkipBuild]"
+    throw "invalid output name: '$Name'; usage: .\scripts\windows\package.ps1 [-Name <name>] [-SkipBuild]"
 }
 $outName = if ($Name.EndsWith('.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
     $Name
@@ -69,6 +70,20 @@ function Get-ProcessPath {
     }
 }
 
+function Test-VpnCcProcessName {
+    param([System.Diagnostics.Process]$Process)
+
+    try {
+        $name = $Process.ProcessName
+        if ([string]::IsNullOrWhiteSpace($name)) { return $false }
+        if ($name -like 'vpn-cc*') { return $true }
+        $current = [System.IO.Path]::GetFileNameWithoutExtension($outName)
+        return $name.Equals($current, [System.StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
 function Get-RunningVpnCc {
     $distPath = Join-Path $root 'dist'
     $distDir = if (Test-Path -LiteralPath $distPath) {
@@ -82,24 +97,47 @@ function Get-RunningVpnCc {
     ) | ForEach-Object {
         if (Test-Path -LiteralPath $_) { Resolve-RealPath $_ } else { [System.IO.Path]::GetFullPath($_) }
     }
-    Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    $running = @()
+    $suspected = @()
+    foreach ($proc in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $path = $null
         try {
-            if ([string]::IsNullOrWhiteSpace($_.Path)) { return $false }
-            $path = Resolve-RealPath $_.Path
-            $parent = [System.IO.Path]::GetDirectoryName($path)
+            if (-not [string]::IsNullOrWhiteSpace($proc.Path)) {
+                $path = $proc.Path
+            }
+        } catch {
+            $path = $null
+        }
+        if ([string]::IsNullOrWhiteSpace($path)) {
+            if (Test-VpnCcProcessName $proc) {
+                $suspected += $proc
+            }
+            continue
+        }
+        try {
+            $resolved = Resolve-RealPath $path
+            $parent = [System.IO.Path]::GetDirectoryName($resolved)
             if ($parent.Equals($distDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-                return $true
+                $running += $proc
+                continue
             }
             foreach ($target in $buildTargets) {
-                if ($path.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    return $true
+                if ($resolved.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $running += $proc
+                    break
                 }
             }
-            return $false
         } catch {
-            return $false
+            if (Test-VpnCcProcessName $proc) {
+                $suspected += $proc
+            }
         }
     }
+    if ($suspected.Count -gt 0) {
+        $pids = ($suspected | ForEach-Object { $_.Id } | Sort-Object -Unique) -join ', '
+        throw "detected vpn-cc process(es) that cannot be inspected (PID $pids); they may be running as administrator. Stop them with 'vpn-cc web stop' / 'vpn-cc stop', or rerun from an administrator terminal."
+    }
+    return $running
 }
 
 function Test-ProcessIdentity {
@@ -201,6 +239,15 @@ function Stop-RunningVpnCc {
     Write-Host 'vpn-cc stopped.'
 }
 
+if ($CheckOnly) {
+    $running = @(Get-RunningVpnCc)
+    if ($running.Count -gt 0) {
+        $pids = ($running | ForEach-Object { $_.Id }) -join ', '
+        throw "vpn-cc is running (PID $pids); stop it before cleaning, or run cleanup without -NoStop."
+    }
+    Write-Host 'vpn-cc is not running.'
+    return
+}
 Stop-RunningVpnCc
 if ($StopOnly) {
     return
@@ -211,7 +258,7 @@ if (-not $SkipBuild) {
         -not (Get-Command rustc -ErrorAction SilentlyContinue)) {
         throw 'cargo/rustc not found; install the Rust toolchain first (see README: 安装)'
     }
-    & (Join-Path $PSScriptRoot 'build-web.ps1')
+    & (Join-Path $PSScriptRoot '..\common\build-web.ps1')
     if ($LASTEXITCODE -ne 0) { throw 'Web UI build failed' }
     & cargo build --release --message-format short
     if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed' }

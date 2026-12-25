@@ -7,9 +7,9 @@ param(
 $ErrorActionPreference = 'Stop'
 
 function Show-Usage {
-    Write-Host 'usage: .\scripts\clean.ps1 [-Deps] [-NoStop]'
+    Write-Host 'usage: .\scripts\windows\clean.ps1 [-Deps] [-NoStop]'
     Write-Host '  -Deps    also remove web\node_modules'
-    Write-Host '  -NoStop  skip stopping running vpn-cc processes before cleanup'
+    Write-Host '  -NoStop  skip stopping running vpn-cc processes; cleanup still aborts if any are detected'
 }
 
 if ($Help) {
@@ -21,13 +21,15 @@ if ($env:OS -ne 'Windows_NT') {
     throw 'clean.ps1 runs on Windows only.'
 }
 
-$root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 
-if (-not $NoStop) {
-    $stopScript = Join-Path $PSScriptRoot 'package.ps1'
-    if (-not (Test-Path -LiteralPath $stopScript -PathType Leaf)) {
-        throw "cannot find stop helper: $stopScript"
-    }
+$stopScript = Join-Path $PSScriptRoot 'package.ps1'
+if (-not (Test-Path -LiteralPath $stopScript -PathType Leaf)) {
+    throw "cannot find stop helper: $stopScript"
+}
+if ($NoStop) {
+    & $stopScript -CheckOnly
+} else {
     & $stopScript -StopOnly
 }
 

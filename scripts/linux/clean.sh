@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 
 usage() {
-  echo "usage: bash scripts/clean-linux.sh [--deps] [--no-stop]"
+  echo "usage: bash scripts/linux/clean.sh [--deps] [--no-stop]"
   echo "  --deps     also remove web/node_modules"
-  echo "  --no-stop  skip stopping running vpn-cc processes before cleanup"
+  echo "  --no-stop  skip stopping running vpn-cc processes; cleanup still aborts if any are detected"
 }
 
 deps=0
@@ -33,12 +33,14 @@ for arg in "$@"; do
 done
 
 if [ "$(uname -s)" != "Linux" ]; then
-  echo "clean-linux.sh runs on Linux only (current: $(uname -s))" >&2
+  echo "clean.sh runs on Linux only (current: $(uname -s))" >&2
   exit 1
 fi
 
 if [ "$no_stop" -eq 0 ]; then
-  bash "$root/scripts/package-linux.sh" --stop-only
+  bash "$root/scripts/linux/package.sh" --stop-only
+else
+  bash "$root/scripts/linux/package.sh" --check-only
 fi
 
 targets=(build dist web/dist)

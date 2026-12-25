@@ -16,7 +16,7 @@ set "clean_exit=%errorlevel%"
 exit /b %clean_exit%
 
 :help
-echo usage: scripts\clean.cmd [-Deps] [-NoStop]
+echo usage: scripts\windows\clean.cmd [-Deps] [-NoStop]
 echo   -Deps    also remove web\node_modules
-echo   -NoStop  skip stopping running vpn-cc processes before cleanup
+echo   -NoStop  skip stopping running vpn-cc processes; cleanup still aborts if any are detected
 exit /b 0
