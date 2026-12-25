@@ -29,7 +29,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     let columns =
         Layout::horizontal([Constraint::Length(LEFT_WIDTH), Constraint::Min(44)]).split(area);
-    let left = Layout::vertical([Constraint::Min(9), Constraint::Length(5)]).split(columns[0]);
+    let left = Layout::vertical([Constraint::Min(9), Constraint::Length(6)]).split(columns[0]);
     sidebar(frame, left[0], app);
     status_panel(frame, left[1], app);
     view_panel(frame, columns[1], app);
@@ -169,7 +169,7 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
     let block = panel_block(theme, "状态");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height < 3 {
+    if inner.height < 4 {
         return;
     }
     let status = &app.status;
@@ -182,9 +182,26 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
         ProxyMode::Rule => theme.accent,
         ProxyMode::Global => theme.warn,
     };
+    let capture_mode = {
+        let store = crate::store::lock_store(&app.store);
+        store.settings().capture_mode
+    };
+    let capture_color = match capture_mode {
+        crate::config::CaptureMode::Tun => theme.accent,
+        crate::config::CaptureMode::SystemProxy => theme.warn,
+    };
     let lines = vec![
         Line::from(vec![
-            Span::styled(" 代理模式：", Style::default().fg(theme.muted)),
+            Span::styled(" 接管模式：", Style::default().fg(theme.muted)),
+            Span::styled(
+                capture_mode.label(),
+                Style::default()
+                    .fg(capture_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" 路由模式：", Style::default().fg(theme.muted)),
             Span::styled(
                 status.proxy_mode.label(),
                 Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
@@ -208,6 +225,14 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn view_hint(app: &App) -> &'static str {
+    if app.view == View::Subscription {
+        if app.subscription_editing {
+            return "Enter 保存 Esc 取消";
+        }
+        if app.subscription_focus == crate::app::SubscriptionField::Subscription {
+            return "↑↓ 选择 Enter 切换/刷新 a 添加 e 编辑 d 删除 r 刷新订阅 x 重置默认规则";
+        }
+    }
     if app.view == View::Core {
         match app.core_focus {
             crate::app::CoreField::Cdn => {
@@ -217,6 +242,7 @@ fn view_hint(app: &App) -> &'static str {
                 return "↑↓ 选择 Enter 下载 u 检查/更新 Esc 取消下载"
             }
             crate::app::CoreField::Lan => return "←→/Enter 切换局域共享 r 刷新状态",
+            crate::app::CoreField::Capture => return "←→/Enter 切换接管模式",
             crate::app::CoreField::Storage => {
                 return "↑↓ 选择存储项 Enter 编辑/保存 Esc 取消";
             }

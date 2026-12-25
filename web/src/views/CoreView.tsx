@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { toast } from '@/lib/toast'
 import {
   ArrowRightLeft,
+  Check,
   CheckCircle2,
   CircleAlert,
   CloudDownload,
@@ -207,6 +208,19 @@ export function CoreView({
     void run(`install-${kind}`, () => api.installCore(kind, force))
   const startGeoInstall = (force: boolean) =>
     void run('install-geo', () => api.installGeo(force))
+  const cancelCoreDownload = (kind: string, job?: Job) => {
+    const key = `cancel-${job?.id ?? kind}`
+    void run(key, () => (job ? api.cancelJob(job.id) : api.cancelDownload(kind)))
+  }
+  const refreshCoreDownload = (kind: string) => {
+    void run(`refresh-${kind}`, () => api.restartDownload(kind))
+  }
+  const rowActionBusy = (kind: string, job?: Job) =>
+    busy !== null &&
+    (busy === `install-${kind}` ||
+      busy === `use-${kind}` ||
+      busy === `refresh-${kind}` ||
+      busy === `cancel-${job?.id ?? kind}`)
 
   const saveCoreDir = async () => {
     const result = await run('core-dir', () => api.patchConfig({ coreDir: coreDir.trim() }))
@@ -820,6 +834,69 @@ export function CoreView({
       <Card className="gap-0">
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
+            <Network className="h-4 w-4" /> 接管模式
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-3 sm:grid-cols-2">
+          {(
+            [
+              {
+                value: 'system-proxy',
+                label: '系统代理',
+                description: '仅对主动读取并遵循系统代理设置的应用生效',
+              },
+              {
+                value: 'tun',
+                label: '隧道模式',
+                description: '通过虚拟网络接口并按系统路由接管设备流量',
+              },
+            ] as const
+          ).map((mode) => {
+            const selected = config.captureMode === mode.value
+            return (
+              <button
+                key={mode.value}
+                type="button"
+                aria-pressed={selected}
+                disabled={busy !== null}
+                onClick={() => {
+                  if (selected || busy !== null) return
+                  void run(`capture-${mode.value}`, () =>
+                    api.patchConfig({ captureMode: mode.value }),
+                  )
+                }}
+                className={cn(
+                  'flex w-full flex-col gap-1 rounded-2xl border px-4 py-3 text-left transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/30 disabled:cursor-not-allowed disabled:opacity-60',
+                  selected
+                    ? 'border-primary/50 bg-primary/10 text-foreground ring-1 ring-primary/25'
+                    : 'border-border bg-card hover:border-primary/30 hover:bg-muted/40',
+                )}
+              >
+                <span className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-medium">{mode.label}</span>
+                  <span
+                    className={cn(
+                      'flex size-4 shrink-0 items-center justify-center rounded-full border',
+                      selected
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : 'border-muted-foreground/40',
+                    )}
+                  >
+                    {selected && <Check className="size-3" />}
+                  </span>
+                </span>
+                <span className="text-xs leading-snug text-muted-foreground">
+                  {mode.description}
+                </span>
+              </button>
+            )
+          })}
+        </CardContent>
+      </Card>
+
+      <Card className="gap-0">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
             <FolderOpen className="h-4 w-4" /> 存储位置
           </CardTitle>
         </CardHeader>
@@ -875,13 +952,16 @@ export function CoreView({
             })}
           </div>
           <div className="flex flex-col gap-2 sm:flex-row">
-            <Input
-              ref={mirrorInputRef}
-              value={mirrorInput}
-              onChange={(event) => setMirrorInput(event.target.value)}
-              placeholder="https://mirror.example.com/ 或 https://mirror.example.com/{url}"
-              className="font-mono text-xs"
-            />
+            <div className="relative min-w-0 flex-1">
+              <Globe2 className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                ref={mirrorInputRef}
+                value={mirrorInput}
+                onChange={(event) => setMirrorInput(event.target.value)}
+                placeholder="https://mirror.example.com/ 或 https://mirror.example.com/{url}"
+                className="pl-8 font-mono text-xs"
+              />
+            </div>
             <div className="flex shrink-0 gap-2">
               <Button
                 disabled={busy !== null || mirrorInput.trim().length === 0}
@@ -1023,7 +1103,9 @@ export function CoreView({
                   const rowStatus = job ? 'downloading' : core.status
                   const rowStatusLabel = job ? '下载中' : core.statusLabel
                   const percent = job?.percent ?? (core.status === 'ready' ? 100 : 0)
-                  const selectable = rowStatus !== 'downloading' && !(core.active && coreLocked)
+                  const downloading = rowStatus === 'downloading'
+                  const rowBusy = rowActionBusy(core.kind, job)
+                  const selectable = !downloading && !(core.active && coreLocked)
                   const selected = selectable && selectedTargets.includes(core.kind)
                   return (
                     <TableRow
@@ -1037,7 +1119,7 @@ export function CoreView({
                           className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
                           aria-label={`选择 ${core.label}`}
                           checked={selected}
-                          disabled={!selectable || busy !== null}
+                          disabled={!selectable || rowBusy}
                           onChange={(event) =>
                             toggleTargetSelection(core.kind, event.target.checked)
                           }
@@ -1070,26 +1152,35 @@ export function CoreView({
                       </TableCell>
                       <TableCell className="text-center">
                         <div className="flex items-center justify-center gap-1">
-                          {job ? (
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                              disabled={busy !== null}
-                              onClick={() =>
-                                void run(`cancel-${job.id}`, () => api.cancelJob(job.id))
-                              }
-                              aria-label="取消下载"
-                            >
-                              <X />
-                            </Button>
+                          {downloading ? (
+                            <>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                disabled={rowBusy}
+                                onClick={() => cancelCoreDownload(core.kind, job)}
+                                aria-label="取消下载"
+                              >
+                                <X />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                disabled={rowBusy}
+                                onClick={() => refreshCoreDownload(core.kind)}
+                                aria-label={`刷新下载 ${core.label}`}
+                              >
+                                <RefreshCw />
+                              </Button>
+                            </>
                           ) : (
                             <>
                               <Button
                                 size="icon"
                                 variant="ghost"
                                 className={cn(core.active && 'text-emerald-500 disabled:opacity-100')}
-                                disabled={busy !== null || coreLocked || core.active}
+                                disabled={rowBusy || coreLocked || core.active}
                                 onClick={() =>
                                   void run(`use-${core.kind}`, () => api.useCore(core.kind))
                                 }
@@ -1100,11 +1191,7 @@ export function CoreView({
                               <Button
                                 size="icon"
                                 variant={core.updateAvailable ? 'default' : 'ghost'}
-                                disabled={
-                                  busy !== null ||
-                                  (core.active && coreLocked) ||
-                                  rowStatus === 'downloading'
-                                }
+                                disabled={rowBusy || (core.active && coreLocked)}
                                 onClick={() =>
                                   startCoreInstall(core.kind, core.status !== 'not_ready')
                                 }
@@ -1143,7 +1230,7 @@ export function CoreView({
                       className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label="选择 Geo 数据"
                       checked={!geoBusy && selectedTargets.includes('geo')}
-                      disabled={geoBusy || busy !== null}
+                      disabled={geoBusy || rowActionBusy('geo', geoJob)}
                       onChange={(event) => toggleTargetSelection('geo', event.target.checked)}
                     />
                   </TableCell>
@@ -1174,24 +1261,33 @@ export function CoreView({
                   </TableCell>
                   <TableCell className="text-center">
                     <div className="flex items-center justify-center gap-1">
-                      {geoJob ? (
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                          disabled={busy !== null}
-                          onClick={() =>
-                            void run(`cancel-${geoJob.id}`, () => api.cancelJob(geoJob.id))
-                          }
-                          aria-label="取消下载"
-                        >
-                          <X />
-                        </Button>
+                      {displayGeoStatus === 'downloading' ? (
+                        <>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                            disabled={rowActionBusy('geo', geoJob)}
+                            onClick={() => cancelCoreDownload('geo', geoJob)}
+                            aria-label="取消下载"
+                          >
+                            <X />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            disabled={rowActionBusy('geo', geoJob)}
+                            onClick={() => refreshCoreDownload('geo')}
+                            aria-label="刷新下载 Geo 数据"
+                          >
+                            <RefreshCw />
+                          </Button>
+                        </>
                       ) : (
                         <Button
                           size="icon"
                           variant="ghost"
-                          disabled={busy !== null || displayGeoStatus === 'downloading'}
+                          disabled={rowActionBusy('geo', geoJob)}
                           onClick={() => startGeoInstall(geoReady)}
                           aria-label={
                             displayGeoStatus === 'not_ready'

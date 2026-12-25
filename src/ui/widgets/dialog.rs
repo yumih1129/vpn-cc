@@ -21,7 +21,7 @@ struct ConfirmCopy {
     confirm: &'static str,
 }
 
-fn copy_of(action: ConfirmAction, daemon_hosted: bool) -> ConfirmCopy {
+fn copy_of(action: &ConfirmAction, daemon_hosted: bool) -> ConfirmCopy {
     match action {
         ConfirmAction::StopCore if daemon_hosted => ConfirmCopy {
             title: "停止后台服务",
@@ -40,6 +40,12 @@ fn copy_of(action: ConfirmAction, daemon_hosted: bool) -> ConfirmCopy {
             question: "确认重置为内置默认规则？",
             note: "当前自定义的分流规则将被丢弃，且无法还原。",
             confirm: "确认重置",
+        },
+        ConfirmAction::DeleteSubscription(_) => ConfirmCopy {
+            title: "删除当前订阅",
+            question: "确认删除当前订阅？",
+            note: "删除后将自动切换到列表中剩余第一条订阅并拉取；若没有其它订阅，将清空当前节点与订阅配置。",
+            confirm: "确认删除",
         },
     }
 }
@@ -69,7 +75,7 @@ fn confirm_label(copy: &ConfirmCopy) -> String {
 const CANCEL_LABEL: &str = "取消 [N/Esc]";
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
-    let Some(action) = app.confirm else {
+    let Some(action) = app.confirm.as_ref() else {
         return;
     };
     let theme = app.theme;

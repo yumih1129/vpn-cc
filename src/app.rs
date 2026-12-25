@@ -6,14 +6,14 @@ use std::sync::{Arc, Mutex};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
 
-use crate::config::{ProxyMode, PublicNode};
+use crate::config::{CaptureMode, ProxyMode, PublicNode};
 use crate::core::asset::{self, AssetStatus};
 use crate::core::{Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore};
 use crate::editor;
 use crate::error::AppResult;
 use crate::paths;
 use crate::platform_info::PlatformInfo;
-use crate::store::{lock_store, Store};
+use crate::store::{lock_store, Store, SubscriptionEntry, MAX_SUBSCRIPTIONS};
 use crate::subscription::fetch_subscription;
 use crate::ui::theme::Theme;
 
@@ -128,6 +128,7 @@ pub enum CoreField {
     Kind,
     Dir,
     Port,
+    Capture,
     Storage,
     Cdn,
     Download,
@@ -135,10 +136,11 @@ pub enum CoreField {
 }
 
 impl CoreField {
-    pub const ALL: [CoreField; 7] = [
+    pub const ALL: [CoreField; 8] = [
         CoreField::Kind,
         CoreField::Dir,
         CoreField::Port,
+        CoreField::Capture,
         CoreField::Storage,
         CoreField::Cdn,
         CoreField::Download,
@@ -237,10 +239,11 @@ pub struct Toast {
     pub remaining: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
     StopCore,
     ResetRules,
+    DeleteSubscription(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,8 +329,15 @@ pub enum AppCommand {
     TestNode(String),
     TestAll,
     ImportSubscription(String),
+    UseSubscription(String),
     RefreshSubscription(String),
+    ReplaceSubscription {
+        old: String,
+        new: String,
+    },
+    DeleteSubscription(String),
     SetMode(ProxyMode),
+    SetCaptureMode(CaptureMode),
     SaveRules(Vec<String>),
     ResetRules,
     SetCoreKind(CoreKind),
@@ -410,6 +420,8 @@ pub struct App {
     pub port_editing: bool,
     pub subscription_input: String,
     pub subscription_editing: bool,
+    pub subscription_edit_index: Option<usize>,
+    pub subscription_selected: usize,
     pub rules_text: String,
     pub rules_editing: bool,
     rules_pending_save: Option<String>,
@@ -487,6 +499,8 @@ impl App {
             port_editing: false,
             subscription_input: String::new(),
             subscription_editing: false,
+            subscription_edit_index: None,
+            subscription_selected: 0,
             rules_text: String::new(),
             rules_editing: false,
             rules_pending_save: None,
@@ -708,7 +722,7 @@ impl App {
             let Some(current) = version else {
                 continue;
             };
-            let latest = crate::install::latest_version(kind).to_string();
+            let latest = crate::install::latest_version(kind);
             if crate::install::is_newer_version(&latest, &current) {
                 let latest_number = latest.trim_start_matches('v').to_string();
                 newer.push(format!("{} → v{latest_number}", kind.label()));
@@ -1199,6 +1213,19 @@ impl App {
         store.settings().subscription_url.clone()
     }
 
+    fn subscription_entries(&self) -> Vec<SubscriptionEntry> {
+        let store = lock_store(&self.store);
+        store.settings().subscriptions.clone()
+    }
+
+    fn clamp_subscription_selection(&mut self, len: usize) {
+        if len == 0 {
+            self.subscription_selected = 0;
+        } else if self.subscription_selected >= len {
+            self.subscription_selected = len - 1;
+        }
+    }
+
     fn saved_rules_text(&self) -> String {
         let store = lock_store(&self.store);
         store.settings().rules.join("\n")
@@ -1276,13 +1303,16 @@ impl App {
         {
             return vec![AppCommand::Quit];
         }
-        if let Some(action) = self.confirm {
+        if let Some(action) = self.confirm.clone() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     self.confirm = None;
                     return match action {
                         ConfirmAction::StopCore => vec![AppCommand::StopCore],
                         ConfirmAction::ResetRules => vec![AppCommand::ResetRules],
+                        ConfirmAction::DeleteSubscription(url) => {
+                            vec![AppCommand::DeleteSubscription(url)]
+                        }
                     };
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.confirm = None,
@@ -1367,16 +1397,91 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.subscription_editing = false;
+                self.subscription_edit_index = None;
                 self.subscription_input = self.saved_subscription_url();
             }
             KeyCode::Enter => {
                 let url = self.subscription_input.trim().to_string();
-                self.subscription_editing = false;
                 if url.is_empty() {
                     self.push_toast(ToastLevel::Error, "订阅地址不能为空".to_string());
-                } else {
-                    self.subscription_input = url.clone();
-                    return vec![AppCommand::ImportSubscription(url)];
+                    return Vec::new();
+                }
+                if let Some(index) = self.subscription_edit_index {
+                    let old_url = {
+                        let store = lock_store(&self.store);
+                        store
+                            .settings()
+                            .subscriptions
+                            .get(index)
+                            .map(|entry| entry.url.clone())
+                    };
+                    let Some(old_url) = old_url else {
+                        self.subscription_editing = false;
+                        self.subscription_edit_index = None;
+                        self.push_toast(
+                            ToastLevel::Error,
+                            "订阅已不存在，请重新选择".to_string(),
+                        );
+                        return Vec::new();
+                    };
+                    let is_current = {
+                        let store = lock_store(&self.store);
+                        store.settings().subscription_url == old_url
+                    };
+                    if is_current {
+                        self.subscription_editing = false;
+                        self.subscription_edit_index = None;
+                        self.subscription_input = url.clone();
+                        return vec![AppCommand::ReplaceSubscription { old: old_url, new: url }];
+                    }
+                    let result = {
+                        let mut store = lock_store(&self.store);
+                        store
+                            .edit_subscription_entry(&old_url, &url)
+                            .map(|_| ())
+                            .map_err(|error| error.message)
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.subscription_editing = false;
+                            self.subscription_edit_index = None;
+                            self.sync_store_stamp();
+                            self.push_toast(
+                                ToastLevel::Success,
+                                format!("已修改订阅地址：{url}"),
+                            );
+                        }
+                        Err(message) => self.push_toast(ToastLevel::Error, message),
+                    }
+                    return Vec::new();
+                }
+                let outcome = {
+                    let mut store = lock_store(&self.store);
+                    let was_empty = store.settings().subscriptions.is_empty();
+                    match store.add_subscription(&url) {
+                        Ok(_) => {
+                            let index = store.settings().subscriptions.len() - 1;
+                            Ok((index, was_empty))
+                        }
+                        Err(error) => Err(error.message),
+                    }
+                };
+                match outcome {
+                    Ok((index, was_empty)) => {
+                        self.subscription_editing = false;
+                        self.subscription_edit_index = None;
+                        self.subscription_selected = index;
+                        self.sync_store_stamp();
+                        if was_empty {
+                            self.subscription_input = url.clone();
+                            return vec![AppCommand::ImportSubscription(url)];
+                        }
+                        self.push_toast(
+                            ToastLevel::Success,
+                            format!("已添加订阅：{url}"),
+                        );
+                    }
+                    Err(message) => self.push_toast(ToastLevel::Error, message),
                 }
             }
             KeyCode::Backspace => {
@@ -1559,22 +1664,41 @@ impl App {
     }
 
     fn handle_subscription_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        let entries = self.subscription_entries();
+        self.clamp_subscription_selection(entries.len());
+        let selected_entry = entries.get(self.subscription_selected).cloned();
+        let current_url = self.saved_subscription_url();
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
-                self.subscription_focus = self.subscription_focus.next()
+                if self.subscription_focus == SubscriptionField::Subscription && !entries.is_empty()
+                {
+                    if self.subscription_selected + 1 < entries.len() {
+                        self.subscription_selected += 1;
+                    } else {
+                        self.subscription_focus = self.subscription_focus.next();
+                    }
+                } else {
+                    self.subscription_focus = self.subscription_focus.next();
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.subscription_focus = self.subscription_focus.previous()
+                if self.subscription_focus == SubscriptionField::Subscription
+                    && !entries.is_empty()
+                    && self.subscription_selected > 0
+                {
+                    self.subscription_selected -= 1;
+                } else {
+                    self.subscription_focus = self.subscription_focus.previous();
+                }
             }
             KeyCode::Char('r') | KeyCode::Char('R') if !has_refresh_modifier(&key) => {
-                let url = self.saved_subscription_url();
-                if url.trim().is_empty() {
+                if current_url.trim().is_empty() {
                     self.push_toast(
                         ToastLevel::Error,
-                        "尚未配置订阅地址；请先按 Enter 填写地址并导入订阅".to_string(),
+                        "尚未配置订阅地址；请先按 a 添加订阅并切换".to_string(),
                     );
                 } else {
-                    return vec![AppCommand::RefreshSubscription(url)];
+                    return vec![AppCommand::RefreshSubscription(current_url)];
                 }
             }
             KeyCode::Left => match self.subscription_focus {
@@ -1601,8 +1725,16 @@ impl App {
             },
             KeyCode::Enter => match self.subscription_focus {
                 SubscriptionField::Subscription => {
-                    self.subscription_input = self.saved_subscription_url();
-                    self.subscription_editing = true;
+                    if let Some(entry) = selected_entry {
+                        if entry.url == current_url {
+                            return vec![AppCommand::RefreshSubscription(entry.url)];
+                        }
+                        return vec![AppCommand::UseSubscription(entry.url)];
+                    }
+                    self.push_toast(
+                        ToastLevel::Error,
+                        "尚未配置订阅地址；请先按 a 添加订阅".to_string(),
+                    );
                 }
                 SubscriptionField::Mode => return vec![AppCommand::SetMode(self.other_mode())],
                 SubscriptionField::Refresh => {
@@ -1616,6 +1748,55 @@ impl App {
                     self.rules_editing = true;
                 }
             },
+            KeyCode::Char('a') if self.subscription_focus == SubscriptionField::Subscription => {
+                if entries.len() >= MAX_SUBSCRIPTIONS {
+                    self.push_toast(
+                        ToastLevel::Error,
+                        format!("订阅最多维护 {MAX_SUBSCRIPTIONS} 条"),
+                    );
+                } else {
+                    self.subscription_editing = true;
+                    self.subscription_edit_index = None;
+                    self.subscription_input.clear();
+                }
+            }
+            KeyCode::Char('e') if self.subscription_focus == SubscriptionField::Subscription => {
+                if let Some(entry) = selected_entry {
+                    self.subscription_editing = true;
+                    self.subscription_edit_index = Some(self.subscription_selected);
+                    self.subscription_input = entry.url;
+                } else {
+                    self.push_toast(ToastLevel::Error, "请先选择一条订阅".to_string());
+                }
+            }
+            KeyCode::Char('d') if self.subscription_focus == SubscriptionField::Subscription => {
+                let Some(entry) = selected_entry else {
+                    self.push_toast(ToastLevel::Error, "请先选择一条订阅".to_string());
+                    return Vec::new();
+                };
+                if entry.url == current_url {
+                    self.confirm = Some(ConfirmAction::DeleteSubscription(entry.url));
+                } else {
+                    let result = {
+                        let mut store = lock_store(&self.store);
+                        store
+                            .remove_subscription_entry(&entry.url)
+                            .map(|_| ())
+                            .map_err(|error| error.message)
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.sync_store_stamp();
+                            self.clamp_subscription_selection(entries.len().saturating_sub(1));
+                            self.push_toast(
+                                ToastLevel::Success,
+                                format!("已删除订阅：{}", entry.url),
+                            );
+                        }
+                        Err(message) => self.push_toast(ToastLevel::Error, message),
+                    }
+                }
+            }
             KeyCode::Char('x') => self.confirm = Some(ConfirmAction::ResetRules),
             _ => {}
         }
@@ -1623,6 +1804,9 @@ impl App {
     }
 
     fn handle_core_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        if self.core_focus == CoreField::Capture {
+            return self.handle_capture_key(key);
+        }
         if self.core_focus == CoreField::Storage {
             return self.handle_storage_key(key);
         }
@@ -1677,8 +1861,48 @@ impl App {
                     self.port_input = self.status.mixed_port.to_string();
                     self.port_editing = true;
                 }
-                CoreField::Storage | CoreField::Cdn | CoreField::Download | CoreField::Lan => {}
+                CoreField::Capture
+                | CoreField::Storage
+                | CoreField::Cdn
+                | CoreField::Download
+                | CoreField::Lan => {}
             },
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_capture_key(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        let current = {
+            let store = lock_store(&self.store);
+            store.settings().capture_mode
+        };
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.core_focus = CoreField::Storage;
+                self.storage_selected = 0;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.core_focus = CoreField::Port;
+            }
+            KeyCode::Left => {
+                if current != CaptureMode::SystemProxy {
+                    return vec![AppCommand::SetCaptureMode(CaptureMode::SystemProxy)];
+                }
+            }
+            KeyCode::Right => {
+                if current != CaptureMode::Tun {
+                    return vec![AppCommand::SetCaptureMode(CaptureMode::Tun)];
+                }
+            }
+            KeyCode::Enter => {
+                let next = if current == CaptureMode::SystemProxy {
+                    CaptureMode::Tun
+                } else {
+                    CaptureMode::SystemProxy
+                };
+                return vec![AppCommand::SetCaptureMode(next)];
+            }
             _ => {}
         }
         Vec::new()
@@ -1697,7 +1921,7 @@ impl App {
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.storage_selected == 0 {
-                    self.core_focus = CoreField::Port;
+                    self.core_focus = CoreField::Capture;
                 } else {
                     self.storage_selected -= 1;
                 }
@@ -2274,7 +2498,8 @@ impl App {
             | AppCommand::SetCoreDir(_)
             | AppCommand::SetStorageField { .. }
             | AppCommand::SetRefreshMinutes(_)
-            | AppCommand::SetLanShare(_) => match self.action_lock.clone().try_lock_owned() {
+            | AppCommand::SetLanShare(_)
+            | AppCommand::SetCaptureMode(_) => match self.action_lock.clone().try_lock_owned() {
                 Ok(guard) => Some(guard),
                 Err(_) => {
                     self.push_toast(
@@ -2365,6 +2590,17 @@ impl App {
                     action_lock,
                 )));
             }
+            AppCommand::UseSubscription(url) => {
+                self.push_toast(ToastLevel::Info, "正在切换订阅…".to_string());
+                let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
+                return Ok(CommandOutcome::Background(background_use_subscription(
+                    core,
+                    store,
+                    url,
+                    action_lock,
+                )));
+            }
             AppCommand::RefreshSubscription(url) => {
                 self.push_toast(ToastLevel::Info, "正在刷新订阅…".to_string());
                 let store = self.store.clone();
@@ -2376,10 +2612,43 @@ impl App {
                     action_lock,
                 )));
             }
+            AppCommand::ReplaceSubscription { old, new } => {
+                self.push_toast(ToastLevel::Info, "正在更新订阅…".to_string());
+                let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
+                return Ok(CommandOutcome::Background(background_replace_subscription(
+                    core,
+                    store,
+                    old,
+                    new,
+                    action_lock,
+                )));
+            }
+            AppCommand::DeleteSubscription(url) => {
+                self.push_toast(ToastLevel::Info, "正在删除订阅…".to_string());
+                let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
+                return Ok(CommandOutcome::Background(background_delete_subscription(
+                    core,
+                    store,
+                    url,
+                    action_lock,
+                )));
+            }
             AppCommand::SetMode(mode) => {
                 let store = self.store.clone();
                 let action_lock = self.action_lock.clone();
                 return Ok(CommandOutcome::Background(background_set_mode(
+                    core,
+                    mode,
+                    store,
+                    action_lock,
+                )));
+            }
+            AppCommand::SetCaptureMode(mode) => {
+                let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
+                return Ok(CommandOutcome::Background(background_set_capture_mode(
                     core,
                     mode,
                     store,
@@ -2807,6 +3076,7 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
 
 pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
     Box::pin(async move {
+        crate::install::refresh_latest_versions().await;
         let mut versions: Vec<(InstallTarget, Option<String>)> = Vec::new();
         for target in InstallTarget::ALL {
             match target {
@@ -3070,12 +3340,31 @@ fn background_set_mode(
             Ok(mode) => {
                 let message = match rule_mode_geo_hint(&core) {
                     Some(hint) if mode == ProxyMode::Rule => {
-                        format!("代理模式已切换为 {}；{hint}", mode.label())
+                        format!("路由模式已切换为 {}；{hint}", mode.label())
                     }
-                    _ => format!("代理模式已切换为 {}", mode.label()),
+                    _ => format!("路由模式已切换为 {}", mode.label()),
                 };
                 background_result_saved(ToastLevel::Success, message, true)
             }
+            Err(error) => background_result(ToastLevel::Error, error.message, false),
+        }
+    })
+}
+
+fn background_set_capture_mode(
+    core: Arc<MihomoCore>,
+    mode: CaptureMode,
+    _store: Arc<Mutex<Store>>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        let _guard = action_lock.lock().await;
+        match core.set_capture_mode(mode).await {
+            Ok(mode) => background_result_saved(
+                ToastLevel::Success,
+                format!("接管模式已切换为 {}", mode.label()),
+                true,
+            ),
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
     })
@@ -3113,7 +3402,7 @@ fn background_reset_rules(
             Ok(saved) => {
                 let mut result = background_result_saved(
                     ToastLevel::Success,
-                    format!("分流规则已重置为默认，共 {} 条", saved.len()),
+                    format!("分流规则已重置，共 {} 条", saved.len()),
                     true,
                 );
                 result.rules_saved = true;
@@ -3131,7 +3420,34 @@ fn background_import(
     action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundFuture {
     Box::pin(async move {
-        apply_subscription(core, store, url, SubscriptionAction::Import, action_lock).await
+        apply_subscription(
+            core,
+            store,
+            url,
+            SubscriptionAction::Import,
+            None,
+            action_lock,
+        )
+        .await
+    })
+}
+
+fn background_use_subscription(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    url: String,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        apply_subscription(
+            core,
+            store,
+            url,
+            SubscriptionAction::Switch,
+            None,
+            action_lock,
+        )
+        .await
     })
 }
 
@@ -3142,21 +3458,149 @@ fn background_refresh_subscription(
     action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundFuture {
     Box::pin(async move {
-        apply_subscription(core, store, url, SubscriptionAction::Refresh, action_lock).await
+        apply_subscription(
+            core,
+            store,
+            url,
+            SubscriptionAction::Refresh,
+            None,
+            action_lock,
+        )
+        .await
+    })
+}
+
+fn background_replace_subscription(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    old: String,
+    new: String,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        apply_subscription(
+            core,
+            store,
+            new,
+            SubscriptionAction::Edit,
+            Some(old),
+            action_lock,
+        )
+        .await
+    })
+}
+
+fn background_delete_subscription(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    url: String,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        let (is_current, remaining) = {
+            let guard = lock_store(&store);
+            let settings = guard.settings();
+            let is_current = settings.subscription_url == url;
+            let remaining = settings
+                .subscriptions
+                .iter()
+                .filter(|entry| entry.url != url)
+                .map(|entry| entry.url.clone())
+                .collect::<Vec<_>>();
+            (is_current, remaining)
+        };
+        if !is_current {
+            let removed = {
+                let mut guard = lock_store(&store);
+                guard
+                    .remove_subscription_entry(&url)
+                    .map(|entry| entry.url)
+                    .map_err(|error| error.message)
+            };
+            return match removed {
+                Ok(removed) => background_result_saved(
+                    ToastLevel::Success,
+                    format!("已删除订阅：{removed}"),
+                    true,
+                ),
+                Err(message) => background_result(ToastLevel::Error, message, false),
+            };
+        }
+        if let Some(next) = remaining.first().cloned() {
+            let mut result = apply_subscription(
+                core.clone(),
+                store.clone(),
+                next.clone(),
+                SubscriptionAction::Switch,
+                None,
+                action_lock,
+            )
+            .await;
+            if !result.settings_saved {
+                return result;
+            }
+            let removed = {
+                let mut guard = lock_store(&store);
+                guard
+                    .remove_subscription_entry(&url)
+                    .map(|entry| entry.url)
+                    .map_err(|error| error.message)
+            };
+            match removed {
+                Ok(_) => {
+                    let previous = result.message.clone();
+                    result.message = format!("已删除订阅并切换到：{next}；{previous}");
+                    result.refresh = true;
+                    result
+                }
+                Err(message) => background_result(ToastLevel::Error, message, true),
+            }
+        } else {
+            let restart_error = {
+                let _guard = action_lock.lock().await;
+                let cleared = {
+                    let mut guard = lock_store(&store);
+                    guard
+                        .clear_current_subscription(&url)
+                        .map_err(|error| error.message)
+                };
+                if let Err(message) = cleared {
+                    return background_result(ToastLevel::Error, message, false);
+                }
+                core.restart().await.err()
+            };
+            let mut message = format!("已删除订阅：{url}；当前无订阅");
+            if let Some(error) = restart_error {
+                message.push_str(&format!(
+                    "；已清空订阅配置，但重启核心失败：{}",
+                    error.message
+                ));
+            }
+            let mut result =
+                background_result_saved(ToastLevel::Success, message, true);
+            if result.message.contains("重启核心失败") {
+                result.level = ToastLevel::Error;
+            }
+            result
+        }
     })
 }
 
 #[derive(Clone, Copy)]
 enum SubscriptionAction {
     Import,
+    Switch,
     Refresh,
+    Edit,
 }
 
 impl SubscriptionAction {
     fn title(self) -> &'static str {
         match self {
             SubscriptionAction::Import => "订阅已导入",
+            SubscriptionAction::Switch => "订阅已切换",
             SubscriptionAction::Refresh => "订阅已刷新",
+            SubscriptionAction::Edit => "订阅已更新",
         }
     }
 
@@ -3164,6 +3608,7 @@ impl SubscriptionAction {
         match self {
             SubscriptionAction::Import => "新增",
             SubscriptionAction::Refresh => "更新",
+            SubscriptionAction::Switch | SubscriptionAction::Edit => "更新",
         }
     }
 }
@@ -3173,6 +3618,7 @@ async fn apply_subscription(
     store: Arc<Mutex<Store>>,
     url: String,
     action: SubscriptionAction,
+    replacing: Option<String>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundResult {
     let proxy_port = if core.is_running() {
@@ -3188,9 +3634,14 @@ async fn apply_subscription(
         let _guard = action_lock.lock().await;
         let saved = {
             let mut guard = lock_store(&store);
-            guard
-                .set_subscription(&url, &result)
-                .map_err(|error| error.message)
+            match replacing.as_deref() {
+                Some(old) => guard
+                    .replace_subscription(old, &url, &result)
+                    .map_err(|error| error.message),
+                None => guard
+                    .set_subscription(&url, &result)
+                    .map_err(|error| error.message),
+            }
         };
         if let Err(message) = saved {
             return background_result(ToastLevel::Error, message, false);

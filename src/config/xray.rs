@@ -11,6 +11,21 @@ use crate::config::{
 use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XraySchema {
+    Nested,
+    Flat,
+}
+
+impl XraySchema {
+    pub fn from_version(version: Option<&str>) -> Self {
+        match version.and_then(crate::install::version_parts) {
+            Some((major, minor, _)) if (major, minor) < (26, 12) => Self::Nested,
+            _ => Self::Flat,
+        }
+    }
+}
+
 pub struct XrayOptions {
     pub mixed_port: u16,
     pub controller_port: u16,
@@ -22,6 +37,9 @@ pub struct XrayOptions {
     pub geoip_ready: bool,
     pub dns: crate::config::DnsOptions,
     pub lan_share: bool,
+    pub profile_rules: bool,
+    pub tun: bool,
+    pub schema: XraySchema,
 }
 
 pub fn supported_rule_kinds() -> &'static [&'static str] {
@@ -268,7 +286,7 @@ fn stream_settings(proxy: &Proxy) -> Option<Value> {
     Some(Value::Object(stream))
 }
 
-fn build_outbound(proxy: &Proxy, tag: &str) -> Option<Value> {
+fn build_outbound(proxy: &Proxy, tag: &str, schema: XraySchema) -> Option<Value> {
     if proxy.network() == "httpupgrade" {
         return None;
     }
@@ -284,7 +302,91 @@ fn build_outbound(proxy: &Proxy, tag: &str) -> Option<Value> {
     }
     let address = proxy.server.clone();
     let port = proxy.port;
-    let (protocol, settings) = match kind.as_str() {
+    let (protocol, settings) = match schema {
+        XraySchema::Flat => build_flat_settings(proxy, &kind, &address, port)?,
+        XraySchema::Nested => build_nested_settings(proxy, &kind, &address, port)?,
+    };
+    Some(json!({
+        "tag": tag,
+        "protocol": protocol,
+        "settings": settings,
+        "streamSettings": stream_settings(proxy)?
+    }))
+}
+
+fn build_flat_settings(
+    proxy: &Proxy,
+    kind: &str,
+    address: &str,
+    port: u16,
+) -> Option<(&'static str, Value)> {
+    let settings = match kind {
+        "ss" | "shadowsocks" => (
+            "shadowsocks",
+            json!({
+                "address": address,
+                "port": port,
+                "method": opt_str(proxy, "cipher")?,
+                "password": opt_str(proxy, "password").unwrap_or_default()
+            }),
+        ),
+        "vmess" => (
+            "vmess",
+            json!({
+                "address": address,
+                "port": port,
+                "id": opt_uuid(proxy)?,
+                "security": opt_str(proxy, "cipher").unwrap_or_else(|| "auto".to_string())
+            }),
+        ),
+        "vless" => {
+            let mut settings = json!({
+                "address": address,
+                "port": port,
+                "id": opt_uuid(proxy)?,
+                "encryption": opt_str(proxy, "encryption").unwrap_or_else(|| "none".to_string())
+            });
+            if let Some(flow) = opt_str(proxy, "flow") {
+                settings["flow"] = json!(flow);
+            }
+            ("vless", settings)
+        }
+        "trojan" => (
+            "trojan",
+            json!({
+                "address": address,
+                "port": port,
+                "password": opt_str(proxy, "password")?
+            }),
+        ),
+        "socks5" | "socks" => {
+            let mut settings = json!({ "address": address, "port": port });
+            if let Some(user) = opt_str(proxy, "username") {
+                settings["user"] = json!(user);
+                settings["pass"] = json!(opt_str(proxy, "password").unwrap_or_default());
+            }
+            ("socks", settings)
+        }
+        "http" => {
+            let mut settings = json!({ "address": address, "port": port });
+            if let Some(user) = opt_str(proxy, "username") {
+                settings["user"] = json!(user);
+                settings["pass"] = json!(opt_str(proxy, "password").unwrap_or_default());
+            }
+            ("http", settings)
+        }
+        _ => return None,
+    };
+    Some(settings)
+}
+
+fn build_nested_settings(
+    proxy: &Proxy,
+    kind: &str,
+    address: &str,
+    port: u16,
+) -> Option<(&'static str, Value)> {
+    let settings = match kind {
         "ss" | "shadowsocks" => (
             "shadowsocks",
             json!({
@@ -355,12 +457,7 @@ fn build_outbound(proxy: &Proxy, tag: &str) -> Option<Value> {
         }
         _ => return None,
     };
-    Some(json!({
-        "tag": tag,
-        "protocol": protocol,
-        "settings": settings,
-        "streamSettings": stream_settings(proxy)?
-    }))
+    Some(settings)
 }
 
 fn target_tag(raw: &str, tags: &NodeTags, selected: &str) -> Option<String> {
@@ -507,10 +604,14 @@ fn xray_dns(options: &XrayOptions) -> Option<Value> {
 }
 
 pub fn supports_proxy(proxy: &Proxy) -> bool {
-    build_outbound(proxy, "probe").is_some()
+    build_outbound(proxy, "probe", XraySchema::Flat).is_some()
 }
 
-pub fn build_probe_config(proxies: &[Proxy], ports: &[u16]) -> AppResult<Value> {
+pub fn build_probe_config(
+    proxies: &[Proxy],
+    ports: &[u16],
+    schema: XraySchema,
+) -> AppResult<Value> {
     if proxies.is_empty() || proxies.len() != ports.len() {
         return Err(AppError::bad_request(
             "测速节点与端口数量不匹配".to_string(),
@@ -529,7 +630,7 @@ pub fn build_probe_config(proxies: &[Proxy], ports: &[u16]) -> AppResult<Value> 
         let tag = tags
             .tag_at(index)
             .ok_or_else(|| AppError::internal("节点 tag 映射缺失"))?;
-        let Some(outbound) = build_outbound(proxy, tag) else {
+        let Some(outbound) = build_outbound(proxy, tag, schema) else {
             return Err(AppError::bad_request(format!(
                 "节点 {} 不受 xray 支持",
                 proxy.name
@@ -596,7 +697,11 @@ pub fn create_xray_config(
         } else {
             options.rules.clone()
         };
-        let source = normalize_rules_for_nodes(&source, &tags)?;
+        let source = if options.profile_rules {
+            crate::config::normalize_profile_rules_for_nodes(&source, &tags)?
+        } else {
+            normalize_rules_for_nodes(&source, &tags)?
+        };
         if has_no_resolve_rules(&source) {
             return Err(AppError::bad_request(
                 "Xray 不支持逐规则 no-resolve；请先移除该选项后再生成配置",
@@ -612,6 +717,7 @@ pub fn create_xray_config(
             proxy,
             tags.tag_at(index)
                 .ok_or_else(|| AppError::internal("节点 tag 映射缺失"))?,
+            options.schema,
         ) {
             outbounds.push(outbound);
         }
@@ -664,6 +770,21 @@ pub fn create_xray_config(
         "protocol": "dokodemo-door",
         "settings": { "address": "127.0.0.1" }
     }));
+    if options.tun {
+        inbounds.push(json!({
+            "tag": "tun-in",
+            "protocol": "tun",
+            "settings": {
+                "name": "vpn-cc-tun",
+                "mtu": 1500,
+                "gateway": ["172.19.0.1/30"],
+                "dns": ["1.1.1.1"],
+                "autoSystemRoutingTable": ["0.0.0.0/0", "::/0"],
+                "autoOutboundsInterface": "auto",
+                "autoSystemWfpBlockLeak": ["dns"]
+            }
+        }));
+    }
     let mut root = json!({
         "log": { "loglevel": "warning" },
         "api": { "tag": api_tag, "services": ["StatsService"] },
@@ -732,6 +853,9 @@ mod tests {
             geoip_ready: true,
             dns: crate::config::DnsOptions::default(),
             lan_share: false,
+            profile_rules: false,
+            tun: false,
+            schema: XraySchema::Flat,
         }
     }
 
@@ -759,6 +883,158 @@ mod tests {
             .collect();
         assert!(tags.contains(&"ws"));
         assert!(!tags.contains(&"upgrade"));
+    }
+
+    #[test]
+    fn outbounds_use_flat_settings_schema() {
+        let proxies = vec![
+            proxy(
+                "vless-node",
+                "vless",
+                &[
+                    ("uuid", json!("11111111-1111-4111-8111-111111111111")),
+                    ("network", json!("ws")),
+                    ("encryption", json!("mlkem768x25519plus.native.0rtt.demo")),
+                    ("flow", json!("xtls-rprx-vision")),
+                ],
+            ),
+            proxy(
+                "vmess-node",
+                "vmess",
+                &[
+                    ("uuid", json!("22222222-2222-4222-8222-222222222222")),
+                    ("cipher", json!("aes-128-gcm")),
+                    ("alterId", json!(0)),
+                ],
+            ),
+            proxy("trojan-node", "trojan", &[("password", json!("pw"))]),
+            proxy(
+                "ss-node",
+                "shadowsocks",
+                &[("cipher", json!("aes-256-gcm")), ("password", json!("pw"))],
+            ),
+            proxy(
+                "socks-node",
+                "socks5",
+                &[("username", json!("u")), ("password", json!("p"))],
+            ),
+            proxy(
+                "http-node",
+                "http",
+                &[("username", json!("u")), ("password", json!("p"))],
+            ),
+        ];
+        let mut opts = options(ProxyMode::Global, None);
+        opts.selected_node = "vless-node".to_string();
+        let config = create_xray_config(Path::new("."), &proxies, &opts).expect("生成 xray 配置");
+        let outbounds = config["outbounds"].as_array().expect("出站列表");
+        let find = |tag: &str| {
+            outbounds
+                .iter()
+                .find(|item| item["tag"] == tag)
+                .unwrap_or_else(|| panic!("缺少出站 {tag}"))
+        };
+        for tag in [
+            "vless-node",
+            "vmess-node",
+            "trojan-node",
+            "ss-node",
+            "socks-node",
+            "http-node",
+        ] {
+            let settings = &find(tag)["settings"];
+            assert_eq!(settings["address"], "example.com");
+            assert_eq!(settings["port"], 443);
+            assert!(settings.get("vnext").is_none());
+            assert!(settings.get("servers").is_none());
+        }
+        let vless = &find("vless-node")["settings"];
+        assert_eq!(vless["encryption"], "mlkem768x25519plus.native.0rtt.demo");
+        assert_eq!(vless["flow"], "xtls-rprx-vision");
+        let vmess = &find("vmess-node")["settings"];
+        assert_eq!(vmess["security"], "aes-128-gcm");
+        assert!(vmess.get("alterId").is_none());
+        let trojan = &find("trojan-node")["settings"];
+        assert_eq!(trojan["password"], "pw");
+        let ss = &find("ss-node")["settings"];
+        assert_eq!(ss["method"], "aes-256-gcm");
+        assert_eq!(ss["password"], "pw");
+        let socks = &find("socks-node")["settings"];
+        assert_eq!(socks["user"], "u");
+        assert_eq!(socks["pass"], "p");
+    }
+
+    #[test]
+    fn schema_selects_flat_or_nested_by_version() {
+        assert_eq!(XraySchema::from_version(Some("26.11.9")), XraySchema::Nested);
+        assert_eq!(XraySchema::from_version(Some("25.10.1")), XraySchema::Nested);
+        assert_eq!(XraySchema::from_version(Some("26.12.0")), XraySchema::Flat);
+        assert_eq!(XraySchema::from_version(Some("26.12.22")), XraySchema::Flat);
+        assert_eq!(XraySchema::from_version(Some("27.1.0")), XraySchema::Flat);
+        assert_eq!(XraySchema::from_version(None), XraySchema::Flat);
+        assert_eq!(XraySchema::from_version(Some("unknown")), XraySchema::Flat);
+    }
+
+    #[test]
+    fn old_xray_uses_nested_settings_schema() {
+        let proxies = vec![
+            proxy(
+                "vless-node",
+                "vless",
+                &[("uuid", json!("id-vless")), ("network", json!("ws"))],
+            ),
+            proxy(
+                "vmess-node",
+                "vmess",
+                &[
+                    ("uuid", json!("id-vmess")),
+                    ("cipher", json!("auto")),
+                    ("alterId", json!(0)),
+                ],
+            ),
+            proxy("trojan-node", "trojan", &[("password", json!("pw"))]),
+            proxy(
+                "ss-node",
+                "shadowsocks",
+                &[("cipher", json!("aes-256-gcm")), ("password", json!("pw"))],
+            ),
+            proxy(
+                "socks-node",
+                "socks5",
+                &[("username", json!("u")), ("password", json!("p"))],
+            ),
+            proxy(
+                "http-node",
+                "http",
+                &[("username", json!("u")), ("password", json!("p"))],
+            ),
+        ];
+        let mut opts = options(ProxyMode::Global, None);
+        opts.selected_node = "vless-node".to_string();
+        opts.schema = XraySchema::Nested;
+        let config = create_xray_config(Path::new("."), &proxies, &opts).expect("生成旧版 xray 配置");
+        let outbounds = config["outbounds"].as_array().expect("出站列表");
+        let find = |tag: &str| {
+            outbounds
+                .iter()
+                .find(|item| item["tag"] == tag)
+                .unwrap_or_else(|| panic!("缺少出站 {tag}"))
+        };
+        let vless = &find("vless-node")["settings"];
+        assert_eq!(vless["vnext"][0]["address"], "example.com");
+        assert_eq!(vless["vnext"][0]["users"][0]["id"], "id-vless");
+        assert!(vless.get("address").is_none());
+        let vmess = &find("vmess-node")["settings"];
+        assert_eq!(vmess["vnext"][0]["users"][0]["alterId"], 0);
+        let trojan = &find("trojan-node")["settings"];
+        assert_eq!(trojan["servers"][0]["password"], "pw");
+        assert!(trojan.get("password").is_none());
+        let ss = &find("ss-node")["settings"];
+        assert_eq!(ss["servers"][0]["method"], "aes-256-gcm");
+        let socks = &find("socks-node")["settings"];
+        assert_eq!(socks["servers"][0]["users"][0]["user"], "u");
+        let http = &find("http-node")["settings"];
+        assert_eq!(http["servers"][0]["users"][0]["pass"], "p");
     }
 
     #[test]
@@ -843,7 +1119,8 @@ mod tests {
             ),
             proxy("B", "trojan", &[("password", json!("pw-b"))]),
         ];
-        let config = build_probe_config(&proxies, &[17890, 17891]).expect("生成测速配置");
+        let config = build_probe_config(&proxies, &[17890, 17891], XraySchema::Flat)
+            .expect("生成测速配置");
         let inbounds = config["inbounds"].as_array().expect("入站列表");
         assert_eq!(inbounds.len(), 2);
         assert_eq!(inbounds[0]["port"], 17890);
@@ -863,9 +1140,14 @@ mod tests {
     #[test]
     fn probe_config_rejects_mismatched_inputs() {
         let proxies = vec![proxy("A", "vless", &[("uuid", json!("id"))])];
-        assert!(build_probe_config(&proxies, &[1, 2]).is_err());
-        assert!(build_probe_config(&proxies, &[0]).is_err());
-        assert!(build_probe_config(&[proxies[0].clone(), proxies[0].clone()], &[1, 1]).is_err());
-        assert!(build_probe_config(&[], &[]).is_err());
+        assert!(build_probe_config(&proxies, &[1, 2], XraySchema::Flat).is_err());
+        assert!(build_probe_config(&proxies, &[0], XraySchema::Flat).is_err());
+        assert!(build_probe_config(
+            &[proxies[0].clone(), proxies[0].clone()],
+            &[1, 1],
+            XraySchema::Flat
+        )
+        .is_err());
+        assert!(build_probe_config(&[], &[], XraySchema::Flat).is_err());
     }
 }

@@ -128,6 +128,53 @@ fn migrates_legacy_settings_and_rejects_corrupt_file() {
 }
 
 #[test]
+fn subscription_profile_rules_survive_edit_and_reset() {
+    let dir = temp_dir("profile-rules");
+    let mut store = Store::in_directory(&dir).expect("open store");
+    let yaml = r#"
+proxies:
+  - name: A
+    type: trojan
+    server: example.com
+    port: 443
+    password: pass
+proxy-groups:
+  - name: Group
+    type: select
+    proxies: [A, DIRECT]
+rules:
+  - DOMAIN-SUFFIX,openai.com,Group
+  - MATCH,Group
+"#;
+    let result = parse_subscription(yaml).expect("parse profile");
+    store
+        .set_subscription("https://example.com/sub", &result)
+        .expect("save subscription");
+    assert!(store.settings().profile_yaml.is_some());
+    assert_eq!(
+        store.settings().rules,
+        vec![
+            "DOMAIN-SUFFIX,openai.com,Group".to_string(),
+            "MATCH,Group".to_string()
+        ]
+    );
+    store
+        .set_rules(&["DOMAIN,example.com,DIRECT".to_string()])
+        .expect("edit rules");
+    assert!(store.settings().rules_override);
+    store.reset_rules().expect("reset rules");
+    assert!(!store.settings().rules_override);
+    assert_eq!(
+        store.settings().rules,
+        vec![
+            "DOMAIN-SUFFIX,openai.com,Group".to_string(),
+            "MATCH,Group".to_string()
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn migrates_legacy_refresh_minutes_default() {
     let dir_old_default = temp_dir("refresh-v1-60");
     fs::write(

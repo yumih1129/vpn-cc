@@ -1,17 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  ArrowRightLeft,
   Check,
-  Download,
+  Circle,
+  CircleCheck,
   ListFilter,
+  Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   Route,
   Rss,
   Save,
   Timer,
+  Trash2,
+  X,
 } from 'lucide-react'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import {
   Item,
@@ -19,6 +26,14 @@ import {
   ItemHeader,
   ItemTitle,
 } from '@/components/ui/item'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { useAction } from '@/hooks/use-action'
 import { api } from '@/lib/api'
@@ -100,13 +115,17 @@ export function SubscriptionView({
 }: SubscriptionViewProps) {
   const { config, status } = data
   const { busy, run } = useAction(connected, refresh)
-  const [url, setUrl] = useState(config.subscriptionUrl)
+  const [url, setUrl] = useState('')
   const [rulesText, setRulesText] = useState(config.rules.join('\n'))
   const [confirmReset, setConfirmReset] = useState(false)
-  const [activeField, setActiveField] = useState<SubscriptionField>('subscription')
-  const editing = useRef({ url: false, rules: false })
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
+  const [editingTarget, setEditingTarget] = useState<string | null>(null)
+  const [editingUrl, setEditingUrl] = useState('')
+  const [activeField, setActiveField] = useState<SubscriptionField | null>(null)
+  const editing = useRef({ rules: false })
   const urlRef = useRef<HTMLInputElement>(null)
   const rulesRef = useRef<HTMLTextAreaElement>(null)
+  const subscriptions = config.subscriptions ?? []
   const coreActionDisabled =
     coreBusy !== null ||
     status.core.busy ||
@@ -117,11 +136,17 @@ export function SubscriptionView({
   const rulesSignature = config.rules.join('\n')
 
   useEffect(() => {
-    if (!editing.current.url) setUrl(config.subscriptionUrl)
-  }, [config.subscriptionUrl])
-  useEffect(() => {
     if (!editing.current.rules) setRulesText(rulesSignature)
   }, [rulesSignature])
+  useEffect(() => {
+    if (
+      editingTarget &&
+      !(config.subscriptions ?? []).some((entry) => entry.url === editingTarget)
+    ) {
+      setEditingTarget(null)
+      setEditingUrl('')
+    }
+  }, [config.subscriptions, editingTarget])
 
   const parseLines = (text: string) =>
     text
@@ -171,34 +196,76 @@ export function SubscriptionView({
     void run('refresh-minutes', () => api.patchConfig({ refreshMinutes: next }))
   }
 
-  const importSubscription = () => {
+  const refreshSubscription = (target?: string) => {
+    if (busy !== null) return
+    if (!target && !status.subscription.configured) {
+      toast.error('尚未配置当前订阅；请先添加并切换订阅')
+      return
+    }
+    void run('sub-refresh', () => api.refreshSubscription(target))
+  }
+
+  const addSubscription = () => {
     const target = url.trim()
     if (busy !== null || target.length === 0) return
     void (async () => {
-      const result = await run('import', () => api.importSubscription(target))
+      const result = await run('sub-add', () => api.addSubscription(target))
+      if (result) setUrl('')
+    })()
+  }
+
+  const useSubscription = (target: string) => {
+    if (busy !== null) return
+    if (target === config.subscriptionUrl) {
+      refreshSubscription(target)
+      return
+    }
+    void run('sub-use', () => api.useSubscription(target))
+  }
+
+  const startEditSubscription = (target: string) => {
+    if (busy !== null) return
+    setEditingTarget(target)
+    setEditingUrl(target)
+  }
+
+  const cancelEditSubscription = () => {
+    setEditingTarget(null)
+    setEditingUrl('')
+  }
+
+  const saveEditSubscription = () => {
+    const target = editingTarget
+    const nextUrl = editingUrl.trim()
+    if (busy !== null || !target || nextUrl.length === 0) return
+    void (async () => {
+      const result = await run('sub-edit', () => api.editSubscription(target, nextUrl))
       if (result) {
-        setUrl(target)
-        editing.current.url = false
+        setEditingTarget(null)
+        setEditingUrl('')
       }
     })()
   }
 
-  const refreshSubscription = () => {
+  const removeSubscription = (target: string) => {
     if (busy !== null) return
-    if (!status.subscription.configured) {
-      toast.error('尚未配置订阅地址；请先导入订阅')
+    if (target === config.subscriptionUrl) {
+      setConfirmDelete(target)
       return
     }
-    void run('refresh', () => api.refreshSubscription())
+    void run('sub-remove', () => api.removeSubscription(target))
+  }
+
+  const confirmRemoveSubscription = async () => {
+    const target = confirmDelete
+    if (!target || busy !== null) return
+    const result = await run('sub-remove', () => api.removeSubscription(target))
+    if (result) setConfirmDelete(null)
   }
 
   const rulesDirty = parseLines(rulesText).join('\n') !== rulesSignature
-  const urlDirty = url !== config.subscriptionUrl
-  const dirty = urlDirty || rulesDirty
+  const dirty = url.trim().length > 0 || rulesDirty
 
-  useEffect(() => {
-    if (!urlDirty) editing.current.url = false
-  }, [urlDirty])
   useEffect(() => {
     if (!rulesDirty) editing.current.rules = false
   }, [rulesDirty])
@@ -210,7 +277,7 @@ export function SubscriptionView({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (confirmReset || event.metaKey) return
+      if (confirmReset || confirmDelete !== null || event.metaKey) return
       const target = event.target as HTMLElement | null
       const editable = target?.closest(
         'input, textarea, select, [contenteditable="true"], [role="listbox"], [role="option"]',
@@ -231,7 +298,7 @@ export function SubscriptionView({
         }
         if (event.key === 'Enter' && editable === urlRef.current) {
           event.preventDefault()
-          importSubscription()
+          addSubscription()
         }
         return
       }
@@ -240,18 +307,26 @@ export function SubscriptionView({
 
       const key = event.key
       const lower = key.toLowerCase()
-      const index = FIELD_ORDER.indexOf(activeField)
       if (key === 'ArrowDown' || lower === 'j') {
         event.preventDefault()
-        setActiveField(FIELD_ORDER[(index + 1) % FIELD_ORDER.length])
+        setActiveField((current) => {
+          if (current === null) return FIELD_ORDER[0]
+          const index = FIELD_ORDER.indexOf(current)
+          return index < FIELD_ORDER.length - 1 ? FIELD_ORDER[index + 1] : null
+        })
         return
       }
       if (key === 'ArrowUp' || lower === 'k') {
         event.preventDefault()
-        setActiveField(FIELD_ORDER[(index + FIELD_ORDER.length - 1) % FIELD_ORDER.length])
+        setActiveField((current) => {
+          if (current === null) return FIELD_ORDER[FIELD_ORDER.length - 1]
+          const index = FIELD_ORDER.indexOf(current)
+          return index > 0 ? FIELD_ORDER[index - 1] : null
+        })
         return
       }
       if (key === 'ArrowLeft' || key === 'ArrowRight') {
+        if (activeField === null) return
         const delta = key === 'ArrowRight' ? 1 : -1
         if (activeField === 'mode') {
           event.preventDefault()
@@ -263,6 +338,7 @@ export function SubscriptionView({
         return
       }
       if (key === 'Enter') {
+        if (activeField === null) return
         event.preventDefault()
         if (activeField === 'subscription') {
           urlRef.current?.focus()
@@ -301,6 +377,8 @@ export function SubscriptionView({
     config.proxyMode,
     config.refreshMinuteOptions,
     config.refreshMinutes,
+    config.subscriptionUrl,
+    confirmDelete,
     confirmReset,
     coreActionDisabled,
     onStartCore,
@@ -314,59 +392,215 @@ export function SubscriptionView({
   ])
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-4">
-      <Item
-        variant="outline"
+    <div className="space-y-4">
+      <Card
         className={cn(
-          'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
+          'gap-0',
           activeField === 'subscription' && 'border-primary/50 ring-2 ring-primary/20',
         )}
       >
-        <ItemHeader className="flex-wrap basis-auto">
-          <ItemTitle className="flex items-center gap-2 text-base">
-            <Rss className="h-4 w-4" /> 订阅节点
-          </ItemTitle>
-          <span className="text-xs text-muted-foreground">
-            最近刷新时间：{formatUpdatedAt(status.subscription.updatedAt)}
-          </span>
-        </ItemHeader>
-        <ItemContent>
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Rss className="h-4 w-4" /> 订阅列表
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex min-w-0 items-center gap-1.5 text-sm">
+            <span className="shrink-0 text-muted-foreground">当前订阅：</span>
+            <span
+              className={cn(
+                'truncate font-mono text-xs',
+                !status.subscription.configured && 'text-muted-foreground',
+              )}
+              title={config.subscriptionUrl || undefined}
+            >
+              {status.subscription.configured
+                ? config.subscriptionUrl || status.subscription.origin || '—'
+                : '尚未配置订阅'}
+            </span>
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row">
             <div className="relative min-w-0 flex-1">
               <Rss className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 ref={urlRef}
                 value={url}
-                onFocus={() => setActiveField('subscription')}
-                onChange={(event) => {
-                  setUrl(event.target.value)
-                  editing.current.url = true
-                }}
+                onFocus={() => setActiveField(null)}
+                onChange={(event) => setUrl(event.target.value)}
                 placeholder="https://example.com/subscription"
                 className="pl-8 font-mono text-xs"
-                disabled={busy === 'import' || busy === 'refresh'}
+                disabled={busy !== null}
               />
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="flex shrink-0 gap-2">
               <Button
                 disabled={busy !== null || url.trim().length === 0}
-                onClick={importSubscription}
+                onClick={addSubscription}
               >
-                <Download className="h-3.5 w-3.5" />
-                {busy === 'import' ? '导入中…' : '导入'}
+                <Plus className="h-3.5 w-3.5" />
+                {busy === 'sub-add' ? '添加中…' : '添加'}
               </Button>
               <Button
                 variant="outline"
                 disabled={busy !== null || !status.subscription.configured}
-                onClick={refreshSubscription}
+                onClick={() => refreshSubscription()}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                {busy === 'refresh' ? '刷新中…' : '刷新'}
+                {busy === 'sub-refresh' ? '刷新中…' : '刷新当前'}
               </Button>
             </div>
           </div>
-        </ItemContent>
-      </Item>
+          <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
+            <Table>
+              <TableHeader className="bg-muted">
+                <TableRow>
+                  <TableHead>订阅地址</TableHead>
+                  <TableHead className="w-[150px] text-center">更新时间</TableHead>
+                  <TableHead className="w-[148px] text-center">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody className="[&_tr:last-child]:border-b!">
+                {subscriptions.length === 0 ? (
+                  <TableRow>
+                    <TableCell
+                      colSpan={3}
+                      className="h-20 text-center text-muted-foreground"
+                    >
+                      暂无订阅，填写订阅地址后点击「添加」
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  subscriptions.map((entry) => {
+                    const isCurrent = entry.url === config.subscriptionUrl
+                    const editingRow = editingTarget === entry.url
+                    const currentMarker = (
+                      <span
+                        className={cn(
+                          'inline-flex shrink-0 items-center',
+                          isCurrent ? 'text-emerald-500' : 'text-muted-foreground/60',
+                        )}
+                        title={isCurrent ? '当前订阅' : '未选中'}
+                      >
+                        {isCurrent ? (
+                          <CircleCheck className="h-3.5 w-3.5" />
+                        ) : (
+                          <Circle className="h-3.5 w-3.5" />
+                        )}
+                      </span>
+                    )
+                    return (
+                      <TableRow key={entry.url} className={cn(isCurrent && 'bg-muted/40')}>
+                        <TableCell className="font-mono text-xs">
+                          <div className="flex min-w-0 items-center gap-2">
+                            {currentMarker}
+                            {editingRow ? (
+                              <Input
+                                autoFocus
+                                value={editingUrl}
+                                onChange={(event) => setEditingUrl(event.target.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault()
+                                    event.stopPropagation()
+                                    saveEditSubscription()
+                                  } else if (event.key === 'Escape') {
+                                    event.preventDefault()
+                                    event.stopPropagation()
+                                    cancelEditSubscription()
+                                  }
+                                }}
+                                className="h-8 min-w-0 flex-1 font-mono text-xs"
+                                disabled={busy !== null}
+                              />
+                            ) : (
+                              <span className="block min-w-0 truncate" title={entry.url}>
+                                {entry.url}
+                              </span>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-center font-mono text-xs text-muted-foreground">
+                          {formatUpdatedAt(entry.updatedAt)}
+                        </TableCell>
+                        <TableCell className="text-center">
+                          {editingRow ? (
+                            <div className="flex items-center justify-center gap-1">
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                disabled={busy !== null || editingUrl.trim().length === 0}
+                                onClick={saveEditSubscription}
+                                aria-label="保存订阅地址"
+                                title="保存"
+                              >
+                                <Check className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                disabled={busy !== null}
+                                onClick={cancelEditSubscription}
+                                aria-label="取消编辑"
+                                title="取消"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center justify-center gap-1">
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                disabled={busy !== null || isCurrent}
+                                onClick={() => useSubscription(entry.url)}
+                                aria-label={isCurrent ? '当前订阅' : `切换到 ${entry.url}`}
+                                title={isCurrent ? '当前订阅' : '切换为当前订阅'}
+                              >
+                                <ArrowRightLeft className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                disabled={busy !== null}
+                                onClick={() => refreshSubscription(entry.url)}
+                                aria-label={`刷新 ${entry.url}`}
+                                title="刷新订阅"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                disabled={busy !== null}
+                                onClick={() => startEditSubscription(entry.url)}
+                                aria-label={`编辑 ${entry.url}`}
+                                title="编辑订阅地址"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                disabled={busy !== null}
+                                onClick={() => removeSubscription(entry.url)}
+                                aria-label={`删除 ${entry.url}`}
+                                title="删除订阅"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </CardContent>
+      </Card>
 
       <Item
         variant="outline"
@@ -377,7 +611,7 @@ export function SubscriptionView({
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <Route className="h-4 w-4" /> 代理模式
+            <Route className="h-4 w-4" /> 路由模式
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
@@ -401,7 +635,7 @@ export function SubscriptionView({
                 selected={config.proxyMode === mode.value}
                 disabled={busy !== null}
                 onClick={() => {
-                  setActiveField('mode')
+                  setActiveField(null)
                   applyMode(mode.value as 'global' | 'rule')
                 }}
               />
@@ -413,7 +647,7 @@ export function SubscriptionView({
       <Item
         variant="outline"
         className={cn(
-          'min-h-0 flex-1 flex-col flex-nowrap items-stretch gap-3 p-4',
+          'flex-col flex-nowrap items-stretch gap-3 p-4',
           activeField === 'rules' && 'border-primary/50 ring-2 ring-primary/20',
         )}
       >
@@ -439,22 +673,22 @@ export function SubscriptionView({
             </Button>
           </div>
         </ItemHeader>
-        <ItemContent className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 overflow-auto rounded-2xl border border-transparent bg-input/50 focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30">
+        <ItemContent>
+          <div className="overflow-hidden rounded-2xl border border-transparent bg-input/50 focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30">
             <Textarea
               ref={rulesRef}
               value={rulesText}
-              onFocus={() => setActiveField('rules')}
+              onFocus={() => setActiveField(null)}
               onChange={(event) => {
                 setRulesText(event.target.value)
                 editing.current.rules = true
               }}
               disabled={busy === 'rules-save' || busy === 'rules-reset'}
-              className="h-full min-h-0 resize-none rounded-2xl border-0 field-sizing-fixed bg-transparent font-mono text-[12px] leading-relaxed focus-visible:ring-0"
+              className="max-h-[420px] min-h-[220px] overflow-y-auto rounded-none border-0 bg-transparent font-mono text-[12px] leading-relaxed focus-visible:ring-0"
               spellCheck={false}
             />
           </div>
-          <div className="mt-2 flex shrink-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>共 {parseLines(rulesText).length} 条</span>
             <span>每行一条规则，保存后立即生效</span>
           </div>
@@ -482,7 +716,7 @@ export function SubscriptionView({
                 selected={config.refreshMinutes === minutes}
                 disabled={busy !== null}
                 onClick={() => {
-                  setActiveField('refresh')
+                  setActiveField(null)
                   if (config.refreshMinutes === minutes) return
                   void run('refresh-minutes', () =>
                     api.patchConfig({ refreshMinutes: minutes }),
@@ -498,13 +732,26 @@ export function SubscriptionView({
         open={confirmReset}
         onOpenChange={setConfirmReset}
         title="重置分流规则？"
-        description="当前规则将被替换为内置的 20 条默认规则，此操作不可撤销。"
-        confirmLabel="重置为默认"
+        description="当前规则将被替换为默认规则（存在订阅规则时恢复订阅原始规则），此操作不可撤销。"
+        confirmLabel="重置规则"
         destructive
         busy={busy === 'rules-reset'}
         className="sm:w-[560px] sm:max-w-none"
         initialFocus={false}
         onConfirm={() => void resetRules()}
+      />
+
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmDelete(null)
+        }}
+        title="删除当前订阅？"
+        description="删除后将自动切换到列表中剩余第一条订阅并拉取；若没有其它订阅，将清空当前节点与订阅配置。"
+        confirmLabel="删除订阅"
+        destructive
+        busy={busy === 'sub-remove'}
+        onConfirm={() => void confirmRemoveSubscription()}
       />
     </div>
   )

@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -14,8 +16,9 @@ use crate::error::{AppError, AppResult};
 use crate::paths;
 
 const MIHOMO_VERSION: &str = "v1.19.35";
-const XRAY_VERSION: &str = "v26.11.9";
+const XRAY_VERSION: &str = "v26.12.22";
 const SINGBOX_VERSION: &str = "v1.14.10";
+pub(crate) const XRAY_WINTUN_DLL: &str = "wintun.dll";
 const RELEASE_API: &str = "https://api.github.com/repos";
 const USER_AGENT: &str = "vpn-cc-core-installer";
 const MIRROR_ENV: &str = "CORE_MIRROR";
@@ -76,35 +79,76 @@ fn arch_name() -> AppResult<&'static str> {
     }
 }
 
-struct CoreRelease {
-    repo: &'static str,
-    tag: &'static str,
-}
-
-fn release_spec(kind: CoreKind) -> CoreRelease {
+fn release_repo(kind: CoreKind) -> &'static str {
     match kind {
-        CoreKind::Mihomo => CoreRelease {
-            repo: "MetaCubeX/mihomo",
-            tag: MIHOMO_VERSION,
-        },
-        CoreKind::Xray => CoreRelease {
-            repo: "XTLS/Xray-core",
-            tag: XRAY_VERSION,
-        },
-        CoreKind::SingBox => CoreRelease {
-            repo: "SagerNet/sing-box",
-            tag: SINGBOX_VERSION,
-        },
+        CoreKind::Mihomo => "MetaCubeX/mihomo",
+        CoreKind::Xray => "XTLS/Xray-core",
+        CoreKind::SingBox => "SagerNet/sing-box",
     }
 }
 
-fn asset_file_name(kind: CoreKind, platform: &str, arch: &str) -> AppResult<String> {
+fn fallback_version(kind: CoreKind) -> &'static str {
+    match kind {
+        CoreKind::Mihomo => MIHOMO_VERSION,
+        CoreKind::Xray => XRAY_VERSION,
+        CoreKind::SingBox => SINGBOX_VERSION,
+    }
+}
+
+fn normalize_release_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let version = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if version.is_empty()
+        || !version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        || version_parts(version).is_none()
+    {
+        return None;
+    }
+    Some(format!("v{version}"))
+}
+
+fn release_tag(release: &serde_json::Value) -> Option<String> {
+    release
+        .get("tag_name")
+        .and_then(|value| value.as_str())
+        .and_then(normalize_release_tag)
+}
+
+fn latest_version_cache() -> &'static Mutex<HashMap<CoreKind, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<CoreKind, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_latest_version(kind: CoreKind, tag: &str) {
+    if let Ok(mut cache) = latest_version_cache().lock() {
+        cache.insert(kind, tag.to_string());
+    }
+}
+
+fn forget_latest_version(kind: CoreKind) {
+    if let Ok(mut cache) = latest_version_cache().lock() {
+        cache.remove(&kind);
+    }
+}
+
+fn asset_file_name(
+    kind: CoreKind,
+    platform: &str,
+    arch: &str,
+    version: &str,
+) -> AppResult<String> {
     match kind {
         CoreKind::Mihomo => {
             let compatible = if arch == "amd64" { "-compatible" } else { "" };
             let extension = if platform == "windows" { "zip" } else { "gz" };
             Ok(format!(
-                "mihomo-{platform}-{arch}{compatible}-{MIHOMO_VERSION}.{extension}"
+                "mihomo-{platform}-{arch}{compatible}-{version}.{extension}"
             ))
         }
         CoreKind::Xray => {
@@ -124,7 +168,7 @@ fn asset_file_name(kind: CoreKind, platform: &str, arch: &str) -> AppResult<Stri
             Ok(format!("Xray-{suffix}.zip"))
         }
         CoreKind::SingBox => {
-            let version = SINGBOX_VERSION.trim_start_matches('v');
+            let version = version.trim_start_matches(['v', 'V']);
             let extension = if platform == "windows" {
                 "zip"
             } else {
@@ -137,12 +181,12 @@ fn asset_file_name(kind: CoreKind, platform: &str, arch: &str) -> AppResult<Stri
 
 pub const MAX_MIRRORS: usize = 8;
 
-pub fn latest_version(kind: CoreKind) -> &'static str {
-    match kind {
-        CoreKind::Mihomo => MIHOMO_VERSION,
-        CoreKind::Xray => XRAY_VERSION,
-        CoreKind::SingBox => SINGBOX_VERSION,
-    }
+pub fn latest_version(kind: CoreKind) -> String {
+    latest_version_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&kind).cloned())
+        .unwrap_or_else(|| fallback_version(kind).to_string())
 }
 
 pub fn version_parts(raw: &str) -> Option<(u32, u32, u32)> {
@@ -571,6 +615,171 @@ async fn resolve_download_url(
     Err(last_error.unwrap_or_else(|| AppError::bad_gateway("下载线路均不可用".to_string())))
 }
 
+fn metadata_client() -> AppResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(download_redirect_policy())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|error| AppError::internal(format!("无法创建版本探测客户端：{error}")))
+}
+
+async fn fetch_release_at(
+    client: &reqwest::Client,
+    url: &str,
+) -> AppResult<serde_json::Value> {
+    let response = client
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|error| AppError::bad_gateway(format!("无法读取核心发布信息：{error}")))?;
+    if !response.status().is_success() {
+        return Err(AppError::bad_gateway(format!(
+            "无法读取核心发布信息：HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| AppError::bad_gateway(format!("发布信息解析失败：{error}")))?;
+    if release_tag(&value).is_none() {
+        return Err(AppError::bad_gateway("发布信息缺少有效版本号"));
+    }
+    Ok(value)
+}
+
+async fn fetch_release_json(
+    client: &reqwest::Client,
+    kind: CoreKind,
+    suffix: &str,
+) -> AppResult<serde_json::Value> {
+    let repo = release_repo(kind);
+    let direct_url = format!("{RELEASE_API}/{repo}/{suffix}");
+    let mode = mirror_mode();
+    let direct = ("GitHub 直连".to_string(), direct_url.clone());
+    let mirrors: Vec<(String, String)> = mirror_prefixes()
+        .into_iter()
+        .map(|prefix| {
+            (
+                mirror_label(&prefix),
+                format!("{prefix}{direct_url}"),
+            )
+        })
+        .collect();
+    let groups = candidate_groups(mode, direct, mirrors);
+    let mut last_error: Option<AppError> = None;
+    for group in groups {
+        let mut pending = FuturesUnordered::new();
+        for (name, url) in group {
+            let client = client.clone();
+            pending.push(async move {
+                let result = fetch_release_at(&client, &url).await;
+                (name, result)
+            });
+        }
+        while let Some((_name, result)) = pending.next().await {
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) => last_error = Some(error),
+            }
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| AppError::bad_gateway(format!("无法读取 {repo} 发布信息"))))
+}
+
+fn release_has_asset(release: &serde_json::Value, asset_file: &str) -> bool {
+    release
+        .get("assets")
+        .and_then(|assets| assets.as_array())
+        .is_some_and(|assets| {
+            assets.iter().any(|asset| {
+                asset.get("name").and_then(|name| name.as_str()) == Some(asset_file)
+            })
+        })
+}
+
+async fn resolve_install_release(
+    client: &reqwest::Client,
+    kind: CoreKind,
+    platform: &str,
+    arch: &str,
+) -> AppResult<(String, serde_json::Value, String)> {
+    let fallback = fallback_version(kind);
+    match fetch_release_json(client, kind, "releases/latest").await {
+        Ok(release) => {
+            if let Some(tag) = release_tag(&release) {
+                let asset_file = asset_file_name(kind, platform, arch, &tag)?;
+                if release_has_asset(&release, &asset_file) {
+                    remember_latest_version(kind, &tag);
+                    return Ok((tag, release, asset_file));
+                }
+                println!(
+                    "[{}] 最新版本 {} 缺少当前平台资产 {}，回退内置版本 {}",
+                    kind.label(),
+                    tag,
+                    asset_file,
+                    fallback
+                );
+            } else {
+                println!(
+                    "[{}] 最新版本信息缺少有效版本号，回退内置版本 {}",
+                    kind.label(),
+                    fallback
+                );
+            }
+        }
+        Err(error) => println!(
+            "[{}] 探测最新版本失败，回退内置版本 {}：{}",
+            kind.label(),
+            fallback,
+            error.message
+        ),
+    }
+    forget_latest_version(kind);
+    let fallback_release =
+        fetch_release_json(client, kind, &format!("releases/tags/{fallback}")).await?;
+    let asset_file = asset_file_name(kind, platform, arch, fallback)?;
+    Ok((fallback.to_string(), fallback_release, asset_file))
+}
+
+pub async fn refresh_latest_version(kind: CoreKind) -> String {
+    let fallback = fallback_version(kind);
+    let Ok(client) = metadata_client() else {
+        forget_latest_version(kind);
+        return fallback.to_string();
+    };
+    match fetch_release_json(&client, kind, "releases/latest").await {
+        Ok(release) => match release_tag(&release) {
+            Some(tag) => {
+                remember_latest_version(kind, &tag);
+                tag
+            }
+            None => {
+                forget_latest_version(kind);
+                fallback.to_string()
+            }
+        },
+        Err(_) => {
+            forget_latest_version(kind);
+            fallback.to_string()
+        }
+    }
+}
+
+pub async fn refresh_latest_versions() -> Vec<(CoreKind, String)> {
+    futures_util::future::join_all(
+        CoreKind::ALL
+            .into_iter()
+            .map(|kind| async move { (kind, refresh_latest_version(kind).await) }),
+    )
+    .await
+}
+
 fn human_bytes(value: u64) -> String {
     if value < 1024 {
         return format!("{value} B");
@@ -804,6 +1013,17 @@ async fn download_asset(
 
 pub fn target_path(kind: CoreKind) -> PathBuf {
     paths::core_dir().join(kind.file_name())
+}
+
+pub(crate) fn xray_wintun_path(target: &Path) -> PathBuf {
+    target.with_file_name(XRAY_WINTUN_DLL)
+}
+
+fn core_runtime_deps_ready(kind: CoreKind, target: &Path) -> bool {
+    if kind != CoreKind::Xray || !cfg!(windows) {
+        return true;
+    }
+    xray_wintun_path(target).is_file()
 }
 
 fn cleanup_staging(core_dir: &Path) {
@@ -1059,7 +1279,7 @@ pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
 
 pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
     let target = target_path(kind);
-    if !force && asset::core_file(&target).is_ready() {
+    if !force && asset::core_file(&target).is_ready() && core_runtime_deps_ready(kind, &target) {
         println!(
             "[{}] 已就绪：{}（跳过下载，如需重装请使用 --force）",
             kind.label(),
@@ -1089,31 +1309,14 @@ pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResul
 
     let platform = platform_name()?;
     let arch = arch_name()?;
-    let asset_file = asset_file_name(kind, platform, arch)?;
-    let spec = release_spec(kind);
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(download_redirect_policy())
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|error| AppError::internal(format!("无法创建下载客户端：{error}")))?;
-    let release_url = format!("{RELEASE_API}/{}/releases/tags/{}", spec.repo, spec.tag);
-    let response = client
-        .get(&release_url)
-        .header("User-Agent", USER_AGENT)
-        .send()
-        .await
-        .map_err(|error| AppError::bad_gateway(format!("无法读取官方发布信息：{error}")))?;
-    if !response.status().is_success() {
-        return Err(AppError::bad_gateway(format!(
-            "无法读取官方发布信息：HTTP {}",
-            response.status().as_u16()
-        )));
-    }
-    let release: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| AppError::bad_gateway(format!("发布信息解析失败：{error}")))?;
+    let (tag, release, asset_file) =
+        resolve_install_release(&client, kind, platform, arch).await?;
     let asset = release
         .get("assets")
         .and_then(|assets| assets.as_array())
@@ -1139,7 +1342,7 @@ pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResul
         "[{}] 正在下载 {} {}（{platform}/{arch}）：{asset_file}",
         kind.label(),
         kind.display_name(),
-        spec.tag
+        tag
     );
     let expected_size = asset.get("size").and_then(|size| size.as_u64());
     let mut downloaded: Option<(Vec<u8>, String)> = None;
@@ -1197,13 +1400,35 @@ pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResul
     }
     println!("[{}] 安装完成：{}", kind.label(), target.display());
     println!("[{}] SHA-256 校验值：{hash}", kind.label());
-    println!("[{}] 版本：{}", kind.label(), spec.tag);
+    println!("[{}] 版本：{tag}", kind.label());
     Ok(target)
 }
 
 fn extract_core(kind: CoreKind, platform: &str, bytes: &[u8], target: &Path) -> AppResult<()> {
     if platform == "windows" {
-        return extract_zip_binary(bytes, target, Some(kind.file_name()), kind.label());
+        extract_zip_binary(bytes, target, Some(kind.file_name()), kind.label())?;
+        if kind == CoreKind::Xray {
+            let dll_target = xray_wintun_path(target);
+            let dll_staging = dll_target.with_file_name(format!(
+                ".{XRAY_WINTUN_DLL}.{}.tmp",
+                std::process::id()
+            ));
+            if let Err(error) =
+                extract_zip_named(bytes, &dll_staging, XRAY_WINTUN_DLL, XRAY_WINTUN_DLL)
+            {
+                let _ = fs::remove_file(&dll_staging);
+                return Err(error);
+            }
+            restrict_file(&dll_staging);
+            if let Err(error) = crate::store::replace_file(&dll_staging, &dll_target) {
+                let _ = fs::remove_file(&dll_staging);
+                return Err(AppError::internal(format!(
+                    "写入 {XRAY_WINTUN_DLL} 失败：{}",
+                    error.message
+                )));
+            }
+        }
+        return Ok(());
     }
     match kind {
         CoreKind::Mihomo => extract_gzip(bytes, target),
@@ -1257,6 +1482,29 @@ fn extract_zip_binary(
     Err(AppError::internal(format!(
         "压缩包中未找到 {label} 可执行文件"
     )))
+}
+
+fn extract_zip_named(
+    bytes: &[u8],
+    target: &Path,
+    expected_name: &str,
+    label: &str,
+) -> AppResult<()> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|error| AppError::internal(format!("无法解析 zip 安装包：{error}")))?;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|error| AppError::internal(format!("无法读取压缩包条目：{error}")))?;
+        if !entry.is_file() {
+            continue;
+        }
+        if zip_entry_basename(entry.name()).eq_ignore_ascii_case(expected_name) {
+            drop(entry);
+            return extract_zip_entry(&mut archive, index, target, label);
+        }
+    }
+    Err(AppError::internal(format!("压缩包中未找到 {label}")))
 }
 
 fn extract_zip_entry(
@@ -1398,9 +1646,10 @@ pub struct MirrorProbe {
 fn probe_url(prefix: &str) -> Option<String> {
     let platform = platform_name().ok()?;
     let arch = arch_name().ok()?;
-    let asset = asset_file_name(CoreKind::Mihomo, platform, arch).ok()?;
+    let version = fallback_version(CoreKind::Mihomo);
+    let asset = asset_file_name(CoreKind::Mihomo, platform, arch, version).ok()?;
     Some(format!(
-        "{prefix}https://github.com/MetaCubeX/mihomo/releases/download/{MIHOMO_VERSION}/{asset}"
+        "{prefix}https://github.com/MetaCubeX/mihomo/releases/download/{version}/{asset}"
     ))
 }
 
@@ -1461,6 +1710,21 @@ pub async fn probe_mirrors(prefixes: Vec<String>, include_direct: bool) -> Vec<M
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut buffer = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buffer);
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                writer.start_file(*name, options).unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        buffer.into_inner()
+    }
 
     #[test]
     fn install_lock_identity_rejects_reused_pid_and_expires_legacy_locks() {
@@ -1645,20 +1909,6 @@ mod tests {
 
     #[test]
     fn extracts_windows_zip_by_exact_name_or_exe_fallback() {
-        use std::io::Write as _;
-        fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-            let mut buffer = Cursor::new(Vec::new());
-            {
-                let mut writer = zip::ZipWriter::new(&mut buffer);
-                let options = zip::write::SimpleFileOptions::default();
-                for (name, data) in entries {
-                    writer.start_file(*name, options).unwrap();
-                    writer.write_all(data).unwrap();
-                }
-                writer.finish().unwrap();
-            }
-            buffer.into_inner()
-        }
         let dir = std::env::temp_dir().join(format!("vpn-cc-zip-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1696,6 +1946,47 @@ mod tests {
     }
 
     #[test]
+    fn extracts_windows_xray_with_wintun_dependency() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-xray-zip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let xray_zip = build_zip(&[
+            ("xray.exe", b"MZ-xray"),
+            ("wintun.dll", b"MZ-wintun"),
+            ("geosite.dat", b"dat"),
+        ]);
+        let staging = dir.join(".xray.exe.1234.tmp");
+        extract_core(CoreKind::Xray, "windows", &xray_zip, &staging).unwrap();
+        assert_eq!(fs::read(&staging).unwrap(), b"MZ-xray");
+        assert_eq!(fs::read(dir.join("wintun.dll")).unwrap(), b"MZ-wintun");
+
+        let target = dir.join("xray.exe");
+        if cfg!(windows) {
+            assert!(core_runtime_deps_ready(CoreKind::Xray, &target));
+            let missing_dir = dir.join("missing");
+            fs::create_dir_all(&missing_dir).unwrap();
+            assert!(!core_runtime_deps_ready(
+                CoreKind::Xray,
+                &missing_dir.join("xray.exe")
+            ));
+        }
+
+        let broken_zip = build_zip(&[("xray.exe", b"MZ-xray-new")]);
+        let broken_staging = dir.join(".xray.exe.5678.tmp");
+        assert!(
+            extract_core(CoreKind::Xray, "windows", &broken_zip, &broken_staging).is_err()
+        );
+        assert_eq!(fs::read(dir.join("wintun.dll")).unwrap(), b"MZ-wintun");
+
+        let mihomo_zip = build_zip(&[("mihomo.exe", b"MZ-mihomo")]);
+        let mihomo_target = dir.join("mihomo.exe");
+        extract_core(CoreKind::Mihomo, "windows", &mihomo_zip, &mihomo_target).unwrap();
+        assert_eq!(fs::read(&mihomo_target).unwrap(), b"MZ-mihomo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn compares_version_numbers() {
         assert_eq!(
             version_parts("Mihomo Meta v1.19.35 darwin arm64"),
@@ -1710,7 +2001,40 @@ mod tests {
         assert!(!is_newer_version("v1.19.35", "1.19.35"));
         assert!(!is_newer_version("v1.19.35", "1.20.0"));
         assert!(!is_newer_version("v1.19.35", "unknown"));
-        assert_eq!(latest_version(CoreKind::Mihomo), MIHOMO_VERSION);
+        assert_eq!(
+            latest_version(CoreKind::Mihomo).as_str(),
+            MIHOMO_VERSION
+        );
+        assert_eq!(latest_version(CoreKind::Xray).as_str(), XRAY_VERSION);
+        assert_eq!(
+            latest_version(CoreKind::SingBox).as_str(),
+            SINGBOX_VERSION
+        );
+    }
+
+    #[test]
+    fn release_tags_and_assets_use_detected_version() {
+        assert_eq!(normalize_release_tag("v1.2.3").as_deref(), Some("v1.2.3"));
+        assert_eq!(
+            normalize_release_tag("26.12.22").as_deref(),
+            Some("v26.12.22")
+        );
+        assert_eq!(normalize_release_tag("release-latest"), None);
+        assert_eq!(normalize_release_tag("v1.2.3-beta"), None);
+        let release = serde_json::json!({ "tag_name": "v1.20.0" });
+        assert_eq!(release_tag(&release).as_deref(), Some("v1.20.0"));
+        assert_eq!(
+            asset_file_name(CoreKind::Mihomo, "windows", "amd64", "v1.20.0").unwrap(),
+            "mihomo-windows-amd64-compatible-v1.20.0.zip"
+        );
+        assert_eq!(
+            asset_file_name(CoreKind::Xray, "windows", "amd64", "v26.12.22").unwrap(),
+            "Xray-windows-64.zip"
+        );
+        assert_eq!(
+            asset_file_name(CoreKind::SingBox, "windows", "amd64", "v1.15.0").unwrap(),
+            "sing-box-1.15.0-windows-amd64.zip"
+        );
     }
 
     #[test]

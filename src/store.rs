@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::mihomo::{restrict_dir, restrict_file};
 use crate::config::{
     default_rules, normalize_dns_servers, normalize_rules_for_nodes, public_proxy, validate_port,
-    DnsOptions, NodeTags, Proxy, ProxyMode, PublicNode, SkippedNode,
+    CaptureMode, DnsOptions, NodeTags, Proxy, ProxyMode, PublicNode, SkippedNode,
 };
 use crate::core::CoreKind;
 use crate::error::{AppError, AppResult};
@@ -23,6 +23,7 @@ pub const REFRESH_MINUTE_OPTIONS: [u32; 3] = [15, 30, 60];
 pub const DEFAULT_REFRESH_MINUTES: u32 = 30;
 pub const DEFAULT_XRAY_CONN_MINUTES: u32 = 5;
 pub const MAX_XRAY_CONN_MINUTES: u32 = 60;
+pub const MAX_SUBSCRIPTIONS: usize = 50;
 pub const SETTINGS_VERSION: u32 = 2;
 
 pub fn refresh_period_label(minutes: u32) -> String {
@@ -33,17 +34,32 @@ pub fn refresh_period_label(minutes: u32) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionEntry {
+    pub url: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub version: u32,
     pub subscription_url: String,
     pub updated_at: Option<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionEntry>,
     pub proxies: Vec<Proxy>,
     pub selected_node: String,
     pub mixed_port: u16,
     pub proxy_mode: ProxyMode,
+    pub capture_mode: CaptureMode,
     pub rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_yaml: Option<String>,
+    #[serde(default)]
+    pub rules_override: bool,
     pub block_ads: bool,
     pub ipv6: bool,
     pub dns: DnsOptions,
@@ -62,11 +78,15 @@ impl Default for Settings {
             version: SETTINGS_VERSION,
             subscription_url: String::new(),
             updated_at: None,
+            subscriptions: Vec::new(),
             proxies: Vec::new(),
             selected_node: String::new(),
             mixed_port: crate::paths::default_mixed_port(),
             proxy_mode: ProxyMode::Global,
+            capture_mode: CaptureMode::SystemProxy,
             rules: default_rules(),
+            profile_yaml: None,
+            rules_override: false,
             block_ads: false,
             ipv6: false,
             dns: DnsOptions::default(),
@@ -88,6 +108,7 @@ pub struct SubscriptionSummary {
     pub origin: Option<String>,
     pub updated_at: Option<String>,
     pub skipped: Vec<SkippedNode>,
+    pub subscriptions: Vec<SubscriptionEntry>,
 }
 
 pub struct Store {
@@ -106,6 +127,48 @@ fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&Sha256::digest(bytes));
     digest
+}
+
+fn normalize_subscription_url(raw: &str) -> AppResult<String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err(AppError::bad_request("订阅地址不能为空"));
+    }
+    let parsed = url::Url::parse(url).map_err(|_| AppError::bad_request("订阅地址无效"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(url.to_string()),
+        _ => Err(AppError::bad_request("订阅地址仅支持：HTTP / HTTPS")),
+    }
+}
+
+pub fn resolve_subscription_index(entries: &[SubscriptionEntry], target: &str) -> Option<usize> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Ok(number) = target.parse::<usize>() {
+        if number >= 1 && number <= entries.len() {
+            return Some(number - 1);
+        }
+    }
+    let needle = target.trim_end_matches('/').to_ascii_lowercase();
+    entries.iter().position(|entry| {
+        if entry.url.trim_end_matches('/').to_ascii_lowercase() == needle {
+            return true;
+        }
+        let Ok(parsed) = url::Url::parse(&entry.url) else {
+            return false;
+        };
+        if parsed.origin().ascii_serialization().to_ascii_lowercase() == needle {
+            return true;
+        }
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        let host_port = parsed
+            .port()
+            .map(|port| format!("{host}:{port}"))
+            .unwrap_or_else(|| host.clone());
+        host == needle || host_port == needle
+    })
 }
 
 pub fn backup_path_for(file_path: &Path) -> PathBuf {
@@ -164,7 +227,17 @@ impl Store {
 
     fn normalize_settings(mut settings: Settings) -> (Settings, bool, Option<String>) {
         if settings.rules.is_empty() {
-            settings.rules = default_rules();
+            if let Some(profile) = settings.profile_yaml.as_deref() {
+                let extracted = crate::config::profile::extract_rules(profile);
+                if !extracted.is_empty() {
+                    if let Ok(rules) = crate::config::profile::normalize_rules(&extracted) {
+                        settings.rules = rules;
+                    }
+                }
+            }
+            if settings.rules.is_empty() {
+                settings.rules = default_rules();
+            }
         }
         if settings.mixed_port == 0 {
             settings.mixed_port = crate::paths::default_mixed_port();
@@ -176,6 +249,55 @@ impl Store {
             settings.xray_conn_minutes = DEFAULT_XRAY_CONN_MINUTES;
         }
         let mut migrated = false;
+        let raw_subscriptions = std::mem::take(&mut settings.subscriptions);
+        let mut subscriptions: Vec<SubscriptionEntry> = Vec::new();
+        for entry in raw_subscriptions {
+            let url = entry.url.trim().to_string();
+            if url.is_empty() || subscriptions.iter().any(|item| item.url == url) {
+                migrated = true;
+                continue;
+            }
+            if url != entry.url {
+                migrated = true;
+            }
+            let updated_at = entry.updated_at.and_then(|value| {
+                let trimmed = value.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            });
+            subscriptions.push(SubscriptionEntry { url, updated_at });
+        }
+        let current_url = settings.subscription_url.trim().to_string();
+        if current_url != settings.subscription_url {
+            settings.subscription_url = current_url;
+            migrated = true;
+        }
+        if settings.subscription_url.is_empty() {
+            if let Some(first) = subscriptions.first() {
+                settings.subscription_url = first.url.clone();
+                settings.updated_at = first.updated_at.clone();
+                migrated = true;
+            }
+        } else if let Some(entry) = subscriptions
+            .iter_mut()
+            .find(|entry| entry.url == settings.subscription_url)
+        {
+            if settings.updated_at.is_none() {
+                settings.updated_at = entry.updated_at.clone();
+            } else if entry.updated_at != settings.updated_at {
+                entry.updated_at = settings.updated_at.clone();
+                migrated = true;
+            }
+        } else {
+            subscriptions.insert(
+                0,
+                SubscriptionEntry {
+                    url: settings.subscription_url.clone(),
+                    updated_at: settings.updated_at.clone(),
+                },
+            );
+            migrated = true;
+        }
+        settings.subscriptions = subscriptions;
         if crate::install::is_prior_default_mirrors(&settings.mirrors) {
             settings.mirrors = crate::install::default_mirrors();
             migrated = true;
@@ -580,12 +702,90 @@ impl Store {
     }
 
     pub fn set_subscription(&mut self, url: &str, result: &SubResult) -> AppResult<()> {
+        self.apply_subscription(url, None, result)
+    }
+
+    pub fn replace_subscription(
+        &mut self,
+        old_url: &str,
+        new_url: &str,
+        result: &SubResult,
+    ) -> AppResult<()> {
+        self.apply_subscription(new_url, Some(old_url), result)
+    }
+
+    fn apply_subscription(
+        &mut self,
+        url: &str,
+        replacing: Option<&str>,
+        result: &SubResult,
+    ) -> AppResult<()> {
+        let url = normalize_subscription_url(url)?;
         let previous = self.settings.clone();
         let mut candidate = previous.clone();
-        candidate.subscription_url = url.to_string();
-        candidate.updated_at = Some(now_iso());
+        let stamp = now_iso();
+        candidate.subscription_url = url.clone();
+        candidate.updated_at = Some(stamp.clone());
+        if let Some(old_url) = replacing.map(str::trim).filter(|old| !old.is_empty()) {
+            if old_url != url.as_str() {
+                if candidate
+                    .subscriptions
+                    .iter()
+                    .any(|entry| entry.url == url)
+                {
+                    return Err(AppError::conflict(format!("订阅地址已存在：{url}")));
+                }
+                let old_index = candidate
+                    .subscriptions
+                    .iter()
+                    .position(|entry| entry.url == old_url);
+                candidate
+                    .subscriptions
+                    .retain(|entry| entry.url != old_url && entry.url != url);
+                let entry = SubscriptionEntry {
+                    url: url.clone(),
+                    updated_at: Some(stamp),
+                };
+                if let Some(index) = old_index {
+                    let index = index.min(candidate.subscriptions.len());
+                    candidate.subscriptions.insert(index, entry);
+                } else {
+                    candidate.subscriptions.push(entry);
+                }
+            } else if let Some(entry) = candidate
+                .subscriptions
+                .iter_mut()
+                .find(|entry| entry.url == url)
+            {
+                entry.updated_at = Some(stamp);
+            } else {
+                candidate.subscriptions.push(SubscriptionEntry {
+                    url: url.clone(),
+                    updated_at: Some(stamp),
+                });
+            }
+        } else if let Some(entry) = candidate
+            .subscriptions
+            .iter_mut()
+            .find(|entry| entry.url == url)
+        {
+            entry.updated_at = Some(stamp);
+        } else {
+            if candidate.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+                return Err(AppError::conflict(format!(
+                    "订阅最多维护 {} 条",
+                    MAX_SUBSCRIPTIONS
+                )));
+            }
+            candidate.subscriptions.push(SubscriptionEntry {
+                url: url.clone(),
+                updated_at: Some(stamp),
+            });
+        }
         candidate.proxies = result.proxies.clone();
         candidate.skipped = result.skipped.clone();
+        candidate.profile_yaml = result.profile_yaml.clone();
+        candidate.rules_override = false;
         if !result
             .proxies
             .iter()
@@ -597,9 +797,170 @@ impl Store {
                 .map(|proxy| proxy.name.clone())
                 .unwrap_or_default();
         }
-        candidate.rules = Self::validate_rules_for_settings(&candidate, &candidate.rules)
-            .map_err(|error| AppError::bad_request(format!("订阅更新失败：{}", error.message)))?;
+        if !result.profile_rules.is_empty() {
+            candidate.rules = crate::config::profile::normalize_rules(&result.profile_rules)?;
+        } else {
+            if result.profile_yaml.is_none() && previous.profile_yaml.is_some() {
+                candidate.rules = default_rules();
+            }
+            candidate.rules = Self::validate_rules_for_settings(&candidate, &candidate.rules)
+                .or_else(|error| {
+                    if result.profile_yaml.is_some() {
+                        Ok(default_rules())
+                    } else {
+                        Err(AppError::bad_request(format!(
+                            "订阅更新失败：{}",
+                            error.message
+                        )))
+                    }
+                })?;
+        }
         self.settings = candidate;
+        self.persist(previous)
+    }
+
+    pub fn add_subscription(&mut self, raw: &str) -> AppResult<SubscriptionEntry> {
+        let url = normalize_subscription_url(raw)?;
+        if self
+            .settings
+            .subscriptions
+            .iter()
+            .any(|entry| entry.url == url)
+        {
+            return Err(AppError::conflict(format!("订阅地址已存在：{url}")));
+        }
+        if self.settings.subscriptions.len() >= MAX_SUBSCRIPTIONS {
+            return Err(AppError::conflict(format!(
+                "订阅最多维护 {} 条",
+                MAX_SUBSCRIPTIONS
+            )));
+        }
+        let previous = self.settings.clone();
+        self.settings.subscriptions.push(SubscriptionEntry {
+            url: url.clone(),
+            updated_at: None,
+        });
+        self.persist(previous)?;
+        Ok(SubscriptionEntry {
+            url,
+            updated_at: None,
+        })
+    }
+
+    pub fn edit_subscription_entry(
+        &mut self,
+        old_url: &str,
+        raw_new: &str,
+    ) -> AppResult<SubscriptionEntry> {
+        let new_url = normalize_subscription_url(raw_new)?;
+        if old_url == new_url {
+            return self
+                .settings
+                .subscriptions
+                .iter()
+                .find(|entry| entry.url == old_url)
+                .cloned()
+                .ok_or_else(|| AppError::conflict(format!("未找到订阅：{old_url}")));
+        }
+        if self
+            .settings
+            .subscriptions
+            .iter()
+            .any(|entry| entry.url == new_url)
+        {
+            return Err(AppError::conflict(format!("订阅地址已存在：{new_url}")));
+        }
+        let is_current = self.settings.subscription_url == old_url;
+        let previous = self.settings.clone();
+        {
+            let Some(entry) = self
+                .settings
+                .subscriptions
+                .iter_mut()
+                .find(|entry| entry.url == old_url)
+            else {
+                return Err(AppError::conflict(format!("未找到订阅：{old_url}")));
+            };
+            entry.url = new_url.clone();
+            entry.updated_at = None;
+        }
+        if is_current {
+            self.settings.subscription_url = new_url.clone();
+            self.settings.updated_at = None;
+        }
+        self.persist(previous)?;
+        Ok(SubscriptionEntry {
+            url: new_url,
+            updated_at: None,
+        })
+    }
+
+    pub fn remove_subscription_entry(&mut self, url: &str) -> AppResult<SubscriptionEntry> {
+        let Some(index) = self
+            .settings
+            .subscriptions
+            .iter()
+            .position(|entry| entry.url == url)
+        else {
+            return Err(AppError::conflict(format!("未找到订阅：{url}")));
+        };
+        let previous = self.settings.clone();
+        let removed = self.settings.subscriptions.remove(index);
+        if self.settings.subscription_url == removed.url {
+            self.settings.subscription_url.clear();
+            self.settings.updated_at = None;
+        }
+        self.persist(previous)?;
+        Ok(removed)
+    }
+
+    pub fn set_subscription_updated_at(&mut self, url: &str, stamp: &str) -> AppResult<()> {
+        if !self
+            .settings
+            .subscriptions
+            .iter()
+            .any(|entry| entry.url == url)
+        {
+            return Err(AppError::conflict(format!("未找到订阅：{url}")));
+        }
+        let previous = self.settings.clone();
+        if let Some(entry) = self
+            .settings
+            .subscriptions
+            .iter_mut()
+            .find(|entry| entry.url == url)
+        {
+            entry.updated_at = Some(stamp.to_string());
+        }
+        if self.settings.subscription_url == url {
+            self.settings.updated_at = Some(stamp.to_string());
+        }
+        self.persist(previous)
+    }
+
+    pub fn clear_current_subscription(&mut self, url: &str) -> AppResult<()> {
+        if !self
+            .settings
+            .subscriptions
+            .iter()
+            .any(|entry| entry.url == url)
+        {
+            return Err(AppError::conflict(format!("未找到订阅：{url}")));
+        }
+        let previous = self.settings.clone();
+        self.settings
+            .subscriptions
+            .retain(|entry| entry.url != url);
+        if self.settings.subscription_url == url {
+            self.settings.subscription_url.clear();
+        }
+        self.settings.updated_at = None;
+        self.settings.proxies.clear();
+        self.settings.selected_node.clear();
+        self.settings.skipped.clear();
+        self.settings.profile_yaml = None;
+        self.settings.rules_override = false;
+        self.settings.rules = default_rules();
         self.persist(previous)
     }
 
@@ -628,6 +989,12 @@ impl Store {
         self.persist(previous)
     }
 
+    pub fn set_capture_mode(&mut self, mode: CaptureMode) -> AppResult<()> {
+        let previous = self.settings.clone();
+        self.settings.capture_mode = mode;
+        self.persist(previous)
+    }
+
     pub fn set_mixed_port(&mut self, port: u16) -> AppResult<()> {
         validate_port(port as u32, "监听端口")?;
         let previous = self.settings.clone();
@@ -636,17 +1003,33 @@ impl Store {
     }
 
     pub fn set_rules(&mut self, raw: &[String]) -> AppResult<Vec<String>> {
-        let rules = Self::validate_rules_for_settings(&self.settings, raw)?;
+        let rules = if self.settings.profile_yaml.is_some() {
+            crate::config::profile::normalize_rules(raw)?
+        } else {
+            Self::validate_rules_for_settings(&self.settings, raw)?
+        };
         let previous = self.settings.clone();
         self.settings.rules = rules.clone();
+        self.settings.rules_override = true;
         self.persist(previous)?;
         Ok(rules)
     }
 
     pub fn reset_rules(&mut self) -> AppResult<Vec<String>> {
         let previous = self.settings.clone();
-        let rules = Self::validate_rules_for_settings(&self.settings, &default_rules())?;
+        let profile_rules = self
+            .settings
+            .profile_yaml
+            .as_deref()
+            .map(crate::config::profile::extract_rules)
+            .unwrap_or_default();
+        let rules = if profile_rules.is_empty() {
+            Self::validate_rules_for_settings(&self.settings, &default_rules())?
+        } else {
+            crate::config::profile::normalize_rules(&profile_rules)?
+        };
         self.settings.rules = rules.clone();
+        self.settings.rules_override = false;
         self.persist(previous)?;
         Ok(rules)
     }
@@ -703,8 +1086,10 @@ impl Store {
         let previous = self.settings.clone();
         let mut candidate = previous.clone();
         candidate.core_type = kind;
-        candidate.rules = Self::validate_rules_for_settings(&candidate, &candidate.rules)
-            .map_err(|error| AppError::bad_request(format!("无法切换核心：{}", error.message)))?;
+        if candidate.profile_yaml.is_none() {
+            candidate.rules = Self::validate_rules_for_settings(&candidate, &candidate.rules)
+                .map_err(|error| AppError::bad_request(format!("无法切换核心：{}", error.message)))?;
+        }
         self.settings = candidate;
         self.persist(previous)
     }
@@ -773,6 +1158,7 @@ impl Store {
             origin,
             updated_at: self.settings.updated_at.clone(),
             skipped: self.settings.skipped.clone(),
+            subscriptions: self.settings.subscriptions.clone(),
         }
     }
 
@@ -1965,6 +2351,8 @@ mod tests {
             proxies: Vec::new(),
             skipped: Vec::new(),
             source_type: "json".to_string(),
+            profile_yaml: None,
+            profile_rules: Vec::new(),
         };
         let error = store
             .set_subscription("https://new.example/sub", &result)

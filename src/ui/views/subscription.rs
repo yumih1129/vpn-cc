@@ -13,8 +13,19 @@ use crate::ui::layout::display_width;
 use crate::ui::widgets::{tail_fit, truncate_width};
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
+    let entries = {
+        let store = lock_store(&app.store);
+        store.settings().subscriptions.len()
+    };
+    let editing_new = app.subscription_editing && app.subscription_edit_index.is_none();
+    let row_count = entries + usize::from(editing_new);
+    let body_width = area.width.saturating_sub(3) as usize;
+    let show_header = body_width >= 60;
+    let want = 4u16 + u16::from(show_header) + row_count.max(1) as u16;
+    let avail = area.height.saturating_sub(4 + 3 + 4);
+    let subscription_height = want.min(avail).max(5);
     let chunks = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(subscription_height),
         Constraint::Length(4),
         Constraint::Min(4),
         Constraint::Length(3),
@@ -43,88 +54,240 @@ fn block_style(focused: bool, app: &App) -> Style {
     Style::default().fg(if focused { theme.accent } else { theme.border })
 }
 
+fn pad(text: &str, width: usize) -> String {
+    let shown = truncate_width(text, width);
+    let used = display_width(&shown);
+    format!("{shown}{}", " ".repeat(width.saturating_sub(used)))
+}
+
+fn fill_selection(
+    line: Line<'static>,
+    width: usize,
+    theme: crate::ui::theme::Theme,
+) -> Line<'static> {
+    let used: usize = line
+        .spans
+        .iter()
+        .map(|span| display_width(&span.content))
+        .sum();
+    let rest = width.saturating_sub(used);
+    let mut spans = line.spans;
+    if rest > 0 {
+        spans.push(Span::styled(
+            " ".repeat(rest),
+            Style::default().bg(theme.highlight_bg),
+        ));
+    }
+    Line::from(spans).style(Style::default().bg(theme.highlight_bg))
+}
+
 fn subscription_block(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
     let focused = app.subscription_focus == SubscriptionField::Subscription;
     let block = Block::bordered()
-        .title(" 订阅地址 ")
+        .title(" 订阅列表 ")
         .border_style(block_style(focused, app))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height == 0 {
+    if inner.height < 2 || inner.width <= 2 {
         return;
     }
-    let row = Rect {
-        x: inner.x + 1,
-        width: inner.width.saturating_sub(2),
-        height: 1,
-        ..inner
-    };
-    if row.width == 0 {
-        return;
-    }
-    let summary = {
+    let (summary, entries, current_url) = {
         let store = lock_store(&app.store);
-        store.summary()
-    };
-    let updated = format_updated_at(summary.updated_at.as_deref());
-    let right_width = display_width("更新时间：") + display_width(&updated);
-    let columns = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Length(right_width as u16),
-    ])
-    .spacing(1)
-    .split(row);
-    let editing = app.subscription_editing;
-    let glyph = cursor::glyph(app.cursor_glyph_fallback);
-    let field_width = (columns[0].width as usize).saturating_sub(display_width("地址："));
-    let tail = if editing {
-        tail_fit(&app.subscription_input, field_width.saturating_sub(1))
-    } else {
-        String::new()
-    };
-    let (value, value_style) = if editing {
+        let settings = store.settings();
         (
-            format!("{tail}{glyph}"),
-            Style::default().fg(theme.accent),
+            store.summary(),
+            settings.subscriptions.clone(),
+            settings.subscription_url.clone(),
         )
+    };
+    let label = "当前订阅：";
+    let label_style = if focused {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
     } else {
+        Style::default().fg(theme.muted)
+    };
+    let value_width = (inner.width as usize).saturating_sub(1 + display_width(label));
+    let (origin_value, origin_style) =
         match summary.origin.clone().filter(|origin| !origin.is_empty()) {
             Some(origin) => (
-                truncate_width(&origin, field_width),
+                truncate_width(&origin, value_width),
                 Style::default().fg(theme.fg),
             ),
-            None => ("尚未配置订阅".to_string(), Style::default().fg(theme.muted)),
-        }
-    };
-    if editing && !app.cursor_glyph_fallback && columns[0].width > 0 {
-        let offset = display_width("地址：") + display_width(&tail);
-        let limit = columns[0].width.saturating_sub(1) as usize;
-        let cursor_x = columns[0].x + offset.min(limit) as u16;
-        frame.set_cursor_position(Position::new(cursor_x, columns[0].y));
+            None => (
+                truncate_width("尚未配置订阅", value_width),
+                Style::default().fg(theme.muted),
+            ),
+        };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(label, label_style),
+            Span::styled(origin_value, origin_style),
+        ])),
+        Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        },
+    );
+    let body_width = inner.width.saturating_sub(1);
+    let width = body_width as usize;
+    let show_header = width >= 60;
+    let time_width = 16usize;
+    let gap = if show_header { 2 } else { 1 };
+    let leading = 1usize;
+    let addr_width = width.saturating_sub(leading + gap + time_width);
+    let header_y = inner.y + 2;
+    if show_header && inner.height > 2 {
+        let header = Line::from(vec![
+            Span::raw(" ".repeat(leading)),
+            Span::styled(pad("订阅地址", addr_width), Style::default().fg(theme.muted)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(pad("更新时间", time_width), Style::default().fg(theme.muted)),
+        ]);
+        frame.render_widget(
+            Paragraph::new(header),
+            Rect {
+                x: inner.x,
+                y: header_y,
+                width: body_width,
+                height: 1,
+            },
+        );
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("地址：", Style::default().fg(theme.muted)),
-            Span::styled(value, value_style),
-        ])),
-        columns[0],
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("更新时间：", Style::default().fg(theme.muted)),
-            Span::styled(updated, Style::default().fg(theme.fg)),
-        ])),
-        columns[1],
-    );
+    let list_y = header_y + u16::from(show_header);
+    let reserved = 2u16 + u16::from(show_header);
+    let list_height = inner.height.saturating_sub(reserved);
+    if list_height == 0 {
+        return;
+    }
+    let glyph = cursor::glyph(app.cursor_glyph_fallback);
+    let edit_line = |input: &str| -> Line<'static> {
+        let shown = tail_fit(
+            &format!("{input}{glyph}"),
+            width.saturating_sub(1).max(1),
+        );
+        Line::from(vec![
+            Span::styled("›", Style::default().fg(theme.accent)),
+            Span::styled(shown, Style::default().fg(theme.accent)),
+        ])
+    };
+    let editing_existing = app
+        .subscription_editing
+        .then_some(app.subscription_edit_index)
+        .flatten();
+    let editing_new = app.subscription_editing && app.subscription_edit_index.is_none();
+    let mut items: Vec<(Option<usize>, Line)> = Vec::new();
+    let mut edit_pos: Option<usize> = None;
+    for (index, entry) in entries.iter().enumerate() {
+        if editing_existing == Some(index) {
+            edit_pos = Some(items.len());
+            items.push((None, edit_line(&app.subscription_input)));
+            continue;
+        }
+        let selected = focused && app.subscription_selected == index;
+        let is_current = entry.url == current_url;
+        let caret_style = if selected {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        let name_style = if selected {
+            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let updated = format_updated_at(entry.updated_at.as_deref());
+        let time_style = if updated == "—" {
+            Style::default().fg(theme.muted)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let marker_style = if is_current {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        let mut spans = vec![
+            Span::styled(if selected { "›" } else { " " }, caret_style),
+            Span::styled(if is_current { "● " } else { "○ " }, marker_style),
+            Span::styled(
+                pad(&entry.url, addr_width.saturating_sub(2)),
+                name_style,
+            ),
+        ];
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(pad(&updated, time_width), time_style));
+        let line = Line::from(spans);
+        let line = if selected {
+            fill_selection(line, inner.width as usize, theme)
+        } else {
+            line
+        };
+        items.push((Some(index), line));
+    }
+    if editing_new {
+        edit_pos = Some(items.len());
+        items.push((None, edit_line(&app.subscription_input)));
+    }
+    if items.is_empty() {
+        items.push((
+            None,
+            Line::from(Span::styled(
+                pad("  — 暂无订阅，按 a 添加订阅", width),
+                Style::default().fg(theme.muted),
+            )),
+        ));
+    }
+    let visible = list_height as usize;
+    let selected_pos = items
+        .iter()
+        .position(|(row, _)| *row == Some(app.subscription_selected));
+    let target_pos = edit_pos.or(if focused { selected_pos } else { None });
+    let offset = match target_pos {
+        Some(pos) if pos >= visible => pos + 1 - visible,
+        _ => 0,
+    };
+    let lines: Vec<Line> = items
+        .iter()
+        .skip(offset)
+        .take(visible)
+        .map(|(_, line)| line.clone())
+        .collect();
+    let list_rect = Rect {
+        x: inner.x,
+        y: list_y,
+        width: inner.width,
+        height: list_height,
+    };
+    frame.render_widget(Paragraph::new(lines), list_rect);
+    if let Some(pos) = edit_pos {
+        if !app.cursor_glyph_fallback && pos >= offset && pos - offset < visible {
+            let shown = tail_fit(
+                &format!("{}{}", app.subscription_input, glyph),
+                width.saturating_sub(1).max(1),
+            );
+            let cursor_x = list_rect.x
+                + (1usize + display_width(&shown).saturating_sub(display_width(glyph))) as u16;
+            let cursor_y = list_rect.y + (pos - offset) as u16;
+            frame.set_cursor_position(Position::new(
+                cursor_x.min(list_rect.x + list_rect.width.saturating_sub(1)),
+                cursor_y,
+            ));
+        }
+    }
 }
 
 fn mode_block(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
     let focused = app.subscription_focus == SubscriptionField::Mode;
     let block = Block::bordered()
-        .title(" 代理模式 ")
+        .title(" 路由模式 ")
         .border_style(block_style(focused, app))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);

@@ -30,6 +30,8 @@ pub struct SubResult {
     pub proxies: Vec<Proxy>,
     pub skipped: Vec<SkippedNode>,
     pub source_type: String,
+    pub profile_yaml: Option<String>,
+    pub profile_rules: Vec<String>,
 }
 
 pub(crate) fn sanitize_reason(reason: &str) -> String {
@@ -106,6 +108,32 @@ pub fn decode_percent(value: &str) -> String {
     String::from_utf8(output).unwrap_or_else(|_| value.to_string())
 }
 
+fn normalized_profile_yaml(yaml: &str, proxies: &[Proxy], skipped: &[SkippedNode]) -> String {
+    let raw = crate::config::profile::raw_proxy_names(yaml);
+    if raw.is_empty() {
+        return yaml.to_string();
+    }
+    let skipped_indexes: std::collections::HashSet<usize> = skipped
+        .iter()
+        .filter_map(|item| item.index.checked_sub(1))
+        .filter(|index| *index < raw.len())
+        .collect();
+    let mut renames = std::collections::HashMap::new();
+    let mut proxies_iter = proxies.iter();
+    for (index, raw_name) in raw.iter().enumerate() {
+        if skipped_indexes.contains(&index) {
+            continue;
+        }
+        let Some(proxy) = proxies_iter.next() else {
+            break;
+        };
+        if raw_name != &proxy.name {
+            renames.insert(raw_name.clone(), proxy.name.clone());
+        }
+    }
+    crate::config::profile::normalize_yaml_with_map(yaml, &renames)
+}
+
 pub fn unique_names(proxies: &mut [Proxy]) {
     let reserved: std::collections::HashSet<String> = RESERVED_NAMES
         .iter()
@@ -161,10 +189,13 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
         if proxies.is_empty() {
             return Err(AppError::unprocessable("订阅中没有可用节点"));
         }
+        let profile_yaml = normalized_profile_yaml(text, &proxies, &skipped);
         return Ok(SubResult {
             proxies,
             skipped: sanitize_skipped(skipped),
             source_type: "yaml".to_string(),
+            profile_rules: crate::config::profile::extract_rules(&profile_yaml),
+            profile_yaml: Some(profile_yaml),
         });
     }
 
@@ -183,10 +214,13 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
             if proxies.is_empty() {
                 return Err(AppError::unprocessable("订阅中没有可用节点"));
             }
+            let profile_yaml = normalized_profile_yaml(&decoded, &proxies, &skipped);
             return Ok(SubResult {
                 proxies,
                 skipped: sanitize_skipped(skipped),
                 source_type: "yaml".to_string(),
+                profile_rules: crate::config::profile::extract_rules(&profile_yaml),
+                profile_yaml: Some(profile_yaml),
             });
         }
     }
@@ -232,6 +266,8 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
         proxies,
         skipped: sanitize_skipped(skipped),
         source_type: "links".to_string(),
+        profile_yaml: None,
+        profile_rules: Vec::new(),
     })
 }
 

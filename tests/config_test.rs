@@ -7,7 +7,7 @@ use vpn_cc::config::singbox::{
     self, create_singbox_config, create_singbox_config_with_runtime_dir, SingBoxOptions,
     SingBoxSchema,
 };
-use vpn_cc::config::xray::{self, create_xray_config, XrayOptions};
+use vpn_cc::config::xray::{self, create_xray_config, XrayOptions, XraySchema};
 use vpn_cc::config::{
     check_dns_for, dns_has_multiple_upstreams, effective_rules, is_geo_rule, is_geoip_rule,
     is_geosite_rule, normalize_dns_servers, normalize_rules, normalize_rules_for_nodes,
@@ -41,6 +41,9 @@ fn options(mode: ProxyMode, rules: Vec<String>) -> ConfigOptions {
         ipv6: false,
         sniffer: false,
         lan_share: false,
+        tun: false,
+        profile_yaml: None,
+        rules_override: false,
     }
 }
 
@@ -310,6 +313,8 @@ fn singbox_options(mode: ProxyMode, rules: Vec<String>) -> SingBoxOptions {
         dns: DnsOptions::default(),
         schema: SingBoxSchema::V14,
         lan_share: false,
+        profile_rules: false,
+        tun: false,
     }
 }
 
@@ -504,6 +509,9 @@ fn xray_options(mode: ProxyMode, rules: Vec<String>) -> XrayOptions {
         geoip_ready: true,
         dns: DnsOptions::default(),
         lan_share: false,
+        profile_rules: false,
+        tun: false,
+        schema: XraySchema::Flat,
     }
 }
 
@@ -1029,7 +1037,8 @@ fn xray_probe_tags_are_unique_and_keep_original_names() {
         singbox_proxy("DIRECT"),
         singbox_proxy("probe-in-0"),
     ];
-    let config = xray::build_probe_config(&proxies, &[17890, 17891, 17892]).expect("测速配置");
+    let config = xray::build_probe_config(&proxies, &[17890, 17891, 17892], XraySchema::Flat)
+        .expect("测速配置");
     assert_eq!(config["outbounds"][0]["tag"], "DIRECT (2)");
     assert_eq!(config["outbounds"][1]["tag"], "DIRECT (3)");
     assert_eq!(config["routing"]["rules"][0]["outboundTag"], "DIRECT (2)");
@@ -1898,6 +1907,192 @@ fn hysteria2_invalid_obfs_ports_and_hop_interval_fail_closed() {
             .insert("hop-interval".to_string(), json!(interval));
         assert!(!singbox::supports_proxy(&proxy), "{interval}");
     }
+}
+
+#[test]
+fn mihomo_profile_preserves_subscription_configuration() {
+    let yaml = r#"
+mixed-port: 1111
+tun:
+  enable: true
+external-controller: 0.0.0.0:9999
+proxy-groups:
+  - name: Group
+    type: select
+    proxies: [A, DIRECT]
+rules:
+  - DOMAIN-SUFFIX,openai.com,Group
+  - MATCH,Group
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  listen: 0.0.0.0:1053
+rule-providers:
+  r:
+    type: http
+    behavior: domain
+    url: https://example.com/r.yaml
+"#;
+    let mut opts = options(ProxyMode::Rule, Vec::new());
+    opts.profile_yaml = Some(yaml.to_string());
+    let config = create_mihomo_config(&[sample_proxy("A")], &opts).expect("profile config");
+    assert_eq!(config["mixed-port"], 7890);
+    assert_eq!(config["external-controller"], "127.0.0.1:9090");
+    assert!(config.get("tun").is_none());
+    assert_eq!(config["proxy-groups"][0]["name"], "Group");
+    assert!(config["proxy-groups"]
+        .as_sequence()
+        .expect("proxy-groups")
+        .iter()
+        .any(|group| group["name"] == "PROXY"));
+    assert_eq!(config["rules"][0], "DOMAIN-SUFFIX,openai.com,Group");
+    assert_eq!(config["dns"]["enhanced-mode"], "fake-ip");
+    assert!(config["dns"].get("listen").is_none());
+    assert_eq!(
+        config["rule-providers"]["r"]["url"],
+        "https://example.com/r.yaml"
+    );
+}
+
+#[test]
+fn profile_rules_are_adapted_for_secondary_cores() {
+    let profile = r#"
+proxy-groups:
+  - name: Group
+    type: select
+    proxies: [A]
+rules:
+  - DOMAIN-SUFFIX,openai.com,Group
+  - RULE-SET,r,Group
+  - MATCH,Group
+"#;
+    let rules = vec![
+        "DOMAIN-SUFFIX,openai.com,Group".to_string(),
+        "RULE-SET,r,Group".to_string(),
+        "MATCH,Group".to_string(),
+    ];
+    let adapted = vpn_cc::config::profile::adapt_rules_for_core(CoreKind::Xray, &rules, profile);
+    assert_eq!(
+        adapted,
+        vec![
+            "DOMAIN-SUFFIX,openai.com,PROXY".to_string(),
+            "MATCH,PROXY".to_string()
+        ]
+    );
+}
+
+#[test]
+fn profile_group_selection_follows_rule_targets_without_touching_unrelated_groups() {
+    let yaml = r#"
+proxy-groups:
+  - name: Top
+    type: select
+    proxies: [Auto, DIRECT]
+  - name: Auto
+    type: select
+    proxies: [NodeA, NodeB]
+  - name: Unrelated
+    type: select
+    proxies: [NodeA, DIRECT]
+rules:
+  - DOMAIN-SUFFIX,openai.com,Top
+  - MATCH,Top
+"#;
+    let selections = vpn_cc::config::profile::group_selections_for_node(yaml, "NodeA");
+    assert!(selections.contains(&("Auto".to_string(), "NodeA".to_string())));
+    assert!(selections.contains(&("Top".to_string(), "Auto".to_string())));
+    assert!(!selections
+        .iter()
+        .any(|(group, _)| group == "Unrelated"));
+}
+
+#[test]
+fn profile_group_selection_handles_case_insensitive_group_members() {
+    let yaml = r#"
+proxy-groups:
+  - name: Top
+    type: select
+    proxies: [auto, DIRECT]
+  - name: Auto
+    type: select
+    proxies: [NodeA, NodeB]
+rules:
+  - DOMAIN-SUFFIX,example.com,TOP
+  - MATCH,TOP
+"#;
+    let selections = vpn_cc::config::profile::group_selections_for_node(yaml, "NodeA");
+    assert!(selections.contains(&("Auto".to_string(), "NodeA".to_string())));
+    assert!(selections.contains(&("Top".to_string(), "auto".to_string())));
+}
+
+#[test]
+fn profile_normalize_yaml_rewrites_renamed_nodes() {
+    let yaml = r#"
+proxies:
+  - name: DIRECT
+    type: trojan
+    server: example.com
+    port: 443
+    password: pass
+proxy-groups:
+  - name: Group
+    type: select
+    proxies: [DIRECT, DIRECT]
+rules:
+  - DOMAIN-SUFFIX,openai.com,DIRECT
+  - MATCH,Group
+"#;
+    let renamed = vpn_cc::config::profile::normalize_yaml(
+        yaml,
+        &["DIRECT (2)".to_string(), "DIRECT (3)".to_string()],
+    );
+    assert!(renamed.contains("DIRECT (2)"));
+    assert!(renamed.contains("DIRECT (3)"));
+    assert!(renamed.contains("DOMAIN-SUFFIX,openai.com,DIRECT (2)"));
+}
+
+#[test]
+fn capture_mode_tun_generates_core_tun_configuration() {
+    let mut mihomo_opts = options(ProxyMode::Global, Vec::new());
+    let plain = create_mihomo_config(&[sample_proxy("A")], &mihomo_opts).expect("mihomo");
+    assert!(plain.get("tun").is_none());
+    mihomo_opts.tun = true;
+    let tun = create_mihomo_config(&[sample_proxy("A")], &mihomo_opts).expect("mihomo tun");
+    assert_eq!(tun["tun"]["enable"], true);
+    assert_eq!(tun["tun"]["auto-route"], true);
+
+    let mut sb_opts = singbox_options(ProxyMode::Global, Vec::new());
+    let plain = create_singbox_config(&[sample_proxy("A")], &sb_opts).expect("sing-box");
+    assert!(!plain["inbounds"]
+        .as_array()
+        .expect("inbounds")
+        .iter()
+        .any(|item| item["type"] == "tun"));
+    sb_opts.tun = true;
+    let tun = create_singbox_config(&[sample_proxy("A")], &sb_opts).expect("sing-box tun");
+    assert!(tun["inbounds"]
+        .as_array()
+        .expect("inbounds")
+        .iter()
+        .any(|item| item["type"] == "tun"));
+    assert_eq!(tun["route"]["auto_detect_interface"], true);
+
+    let dir = std::env::temp_dir().join(format!("vpn-cc-tun-xray-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut xr_opts = xray_options(ProxyMode::Global, Vec::new());
+    let plain = create_xray_config(&dir, &[sample_proxy("A")], &xr_opts).expect("xray");
+    assert!(!plain["inbounds"]
+        .as_array()
+        .expect("inbounds")
+        .iter()
+        .any(|item| item["protocol"] == "tun"));
+    xr_opts.tun = true;
+    let tun = create_xray_config(&dir, &[sample_proxy("A")], &xr_opts).expect("xray tun");
+    assert!(tun["inbounds"]
+        .as_array()
+        .expect("inbounds")
+        .iter()
+        .any(|item| item["protocol"] == "tun"));
 }
 
 #[test]

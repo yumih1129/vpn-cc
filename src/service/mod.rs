@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, mpsc, Notify, OwnedMutexGuard};
 
-use crate::config::{DnsOptions, ProxyMode, PublicNode, SkippedNode};
+use crate::config::{CaptureMode, DnsOptions, ProxyMode, PublicNode, SkippedNode};
 use crate::core::asset::{self, AssetStatus};
 use crate::core::geo;
 use crate::core::{Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore};
@@ -16,7 +16,9 @@ use crate::daemon;
 use crate::error::{AppError, AppResult};
 use crate::install::{self, MirrorMode};
 use crate::paths;
-use crate::store::{lock_store, Store};
+use crate::store::{
+    lock_store, resolve_subscription_index, SubscriptionEntry, Store,
+};
 
 const TRAFFIC_HISTORY: usize = 120;
 const MAX_LOGS: usize = 200;
@@ -129,6 +131,26 @@ pub struct SubscriptionDto {
     pub nodes: usize,
     pub selected: Option<String>,
     pub skipped: Vec<SkippedNode>,
+    pub subscriptions: Vec<SubscriptionEntry>,
+}
+
+#[derive(Clone, Copy)]
+enum SubscriptionApply {
+    Import,
+    Switch,
+    Refresh,
+    Edit,
+}
+
+impl SubscriptionApply {
+    fn title(self) -> &'static str {
+        match self {
+            SubscriptionApply::Import => "订阅已导入",
+            SubscriptionApply::Switch => "订阅已切换",
+            SubscriptionApply::Refresh => "订阅已刷新",
+            SubscriptionApply::Edit => "订阅已更新",
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -136,9 +158,12 @@ pub struct SubscriptionDto {
 pub struct ConfigSnapshot {
     pub subscription_url: String,
     pub updated_at: Option<String>,
+    pub subscriptions: Vec<SubscriptionEntry>,
     pub mixed_port: u16,
     pub proxy_mode: String,
     pub proxy_mode_label: String,
+    pub capture_mode: String,
+    pub capture_mode_label: String,
     pub refresh_minutes: u32,
     pub refresh_minute_options: Vec<u32>,
     pub xray_conn_minutes: u32,
@@ -503,6 +528,7 @@ impl DownloadTarget {
 #[serde(rename_all = "camelCase")]
 pub struct ConfigPatch {
     pub proxy_mode: Option<String>,
+    pub capture_mode: Option<String>,
     pub mixed_port: Option<u16>,
     pub refresh_minutes: Option<u32>,
     pub xray_conn_minutes: Option<u32>,
@@ -896,9 +922,12 @@ impl ControlService {
         ConfigSnapshot {
             subscription_url: settings.subscription_url.clone(),
             updated_at: settings.updated_at.clone(),
+            subscriptions: settings.subscriptions.clone(),
             mixed_port: core_status.mixed_port,
             proxy_mode: core_status.proxy_mode.as_str().to_string(),
             proxy_mode_label: core_status.proxy_mode.label().to_string(),
+            capture_mode: settings.capture_mode.as_str().to_string(),
+            capture_mode_label: settings.capture_mode.label().to_string(),
             refresh_minutes: settings.refresh_minutes,
             refresh_minute_options: crate::store::REFRESH_MINUTE_OPTIONS.to_vec(),
             xray_conn_minutes: settings.xray_conn_minutes,
@@ -933,7 +962,7 @@ impl ControlService {
                 let path = self.core_path_for_kind(kind);
                 let target_path = self.core.core_file_target(kind);
                 let version_key = path.as_ref().map(|path| (kind, path.clone()));
-                let latest = install::latest_version(kind).to_string();
+                let latest = install::latest_version(kind);
                 let version = (kind == active_kind && status.running && !status.version.is_empty())
                     .then(|| status.version.clone())
                     .or_else(|| {
@@ -982,6 +1011,7 @@ impl ControlService {
                 selected: (!settings.selected_node.is_empty())
                     .then(|| settings.selected_node.clone()),
                 skipped: settings.skipped.clone(),
+                subscriptions: settings.subscriptions.clone(),
             }
         };
         let daemon = daemon::live_info(&paths::daemon_path())
@@ -1068,14 +1098,20 @@ impl ControlService {
 
     pub async fn refresh_core_versions(&self) -> Vec<CoreInfo> {
         let generation = self.core_generation.load(Ordering::SeqCst);
-        let mut versions: HashMap<(CoreKind, std::path::PathBuf), Option<String>> = HashMap::new();
-        for kind in CoreKind::ALL {
-            let Some(path) = self.core_path_for_kind(kind) else {
-                continue;
-            };
-            let version = crate::core::probe_version(kind, &path).await;
-            versions.insert((kind, path), version);
-        }
+        let local_versions = async {
+            let mut versions: HashMap<(CoreKind, std::path::PathBuf), Option<String>> =
+                HashMap::new();
+            for kind in CoreKind::ALL {
+                let Some(path) = self.core_path_for_kind(kind) else {
+                    continue;
+                };
+                let version = crate::core::probe_version(kind, &path).await;
+                versions.insert((kind, path), version);
+            }
+            versions
+        };
+        let (versions, _) =
+            tokio::join!(local_versions, crate::install::refresh_latest_versions());
         if generation == self.core_generation.load(Ordering::SeqCst) {
             let mut guard = self
                 .core_versions
@@ -1529,7 +1565,12 @@ impl ControlService {
         }))
     }
 
-    async fn apply_subscription(self: &Arc<Self>, url: String, refresh: bool) -> AppResult<Value> {
+    async fn apply_subscription(
+        self: &Arc<Self>,
+        url: String,
+        replacing: Option<String>,
+        action: SubscriptionApply,
+    ) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
         let proxy_port = if self.core.is_running() {
             Some(self.core.status().mixed_port)
@@ -1539,7 +1580,10 @@ impl ControlService {
         let result = crate::subscription::fetch_subscription(&url, proxy_port).await?;
         {
             let mut store = lock_store(&self.store);
-            store.set_subscription(&url, &result)?;
+            match replacing.as_deref() {
+                Some(old_url) => store.replace_subscription(old_url, &url, &result)?,
+                None => store.set_subscription(&url, &result)?,
+            }
         }
         let restart_error = self.core.restart().await.err();
         let geo_missing = !geo::is_ready_for(&paths::runtime_dir(), self.core.core_kind());
@@ -1547,13 +1591,9 @@ impl ControlService {
         if geo_missing {
             self.spawn_geo_prepare();
         }
-        let title = if refresh {
-            "订阅已刷新"
-        } else {
-            "订阅已导入"
-        };
         let mut message = format!(
-            "{title}：更新 {} 个节点，跳过 {} 个",
+            "{}：更新 {} 个节点，跳过 {} 个",
+            action.title(),
             result.proxies.len(),
             result.skipped.len()
         );
@@ -1578,6 +1618,7 @@ impl ControlService {
         );
         Ok(json!({
             "ok": true,
+            "url": url,
             "message": message,
             "warning": warning,
             "imported": result.proxies.len(),
@@ -1591,24 +1632,295 @@ impl ControlService {
         if url.is_empty() {
             return Err(AppError::bad_request("订阅地址不能为空"));
         }
-        self.apply_subscription(url.to_string(), false).await
+        self.apply_subscription(url.to_string(), None, SubscriptionApply::Import)
+            .await
+    }
+
+    pub async fn add_subscription(self: &Arc<Self>, url: &str) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let (entry, auto_apply) = {
+            let mut store = lock_store(&self.store);
+            let auto_apply = store.settings().subscription_url.trim().is_empty();
+            let entry = store.add_subscription(url)?;
+            (entry, auto_apply)
+        };
+        if auto_apply {
+            return match self
+                .apply_subscription(entry.url.clone(), None, SubscriptionApply::Switch)
+                .await
+            {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    self.emit_state();
+                    Err(error)
+                }
+            };
+        }
+        let entries = {
+            let store = lock_store(&self.store);
+            store.settings().subscriptions.clone()
+        };
+        let message = format!("已添加订阅：{}", entry.url);
+        self.emit_state();
+        self.announce("success", &message);
+        Ok(json!({
+            "ok": true,
+            "url": entry.url,
+            "subscriptions": entries,
+            "message": message,
+        }))
+    }
+
+    pub async fn use_subscription(self: &Arc<Self>, target: &str) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let url = {
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            resolve_subscription_index(&settings.subscriptions, target)
+                .map(|index| settings.subscriptions[index].url.clone())
+                .ok_or_else(|| {
+                    AppError::conflict(format!(
+                        "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+                        target.trim()
+                    ))
+                })?
+        };
+        self.apply_subscription(url, None, SubscriptionApply::Switch)
+            .await
+    }
+
+    pub async fn edit_subscription(
+        self: &Arc<Self>,
+        target: &str,
+        url: &str,
+    ) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let (old_url, is_current) = {
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            let index = resolve_subscription_index(&settings.subscriptions, target)
+                .ok_or_else(|| {
+                    AppError::conflict(format!(
+                        "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+                        target.trim()
+                    ))
+                })?;
+            let old_url = settings.subscriptions[index].url.clone();
+            let is_current = settings.subscription_url == old_url;
+            (old_url, is_current)
+        };
+        let new_url = url.trim().to_string();
+        if is_current {
+            return self
+                .apply_subscription(new_url, Some(old_url), SubscriptionApply::Edit)
+                .await;
+        }
+        let entry = {
+            let mut store = lock_store(&self.store);
+            store.edit_subscription_entry(&old_url, &new_url)?
+        };
+        let entries = {
+            let store = lock_store(&self.store);
+            store.settings().subscriptions.clone()
+        };
+        let message = format!("已修改订阅地址：{}", entry.url);
+        self.emit_state();
+        self.announce("success", &message);
+        Ok(json!({
+            "ok": true,
+            "url": entry.url,
+            "subscriptions": entries,
+            "message": message,
+        }))
+    }
+
+    pub async fn remove_subscription(self: &Arc<Self>, target: &str) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let (url, is_current, remaining) = {
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            let index = resolve_subscription_index(&settings.subscriptions, target)
+                .ok_or_else(|| {
+                    AppError::conflict(format!(
+                        "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+                        target.trim()
+                    ))
+                })?;
+            let url = settings.subscriptions[index].url.clone();
+            let is_current = settings.subscription_url == url;
+            let remaining = settings
+                .subscriptions
+                .iter()
+                .filter(|entry| entry.url != url)
+                .map(|entry| entry.url.clone())
+                .collect::<Vec<_>>();
+            (url, is_current, remaining)
+        };
+        if !is_current {
+            let removed = {
+                let mut store = lock_store(&self.store);
+                store.remove_subscription_entry(&url)?
+            };
+            let entries = {
+                let store = lock_store(&self.store);
+                store.settings().subscriptions.clone()
+            };
+            let message = format!("已删除订阅：{}", removed.url);
+            self.emit_state();
+            self.announce("success", &message);
+            return Ok(json!({
+                "ok": true,
+                "removed": removed.url,
+                "subscriptions": entries,
+                "message": message,
+            }));
+        }
+        if let Some(next) = remaining.first().cloned() {
+            let result = self
+                .apply_subscription(next.clone(), None, SubscriptionApply::Switch)
+                .await?;
+            let removed = {
+                let mut store = lock_store(&self.store);
+                store.remove_subscription_entry(&url)?
+            };
+            let entries = {
+                let store = lock_store(&self.store);
+                store.settings().subscriptions.clone()
+            };
+            let switch_message = result
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let warned = result
+                .get("warning")
+                .is_some_and(|value| !value.is_null());
+            let message = format!("已删除订阅并切换到：{next}；{switch_message}");
+            self.emit_state();
+            self.announce(if warned { "warning" } else { "success" }, &message);
+            let mut value = result;
+            if let Some(map) = value.as_object_mut() {
+                map.insert("removed".to_string(), Value::String(removed.url));
+                map.insert("switchedTo".to_string(), Value::String(next));
+                map.insert(
+                    "subscriptions".to_string(),
+                    serde_json::to_value(entries).unwrap_or_default(),
+                );
+                map.insert("message".to_string(), Value::String(message));
+            }
+            return Ok(value);
+        }
+        let _guard = self.try_action_guard()?;
+        {
+            let mut store = lock_store(&self.store);
+            store.clear_current_subscription(&url)?;
+        }
+        let restart_error = self.core.restart().await.err();
+        drop(_guard);
+        let mut message = format!("已删除订阅：{url}；当前无订阅");
+        let warning = restart_error.map(|error| {
+            let detail = format!("已清空订阅配置，但重启核心失败：{}", error.message);
+            message.push_str(&format!("；{detail}"));
+            detail
+        });
+        self.emit_state();
+        self.emit_nodes().await;
+        self.announce(
+            if warning.is_some() {
+                "warning"
+            } else {
+                "success"
+            },
+            &message,
+        );
+        Ok(json!({
+            "ok": true,
+            "removed": url,
+            "message": message,
+            "warning": warning,
+        }))
     }
 
     pub async fn refresh_subscription(self: &Arc<Self>) -> AppResult<Value> {
+        self.refresh_subscription_target(None).await
+    }
+
+    pub async fn refresh_subscription_target(
+        self: &Arc<Self>,
+        target: Option<&str>,
+    ) -> AppResult<Value> {
         self.reload_store_if_changed();
-        let saved = {
-            let store = lock_store(&self.store);
-            store.settings().subscription_url.clone()
+        let (url, is_current) = match target.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(target) => {
+                let store = lock_store(&self.store);
+                let settings = store.settings();
+                let index = resolve_subscription_index(&settings.subscriptions, target)
+                    .ok_or_else(|| {
+                        AppError::conflict(format!(
+                            "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+                            target
+                        ))
+                    })?;
+                let url = settings.subscriptions[index].url.clone();
+                let is_current = settings.subscription_url == url;
+                (url, is_current)
+            }
+            None => {
+                let store = lock_store(&self.store);
+                let url = store.settings().subscription_url.clone();
+                if url.is_empty() {
+                    return Err(AppError::conflict(
+                        "尚未配置当前订阅；请先添加并切换订阅",
+                    ));
+                }
+                (url, true)
+            }
         };
-        if saved.is_empty() {
-            return Err(AppError::conflict("尚未保存订阅地址；请先导入订阅"));
+        if is_current {
+            return self
+                .apply_subscription(url, None, SubscriptionApply::Refresh)
+                .await;
         }
-        self.apply_subscription(saved, true).await
+        let _guard = self.try_action_guard()?;
+        let proxy_port = if self.core.is_running() {
+            Some(self.core.status().mixed_port)
+        } else {
+            None
+        };
+        let result = crate::subscription::fetch_subscription(&url, proxy_port).await?;
+        let stamp = crate::store::now_iso();
+        {
+            let mut store = lock_store(&self.store);
+            store.set_subscription_updated_at(&url, &stamp)?;
+        }
+        drop(_guard);
+        let entries = {
+            let store = lock_store(&self.store);
+            store.settings().subscriptions.clone()
+        };
+        let message = format!(
+            "订阅已刷新：更新 {} 个节点，跳过 {} 个（未切换当前订阅）",
+            result.proxies.len(),
+            result.skipped.len()
+        );
+        self.emit_state();
+        self.announce("success", &message);
+        Ok(json!({
+            "ok": true,
+            "url": url,
+            "refreshed": true,
+            "switched": false,
+            "imported": result.proxies.len(),
+            "skipped": result.skipped.len(),
+            "sourceType": result.source_type,
+            "subscriptions": entries,
+            "message": message,
+        }))
     }
 
     async fn apply_mode(&self, mode: ProxyMode) -> AppResult<Value> {
         self.core.set_mode(mode).await?;
-        let mut message = format!("代理模式已切换为 {}", mode.label());
+        let mut message = format!("路由模式已切换为 {}", mode.label());
         if mode == ProxyMode::Rule {
             if let Some(hint) = geo::install_hint_for(&paths::runtime_dir(), self.core.core_kind())
             {
@@ -1631,6 +1943,25 @@ impl ControlService {
         self.apply_mode(mode).await
     }
 
+    async fn apply_capture_mode(&self, mode: CaptureMode) -> AppResult<Value> {
+        self.core.set_capture_mode(mode).await?;
+        let message = format!("接管模式已切换为 {}", mode.label());
+        self.emit_state();
+        self.announce("success", &message);
+        Ok(json!({
+            "ok": true,
+            "captureMode": mode.as_str(),
+            "label": mode.label(),
+            "message": message,
+        }))
+    }
+
+    pub async fn set_capture_mode(&self, raw: &str) -> AppResult<Value> {
+        let mode = CaptureMode::parse(raw)?;
+        let _guard = self.try_action_guard()?;
+        self.apply_capture_mode(mode).await
+    }
+
     pub async fn set_rules(&self, rules: Vec<String>) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
         let saved = self.core.set_rules(&rules).await?;
@@ -1643,7 +1974,7 @@ impl ControlService {
     pub async fn reset_rules(&self) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
         let saved = self.core.reset_rules().await?;
-        let message = format!("分流规则已重置为默认，共 {} 条", saved.len());
+        let message = format!("分流规则已重置，共 {} 条", saved.len());
         self.emit_state();
         self.announce("success", &message);
         Ok(json!({ "ok": true, "count": saved.len(), "rules": saved, "message": message }))
@@ -1733,6 +2064,9 @@ impl ControlService {
         if let Some(mode) = patch.proxy_mode.as_deref() {
             ProxyMode::parse(mode)?;
         }
+        if let Some(mode) = patch.capture_mode.as_deref() {
+            CaptureMode::parse(mode)?;
+        }
         if let Some(port) = patch.mixed_port {
             Self::validate_proxy_port(port, self.web_port, self.core.status().state)?;
         }
@@ -1777,6 +2111,13 @@ impl ControlService {
         }
         let refresh_lan = patch.lan_share.is_some();
         let mut messages = Vec::new();
+        if let Some(mode) = patch.capture_mode.as_deref() {
+            let mode = CaptureMode::parse(mode)?;
+            let value = self.apply_capture_mode(mode).await?;
+            if let Some(message) = value.get("message").and_then(Value::as_str) {
+                messages.push(message.to_string());
+            }
+        }
         if let Some(mode) = patch.proxy_mode.as_deref() {
             let mode = ProxyMode::parse(mode)?;
             let value = self.apply_mode(mode).await?;
@@ -2062,24 +2403,30 @@ impl ControlService {
 
     pub async fn check_updates(&self) -> AppResult<Value> {
         let generation = self.core_generation.load(Ordering::SeqCst);
-        let mut versions: HashMap<(CoreKind, std::path::PathBuf), Option<String>> = HashMap::new();
-        let mut errors: Vec<String> = Vec::new();
-        for kind in CoreKind::ALL {
-            let path = self.core_path_for_kind(kind);
-            let version = match path.as_ref() {
-                Some(path) => match crate::core::probe_version(kind, path).await {
-                    Some(version) => Some(version),
-                    None => {
-                        errors.push(format!("{} 版本探测失败", kind.display_name()));
-                        None
-                    }
-                },
-                None => None,
-            };
-            if let Some(path) = path {
-                versions.insert((kind, path), version);
+        let local_versions = async {
+            let mut versions: HashMap<(CoreKind, std::path::PathBuf), Option<String>> =
+                HashMap::new();
+            let mut errors: Vec<String> = Vec::new();
+            for kind in CoreKind::ALL {
+                let path = self.core_path_for_kind(kind);
+                let version = match path.as_ref() {
+                    Some(path) => match crate::core::probe_version(kind, path).await {
+                        Some(version) => Some(version),
+                        None => {
+                            errors.push(format!("{} 版本探测失败", kind.display_name()));
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                if let Some(path) = path {
+                    versions.insert((kind, path), version);
+                }
             }
-        }
+            (versions, errors)
+        };
+        let ((versions, errors), _) =
+            tokio::join!(local_versions, crate::install::refresh_latest_versions());
         if generation == self.core_generation.load(Ordering::SeqCst) {
             let mut guard = self
                 .core_versions
@@ -2455,13 +2802,173 @@ impl ControlService {
             )
         };
         if pid != 0 {
-            if let Some(expected) = process_start {
-                terminate_download_tree_verified(pid, Some(&expected));
-            }
+            terminate_download_tree_verified(pid, process_start.as_deref());
         }
         let _ = cancel;
         self.announce("info", &format!("正在取消下载：{}", job.label));
         Ok(job)
+    }
+
+    pub fn cancel_download(&self, target: &str) -> AppResult<Job> {
+        let download_target = DownloadTarget::parse(target)?;
+        let target_code = download_target.target_code();
+        let local_job = {
+            let jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            jobs.iter()
+                .find(|state| state.job.status == "running" && state.job.target == target_code)
+                .map(|state| state.job.id.clone())
+        };
+        if let Some(id) = local_job {
+            return self.cancel_job(&id);
+        }
+        let cancelled = self.cancel_external_download_markers(download_target);
+        if !cancelled {
+            return Err(AppError::conflict(format!(
+                "{} 当前没有正在进行的下载任务",
+                download_target.label()
+            )));
+        }
+        self.announce("info", &format!("正在取消下载：{}", download_target.label()));
+        self.emit_state();
+        Ok(synthetic_download_job(
+            download_target,
+            "cancelled",
+            format!("已取消下载：{}", download_target.label()),
+        ))
+    }
+
+    pub async fn restart_download_job(self: &Arc<Self>, target: &str) -> AppResult<Job> {
+        let download_target = DownloadTarget::parse(target)?;
+        let target_code = download_target.target_code();
+        let pending = {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            jobs.iter_mut()
+                .find(|state| state.job.status == "running" && state.job.target == target_code)
+                .map(|state| {
+                    state.cancel.store(true, Ordering::SeqCst);
+                    (
+                        state.job.id.clone(),
+                        state.pid.load(Ordering::SeqCst),
+                        state.process_start.clone(),
+                        state.done.clone(),
+                    )
+                })
+        };
+        if let Some((id, pid, process_start, done)) = pending {
+            if pid != 0 {
+                terminate_download_tree_verified(pid, process_start.as_deref());
+            }
+            let notified = done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let running = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|state| state.job.id == id && state.job.status == "running");
+            if running {
+                let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
+            }
+        }
+        let owners = self.cancel_external_marker_owners(download_target);
+        for owner in owners.into_iter().flatten() {
+            wait_external_owner_exit(&owner).await;
+        }
+        let job = self.start_download_job(target, true)?;
+        self.announce(
+            "info",
+            &format!("正在重新下载：{}", download_target.label()),
+        );
+        Ok(job)
+    }
+
+    fn cancel_external_download_markers(&self, target: DownloadTarget) -> bool {
+        let markers = self.external_download_markers(target);
+        let mut cancelled = false;
+        for marker in markers {
+            if marker.exists() {
+                cancelled = true;
+                asset::cancel_download_marker(&marker);
+            }
+        }
+        cancelled
+    }
+
+    fn cancel_external_marker_owners(
+        &self,
+        target: DownloadTarget,
+    ) -> Vec<Option<asset::DownloadMarkerOwner>> {
+        self.external_download_markers(target)
+            .into_iter()
+            .filter_map(|marker| {
+                if marker.exists() {
+                    Some(asset::cancel_download_marker(&marker))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn external_download_markers(&self, target: DownloadTarget) -> Vec<std::path::PathBuf> {
+        match target {
+            DownloadTarget::Core(kind) => {
+                let path = self.core.core_file_target(kind);
+                vec![asset::core_download_marker(&path)]
+            }
+            DownloadTarget::Geo => {
+                let runtime_dir = paths::runtime_dir();
+                let kind = self.core.core_kind();
+                geo::files_for(kind)
+                    .iter()
+                    .map(|file| asset::geo_download_marker(&runtime_dir, file))
+                    .collect()
+            }
+        }
+    }
+}
+
+fn synthetic_download_job(target: DownloadTarget, status: &str, message: String) -> Job {
+    Job {
+        id: format!("target-{}-{status}", target.target_code()),
+        kind: match target {
+            DownloadTarget::Core(_) => "install".to_string(),
+            DownloadTarget::Geo => "geo".to_string(),
+        },
+        target: target.target_code(),
+        label: target.label(),
+        status: status.to_string(),
+        percent: None,
+        speed: None,
+        message,
+        error: None,
+        started_at: crate::store::now_iso(),
+        finished_at: Some(crate::store::now_iso()),
+    }
+}
+
+async fn wait_external_owner_exit(owner: &asset::DownloadMarkerOwner) {
+    if owner.pid == 0 || owner.pid == std::process::id() {
+        return;
+    }
+    for _ in 0..40 {
+        let alive = match owner.process_start.as_deref() {
+            Some(expected) if !expected.is_empty() => {
+                crate::daemon::process_start_key(owner.pid).as_deref() == Some(expected)
+            }
+            _ => crate::system_proxy::process_is_running(owner.pid),
+        };
+        if !alive {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

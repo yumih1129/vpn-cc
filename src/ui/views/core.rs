@@ -21,7 +21,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let lan_want = 5 + entries.len().max(1) as u16;
     let storage_compact = area.height < 38;
     let storage_height = if storage_compact { 3 } else { 4 };
-    let base_height = 11 + storage_height;
+    let capture_height: u16 = 4;
+    let base_height = 11 + capture_height + storage_height;
     let lan_room = area.height.saturating_sub(base_height + 3 + 5);
     let lan_height = if lan_room >= 3 {
         lan_want.min(lan_room)
@@ -35,6 +36,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(4),
         Constraint::Length(3),
         Constraint::Length(4),
+        Constraint::Length(capture_height),
         Constraint::Length(storage_height),
         Constraint::Length(cdn_height),
         Constraint::Min(5),
@@ -46,11 +48,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     info_block(frame, chunks[0], app);
     runtime_block(frame, chunks[1], app);
     platform_block(frame, chunks[2], app);
-    storage_block(frame, chunks[3], app, storage_compact);
-    cdn_block(frame, chunks[4], app);
-    core_list_block(frame, chunks[5], app);
-    if lan_height > 0 && chunks.len() > 6 {
-        lan_block(frame, chunks[6], app);
+    capture_block(frame, chunks[3], app);
+    storage_block(frame, chunks[4], app, storage_compact);
+    cdn_block(frame, chunks[5], app);
+    core_list_block(frame, chunks[6], app);
+    if lan_height > 0 && chunks.len() > 7 {
+        lan_block(frame, chunks[7], app);
     }
 }
 
@@ -395,6 +398,59 @@ fn platform_block(frame: &mut Frame, area: Rect, app: &App) {
                 cell,
             );
         }
+    }
+}
+
+fn capture_block(frame: &mut Frame, area: Rect, app: &App) {
+    use crate::config::CaptureMode;
+    let theme = app.theme;
+    let focused = app.core_focus == CoreField::Capture;
+    let block = Block::bordered()
+        .title(" 接管模式 ")
+        .border_style(block_style(focused, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 2 || inner.width < 2 {
+        return;
+    }
+    let mode = {
+        let store = lock_store(&app.store);
+        store.settings().capture_mode
+    };
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(inner);
+    let options = [
+        (CaptureMode::SystemProxy, "仅对主动读取并遵循系统代理设置的应用生效"),
+        (CaptureMode::Tun, "通过虚拟网络接口并按系统路由接管设备流量"),
+    ];
+    for (index, (value, meaning)) in options.into_iter().enumerate() {
+        let row = rows[index];
+        if row.height == 0 {
+            continue;
+        }
+        let label = value.label();
+        let (chip_text, chip_style) = if mode == value {
+            (
+                format!(" ● {label} "),
+                Style::default()
+                    .fg(theme.ink)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (format!(" ○ {label} "), Style::default().fg(theme.muted))
+        };
+        let reserved = 2 + display_width(&chip_text);
+        let meaning = truncate_width(meaning, (row.width as usize).saturating_sub(reserved));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(chip_text, chip_style),
+                Span::raw(" "),
+                Span::styled(meaning, Style::default().fg(theme.muted)),
+            ])),
+            row,
+        );
     }
 }
 

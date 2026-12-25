@@ -108,7 +108,13 @@ export const api = {
   testNode: (name: string) => post('/nodes/test', { name }),
   testAllNodes: () => post('/nodes/test', { all: true }),
   importSubscription: (url: string) => post('/subscription/import', { url }),
-  refreshSubscription: () => post('/subscription/refresh'),
+  addSubscription: (url: string) => post('/subscription/add', { url }),
+  useSubscription: (target: string) => post('/subscription/use', { target }),
+  removeSubscription: (target: string) => post('/subscription/remove', { target }),
+  editSubscription: (target: string, url: string) =>
+    post('/subscription/edit', { target, url }),
+  refreshSubscription: (target?: string) =>
+    post('/subscription/refresh', target ? { target } : {}),
   saveRules: (rules: string[]) => put('/rules', { rules }),
   resetRules: () => post('/rules/reset'),
   patchConfig: (patch: Record<string, unknown>) => put('/config', patch),
@@ -138,4 +144,8 @@ export const api = {
   setMirrorMode: (mode: string) => put('/mirrors/mode', { mode }),
   probeMirrors: () => post<{ ok: boolean; probes: MirrorProbe[]; message: string }>('/mirrors/probe'),
   cancelJob: (id: string) => post(`/jobs/${encodeURIComponent(id)}/cancel`),
+  cancelDownload: (target: string) =>
+    post(`/downloads/${encodeURIComponent(target)}/cancel`),
+  restartDownload: (target: string) =>
+    post<{ ok: boolean; job: any }>(`/downloads/${encodeURIComponent(target)}/restart`),
 }

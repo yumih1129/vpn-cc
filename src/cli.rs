@@ -6,14 +6,16 @@ use std::sync::{Arc, Mutex};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use crate::config::ProxyMode;
+use crate::config::{CaptureMode, ProxyMode};
 use crate::core::asset::{self, AssetStatus};
 use crate::core::{geo, CoreEvent, CoreKind, CoreOptions, CoreState, MihomoCore};
 use crate::daemon;
 use crate::error::{AppError, AppResult};
 use crate::install::MirrorMode;
 use crate::paths;
-use crate::store::{lock_store, refresh_period_label, Store};
+use crate::store::{
+    lock_store, refresh_period_label, resolve_subscription_index, Store,
+};
 use crate::subscription::fetch_subscription;
 use crate::ui;
 
@@ -139,9 +141,14 @@ pub enum WebCommand {
 pub enum ConfigCommand {
     /// 查看配置摘要（核心、端口、模式、测速刷新周期、CDN 模式与镜像）
     Show,
-    /// 查看或设置代理模式：global / rule
+    /// 查看或设置路由模式：global / rule
     Mode {
-        /// 代理模式；省略时为查看
+        /// 路由模式；省略时为查看
+        value: Option<String>,
+    },
+    /// 查看或设置接管模式：system-proxy / tun
+    Capture {
+        /// 接管模式（system-proxy / tun）；省略时为查看
         value: Option<String>,
     },
     /// 查看或设置监听端口：1–65535
@@ -185,14 +192,41 @@ pub enum MirrorCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum SubscriptionCommand {
-    /// 导入订阅地址（会重启核心并补齐 Geo 数据）
+    /// 列出订阅列表（* 为当前订阅）
+    List,
+    /// 添加订阅到列表（列表为空时自动设为当前并拉取）
+    Add {
+        /// 订阅地址
+        url: String,
+    },
+    /// 切换当前订阅并拉取
+    Use {
+        /// 订阅序号（从 1 开始）、地址或主机名
+        target: String,
+    },
+    /// 删除订阅（删除当前订阅时自动切换到剩余第一条）
+    Remove {
+        /// 订阅序号（从 1 开始）、地址或主机名
+        target: String,
+    },
+    /// 修改订阅地址（修改当前订阅后重新拉取）
+    Edit {
+        /// 订阅序号（从 1 开始）、地址或主机名
+        target: String,
+        /// 新订阅地址
+        url: String,
+    },
+    /// 刷新订阅（省略目标时为当前订阅）
+    Refresh {
+        /// 订阅序号（从 1 开始）、地址或主机名
+        target: Option<String>,
+    },
+    /// 导入订阅地址（添加到列表并立即切换，兼容旧用法）
     Import {
         /// 订阅地址
         url: String,
     },
-    /// 刷新已保存的订阅
-    Refresh,
-    /// 查看订阅摘要
+    /// 查看当前订阅摘要
     Show,
 }
 
@@ -524,18 +558,42 @@ async fn ensure_geo_after_start(
     Ok(())
 }
 
-async fn save_cli_subscription(
+#[derive(Clone, Copy)]
+enum CliSubscriptionAction {
+    Import,
+    Switch,
+    Refresh,
+    Edit,
+}
+
+impl CliSubscriptionAction {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Import => "import",
+            Self::Switch => "switch",
+            Self::Refresh => "refresh",
+            Self::Edit => "edit",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Import => "订阅已导入",
+            Self::Switch => "订阅已切换",
+            Self::Refresh => "订阅已刷新",
+            Self::Edit => "订阅已更新",
+        }
+    }
+
+    fn is_refresh(self) -> bool {
+        matches!(self, Self::Refresh)
+    }
+}
+
+async fn restart_after_subscription(
     core: &Arc<MihomoCore>,
     store: &Arc<Mutex<Store>>,
-    url: &str,
-    json: bool,
-    refresh: bool,
-) -> AppResult<()> {
-    let result = fetch_subscription(url, local_proxy_port(core, store)).await?;
-    {
-        let mut store = lock_store(store);
-        store.set_subscription(url, &result)?;
-    }
+) -> (Option<String>, Option<String>) {
     let restart_error = core.restart().await.err();
     let geo_error = match ensure_geo_after_start(core, store).await {
         Ok(()) => None,
@@ -547,6 +605,26 @@ async fn save_cli_subscription(
     };
     let restart_warning =
         restart_error.map(|error| format!("订阅已保存，但重启核心失败：{}", error.message));
+    (restart_warning, geo_error)
+}
+
+async fn save_cli_subscription(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+    url: &str,
+    json: bool,
+    action: CliSubscriptionAction,
+    replacing: Option<&str>,
+) -> AppResult<()> {
+    let result = fetch_subscription(url, local_proxy_port(core, store)).await?;
+    {
+        let mut guard = lock_store(store);
+        match replacing {
+            Some(old) => guard.replace_subscription(old, url, &result)?,
+            None => guard.set_subscription(url, &result)?,
+        }
+    }
+    let (restart_warning, geo_error) = restart_after_subscription(core, store).await;
     let mut warnings: Vec<String> = restart_warning.iter().cloned().collect();
     warnings.extend(geo_error.iter().cloned());
     let failed = !warnings.is_empty();
@@ -554,24 +632,35 @@ async fn save_cli_subscription(
         print_json(&json!({
             "ok": !failed,
             "saved": true,
-            "refreshed": refresh,
+            "action": action.code(),
+            "refreshed": action.is_refresh(),
+            "url": url,
             "imported": result.proxies.len(),
             "skipped": result.skipped.len(),
             "sourceType": result.source_type,
             "restartFailed": restart_warning.is_some(),
             "warning": warnings.first(),
             "warnings": warnings,
+            "subscriptions": subscription_entries_json(store),
         }));
     } else {
-        if refresh {
+        if action.is_refresh() {
             println!(
                 "订阅刷新完成：{} 个节点，跳过 {} 个",
                 result.proxies.len(),
                 result.skipped.len()
             );
-        } else {
+        } else if matches!(action, CliSubscriptionAction::Import) {
             println!(
                 "订阅已导入：新增 {} 个节点，跳过 {} 个（来源：{}）",
+                result.proxies.len(),
+                result.skipped.len(),
+                result.source_type
+            );
+        } else {
+            println!(
+                "{}：{} 个节点，跳过 {} 个（来源：{}）",
+                action.title(),
                 result.proxies.len(),
                 result.skipped.len(),
                 result.source_type
@@ -585,6 +674,51 @@ async fn save_cli_subscription(
         return Err(error);
     }
     Ok(())
+}
+
+fn format_cli_updated_at(value: Option<&str>) -> String {
+    let Some(raw) = value else {
+        return "—".to_string();
+    };
+    let text: String = raw.replace('T', " ").chars().take(16).collect();
+    if text.trim().is_empty() {
+        "—".to_string()
+    } else {
+        text
+    }
+}
+
+fn resolve_subscription_url(
+    store: &Arc<Mutex<Store>>,
+    target: &str,
+) -> AppResult<(String, bool)> {
+    let guard = lock_store(store);
+    let settings = guard.settings();
+    let Some(index) = resolve_subscription_index(&settings.subscriptions, target) else {
+        return Err(AppError::conflict(format!(
+            "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+            target.trim()
+        )));
+    };
+    let url = settings.subscriptions[index].url.clone();
+    let is_current = settings.subscription_url == url;
+    Ok((url, is_current))
+}
+
+fn subscription_entries_json(store: &Arc<Mutex<Store>>) -> Vec<Value> {
+    let guard = lock_store(store);
+    let settings = guard.settings();
+    settings
+        .subscriptions
+        .iter()
+        .map(|entry| {
+            json!({
+                "url": entry.url,
+                "updatedAt": entry.updated_at,
+                "current": entry.url == settings.subscription_url,
+            })
+        })
+        .collect()
 }
 
 fn subscription_failure(warnings: &[String]) -> Option<AppError> {
@@ -1233,6 +1367,8 @@ fn config_summary(store: &Arc<Mutex<Store>>) -> Value {
         "proxy": {
             "mode": settings.proxy_mode.as_str(),
             "modeLabel": settings.proxy_mode.label(),
+            "captureMode": settings.capture_mode.as_str(),
+            "captureModeLabel": settings.capture_mode.label(),
             "port": settings.mixed_port,
             "address": format!("127.0.0.1:{}", settings.mixed_port),
             "refreshMinutes": settings.refresh_minutes,
@@ -1242,6 +1378,11 @@ fn config_summary(store: &Arc<Mutex<Store>>) -> Value {
             "mode": settings.mirror_mode.code(),
             "modeLabel": settings.mirror_mode.label(),
             "mirrors": settings.mirrors,
+        },
+        "subscription": {
+            "currentUrl": (!settings.subscription_url.is_empty())
+                .then_some(settings.subscription_url.clone()),
+            "subscriptions": settings.subscriptions,
         },
     })
 }
@@ -1549,6 +1690,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "address": status.proxy_address,
                         "mode": status.proxy_mode.as_str(),
                         "modeLabel": status.proxy_mode.label(),
+                        "captureMode": status.capture_mode.as_str(),
+                        "captureModeLabel": status.capture_mode.label(),
                     },
                     "geo": geo_status_json(&runtime, kind, &geo_status),
                     "systemProxy": { "enabled": status.system_proxy.enabled },
@@ -1595,7 +1738,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 expected.display(),
                 file_status.label()
             );
-            println!("代理模式：{}", status.proxy_mode.label());
+            println!("路由模式：{}", status.proxy_mode.label());
+            println!("接管模式：{}", status.capture_mode.label());
             let geo_labels = [
                 (geo::GEOSITE_FILE, "GeoSite.dat"),
                 (geo::MMDB_FILE, "Country.mmdb"),
@@ -1744,9 +1888,14 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     summary["proxy"]["address"].as_str().unwrap_or("—")
                 );
                 println!(
-                    "代理模式：{}（{}）",
+                    "路由模式：{}（{}）",
                     summary["proxy"]["modeLabel"].as_str().unwrap_or("—"),
                     summary["proxy"]["mode"].as_str().unwrap_or("—")
+                );
+                println!(
+                    "接管模式：{}（{}）",
+                    summary["proxy"]["captureModeLabel"].as_str().unwrap_or("—"),
+                    summary["proxy"]["captureMode"].as_str().unwrap_or("—")
                 );
                 let refresh_minutes =
                     summary["proxy"]["refreshMinutes"].as_u64().unwrap_or(0) as u32;
@@ -1779,7 +1928,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "label": mode.label(),
                         }));
                     } else {
-                        println!("代理模式：{}（{}）", mode.label(), mode.as_str());
+                        println!("路由模式：{}（{}）", mode.label(), mode.as_str());
                     }
                     Ok(())
                 }
@@ -1800,7 +1949,38 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "label": parsed.label(),
                         }));
                     } else {
-                        println!("代理模式已切换为 {}", parsed.label());
+                        println!("路由模式已切换为 {}", parsed.label());
+                    }
+                    Ok(())
+                }
+            },
+            ConfigCommand::Capture { value } => match value {
+                None => {
+                    let mode = {
+                        let guard = lock_store(&store);
+                        guard.settings().capture_mode
+                    };
+                    if json {
+                        print_json(&json!({
+                            "mode": mode.as_str(),
+                            "label": mode.label(),
+                        }));
+                    } else {
+                        println!("接管模式：{}（{}）", mode.label(), mode.as_str());
+                    }
+                    Ok(())
+                }
+                Some(mode) => {
+                    let parsed = CaptureMode::parse(&mode)?;
+                    core.set_capture_mode(parsed).await?;
+                    if json {
+                        print_json(&json!({
+                            "ok": true,
+                            "mode": parsed.as_str(),
+                            "label": parsed.label(),
+                        }));
+                    } else {
+                        println!("接管模式已切换为 {}", parsed.label());
                     }
                     Ok(())
                 }
@@ -1989,31 +2169,297 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             }
         },
         Command::Subscription { cmd } => match cmd {
-            SubscriptionCommand::Import { url } => {
-                save_cli_subscription(&core, &store, &url, json, false).await
-            }
-            SubscriptionCommand::Refresh => {
-                let saved = {
-                    let store = lock_store(&store);
-                    store.settings().subscription_url.clone()
-                };
-                if saved.is_empty() {
-                    return Err(AppError::conflict(
-                        "尚未保存订阅地址；请先执行 vpn-cc subscription import <url>",
-                    ));
-                }
-                save_cli_subscription(&core, &store, &saved, json, true).await
-            }
-            SubscriptionCommand::Show => {
-                let (summary, nodes) = {
-                    let store = lock_store(&store);
-                    (store.summary(), store.settings().proxies.len())
+            SubscriptionCommand::List => {
+                let (current, entries) = {
+                    let guard = lock_store(&store);
+                    let settings = guard.settings();
+                    (
+                        settings.subscription_url.clone(),
+                        settings.subscriptions.clone(),
+                    )
                 };
                 if json {
                     print_json(&json!({
+                        "current": (!current.is_empty()).then_some(current.clone()),
+                        "subscriptions": entries
+                            .iter()
+                            .map(|entry| json!({
+                                "url": entry.url,
+                                "updatedAt": entry.updated_at,
+                                "current": entry.url == current,
+                            }))
+                            .collect::<Vec<_>>(),
+                    }));
+                    return Ok(());
+                }
+                if entries.is_empty() {
+                    println!("尚未添加订阅；可执行 vpn-cc subscription add <url>");
+                    return Ok(());
+                }
+                println!(
+                    "当前订阅：{}",
+                    if current.is_empty() {
+                        "未设置"
+                    } else {
+                        current.as_str()
+                    }
+                );
+                for (index, entry) in entries.iter().enumerate() {
+                    let marker = if entry.url == current { "*" } else { " " };
+                    println!(
+                        "{marker} {}. {}  更新时间：{}",
+                        index + 1,
+                        entry.url,
+                        format_cli_updated_at(entry.updated_at.as_deref())
+                    );
+                }
+                Ok(())
+            }
+            SubscriptionCommand::Add { url } => {
+                let (entry, auto_apply) = {
+                    let mut guard = lock_store(&store);
+                    let auto_apply = guard.settings().subscription_url.trim().is_empty();
+                    let entry = guard.add_subscription(&url)?;
+                    (entry, auto_apply)
+                };
+                if auto_apply {
+                    return save_cli_subscription(
+                        &core,
+                        &store,
+                        &entry.url,
+                        json,
+                        CliSubscriptionAction::Switch,
+                        None,
+                    )
+                    .await;
+                }
+                if json {
+                    print_json(&json!({
+                        "ok": true,
+                        "added": entry.url,
+                        "subscriptions": subscription_entries_json(&store),
+                    }));
+                } else {
+                    println!("已添加订阅：{}", entry.url);
+                }
+                Ok(())
+            }
+            SubscriptionCommand::Use { target } => {
+                let (url, _) = resolve_subscription_url(&store, &target)?;
+                save_cli_subscription(
+                    &core,
+                    &store,
+                    &url,
+                    json,
+                    CliSubscriptionAction::Switch,
+                    None,
+                )
+                .await
+            }
+            SubscriptionCommand::Remove { target } => {
+                let (url, is_current) = resolve_subscription_url(&store, &target)?;
+                let remaining = {
+                    let guard = lock_store(&store);
+                    guard
+                        .settings()
+                        .subscriptions
+                        .iter()
+                        .filter(|entry| entry.url != url)
+                        .map(|entry| entry.url.clone())
+                        .collect::<Vec<_>>()
+                };
+                if !is_current {
+                    let removed = {
+                        let mut guard = lock_store(&store);
+                        guard.remove_subscription_entry(&url)?
+                    };
+                    if json {
+                        print_json(&json!({
+                            "ok": true,
+                            "removed": removed.url,
+                            "subscriptions": subscription_entries_json(&store),
+                        }));
+                    } else {
+                        println!("已删除订阅：{}", removed.url);
+                    }
+                    return Ok(());
+                }
+                if let Some(next) = remaining.first().cloned() {
+                    let result = fetch_subscription(&next, local_proxy_port(&core, &store)).await?;
+                    {
+                        let mut guard = lock_store(&store);
+                        guard.set_subscription(&next, &result)?;
+                        guard.remove_subscription_entry(&url)?;
+                    }
+                    let (restart_warning, geo_error) =
+                        restart_after_subscription(&core, &store).await;
+                    let mut warnings: Vec<String> = restart_warning.iter().cloned().collect();
+                    warnings.extend(geo_error.iter().cloned());
+                    let failed = !warnings.is_empty();
+                    if json {
+                        print_json(&json!({
+                            "ok": !failed,
+                            "saved": true,
+                            "removed": url,
+                            "switchedTo": next,
+                            "imported": result.proxies.len(),
+                            "skipped": result.skipped.len(),
+                            "sourceType": result.source_type,
+                            "warnings": warnings,
+                            "subscriptions": subscription_entries_json(&store),
+                        }));
+                    } else {
+                        println!(
+                            "已删除订阅并切换到：{next}（{} 个节点，跳过 {} 个）",
+                            result.proxies.len(),
+                            result.skipped.len()
+                        );
+                        for warning in &warnings {
+                            println!("警告：{warning}");
+                        }
+                    }
+                    if let Some(error) = subscription_failure(&warnings) {
+                        return Err(error);
+                    }
+                    return Ok(());
+                }
+                {
+                    let mut guard = lock_store(&store);
+                    guard.clear_current_subscription(&url)?;
+                }
+                let restart_warning = core.restart().await.err().map(|error| {
+                    format!("已清空订阅配置，但重启核心失败：{}", error.message)
+                });
+                let warnings: Vec<String> = restart_warning.into_iter().collect();
+                let failed = !warnings.is_empty();
+                if json {
+                    print_json(&json!({
+                        "ok": !failed,
+                        "removed": url,
+                        "message": "当前无订阅",
+                        "warnings": warnings,
+                        "subscriptions": [],
+                    }));
+                } else {
+                    println!("已删除订阅：{url}；当前无订阅");
+                    for warning in &warnings {
+                        println!("警告：{warning}");
+                    }
+                }
+                if let Some(error) = subscription_failure(&warnings) {
+                    return Err(error);
+                }
+                Ok(())
+            }
+            SubscriptionCommand::Edit { target, url } => {
+                let (old_url, is_current) = resolve_subscription_url(&store, &target)?;
+                if is_current {
+                    return save_cli_subscription(
+                        &core,
+                        &store,
+                        &url,
+                        json,
+                        CliSubscriptionAction::Edit,
+                        Some(&old_url),
+                    )
+                    .await;
+                }
+                let entry = {
+                    let mut guard = lock_store(&store);
+                    guard.edit_subscription_entry(&old_url, &url)?
+                };
+                if json {
+                    print_json(&json!({
+                        "ok": true,
+                        "url": entry.url,
+                        "subscriptions": subscription_entries_json(&store),
+                    }));
+                } else {
+                    println!("已修改订阅地址：{}", entry.url);
+                }
+                Ok(())
+            }
+            SubscriptionCommand::Refresh { target } => {
+                let (url, is_current) = match target.as_deref() {
+                    Some(target) if !target.trim().is_empty() => {
+                        resolve_subscription_url(&store, target)?
+                    }
+                    _ => {
+                        let url = {
+                            let guard = lock_store(&store);
+                            guard.settings().subscription_url.clone()
+                        };
+                        if url.is_empty() {
+                            return Err(AppError::conflict(
+                                "尚未配置当前订阅；请先执行 vpn-cc subscription add <url> 并切换",
+                            ));
+                        }
+                        (url, true)
+                    }
+                };
+                if is_current {
+                    return save_cli_subscription(
+                        &core,
+                        &store,
+                        &url,
+                        json,
+                        CliSubscriptionAction::Refresh,
+                        None,
+                    )
+                    .await;
+                }
+                let result = fetch_subscription(&url, local_proxy_port(&core, &store)).await?;
+                let stamp = crate::store::now_iso();
+                {
+                    let mut guard = lock_store(&store);
+                    guard.set_subscription_updated_at(&url, &stamp)?;
+                }
+                if json {
+                    print_json(&json!({
+                        "ok": true,
+                        "url": url,
+                        "refreshed": true,
+                        "switched": false,
+                        "imported": result.proxies.len(),
+                        "skipped": result.skipped.len(),
+                        "sourceType": result.source_type,
+                        "subscriptions": subscription_entries_json(&store),
+                    }));
+                } else {
+                    println!(
+                        "订阅已刷新：{url}（{} 个节点，跳过 {} 个，未切换当前订阅）",
+                        result.proxies.len(),
+                        result.skipped.len()
+                    );
+                }
+                Ok(())
+            }
+            SubscriptionCommand::Import { url } => {
+                save_cli_subscription(
+                    &core,
+                    &store,
+                    &url,
+                    json,
+                    CliSubscriptionAction::Import,
+                    None,
+                )
+                .await
+            }
+            SubscriptionCommand::Show => {
+                let (summary, nodes, current_url) = {
+                    let guard = lock_store(&store);
+                    let summary = guard.summary();
+                    let nodes = guard.settings().proxies.len();
+                    let current_url = guard.settings().subscription_url.clone();
+                    (summary, nodes, current_url)
+                };
+                if json {
+                    print_json(&json!({
+                        "currentUrl": (!current_url.is_empty()).then_some(current_url.clone()),
                         "origin": summary.origin,
                         "updatedAt": summary.updated_at,
                         "nodes": nodes,
+                        "subscriptions": summary.subscriptions,
                         "skipped": summary
                             .skipped
                             .iter()
@@ -2023,12 +2469,20 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     return Ok(());
                 }
                 println!(
+                    "当前订阅：{}",
+                    if current_url.is_empty() {
+                        "尚未配置"
+                    } else {
+                        current_url.as_str()
+                    }
+                );
+                println!(
                     "订阅来源：{}",
                     summary.origin.unwrap_or_else(|| "尚未配置".to_string())
                 );
                 println!(
                     "更新时间：{}",
-                    summary.updated_at.unwrap_or_else(|| "—".to_string())
+                    format_cli_updated_at(summary.updated_at.as_deref())
                 );
                 println!("节点总数：{nodes}");
                 println!("跳过节点：{} 个", summary.skipped.len());
@@ -2181,7 +2635,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 if json {
                     print_json(&json!({ "ok": true, "count": saved.len(), "rules": saved }));
                 } else {
-                    println!("分流规则已重置为默认，共 {} 条", saved.len());
+                    println!("分流规则已重置，共 {} 条", saved.len());
                 }
                 Ok(())
             }

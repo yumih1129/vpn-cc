@@ -1,4 +1,5 @@
 export type ProxyMode = 'global' | 'rule'
+export type CaptureMode = 'system-proxy' | 'tun'
 export type CoreState = 'stopped' | 'starting' | 'running' | 'stopping'
 export type AssetStatus = 'not_ready' | 'downloading' | 'ready' | 'invalid'
 
@@ -20,6 +21,7 @@ export interface CoreStatus {
   mixedPort: number
   proxyAddress: string
   proxyMode: ProxyMode
+  captureMode: CaptureMode
   systemProxy: SystemProxyStatus
   restartPending: boolean
   crashRestarts: number
@@ -82,6 +84,11 @@ export interface SkippedNode {
   reason: string
 }
 
+export interface SubscriptionEntry {
+  url: string
+  updatedAt: string | null
+}
+
 export interface SubscriptionInfo {
   configured: boolean
   origin: string | null
@@ -89,6 +96,7 @@ export interface SubscriptionInfo {
   nodes: number
   selected: string | null
   skipped: SkippedNode[]
+  subscriptions: SubscriptionEntry[]
 }
 
 export interface DaemonInfo {
@@ -139,9 +147,12 @@ export interface DnsOptions {
 export interface ConfigSnapshot {
   subscriptionUrl: string
   updatedAt: string | null
+  subscriptions: SubscriptionEntry[]
   mixedPort: number
   proxyMode: ProxyMode
   proxyModeLabel: string
+  captureMode: CaptureMode
+  captureModeLabel: string
   refreshMinutes: number
   refreshMinuteOptions: number[]
   xrayConnMinutes: number

@@ -35,6 +35,8 @@ type AppSidebarProps = {
   view: ViewKey
   onNavigate: (view: ViewKey) => void
   core: DashboardSnapshot['status']['core']
+  captureMode: 'system-proxy' | 'tun'
+  captureModeLabel: string
   proxyModeLabel: string
 }
 
@@ -43,6 +45,8 @@ export function AppSidebar({
   view,
   onNavigate,
   core,
+  captureMode,
+  captureModeLabel,
   proxyModeLabel,
 }: AppSidebarProps) {
   const status = stateBadge(core.state)
@@ -101,7 +105,21 @@ export function AppSidebar({
       <SidebarFooter>
         <div className="rounded-xl border border-sidebar-border/70 bg-sidebar-accent/30 p-3.5 text-[11px]">
           <div className="flex items-center justify-between gap-3">
-            <span className="text-muted-foreground">代理模式</span>
+            <span className="text-muted-foreground">接管模式</span>
+            <Badge
+              variant="outline"
+              className={cn(
+                'h-5 px-2 text-[11px] font-semibold',
+                captureMode === 'tun'
+                  ? 'border-violet-500/30 bg-violet-500/15 text-violet-800 dark:bg-violet-500/20 dark:text-violet-200'
+                  : 'border-slate-500/30 bg-slate-500/15 text-slate-800 dark:bg-slate-500/20 dark:text-slate-200',
+              )}
+            >
+              {captureModeLabel}
+            </Badge>
+          </div>
+          <div className="mt-2 flex items-center justify-between gap-3">
+            <span className="text-muted-foreground">路由模式</span>
             <Badge
               variant="outline"
               className={cn(

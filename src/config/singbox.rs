@@ -23,6 +23,8 @@ pub struct SingBoxOptions {
     pub dns: DnsOptions,
     pub schema: SingBoxSchema,
     pub lan_share: bool,
+    pub profile_rules: bool,
+    pub tun: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1166,7 +1168,11 @@ pub fn create_singbox_config_with_runtime_dir(
         } else {
             options.rules.clone()
         };
-        let source = crate::config::normalize_rules_for_nodes(&source, &tags)?;
+        let source = if options.profile_rules {
+            crate::config::normalize_profile_rules_for_nodes(&source, &tags)?
+        } else {
+            crate::config::normalize_rules_for_nodes(&source, &tags)?
+        };
         validate_rules_for_core(CoreKind::SingBox, &source)?;
         source
     } else {
@@ -1207,6 +1213,22 @@ pub fn create_singbox_config_with_runtime_dir(
         &mut rule_set_tags,
     )?;
     let find_process = rules.iter().any(|rule| rule.get("process_name").is_some());
+    let mut inbounds = vec![json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": if options.lan_share { "0.0.0.0" } else { "127.0.0.1" },
+        "listen_port": mixed_port
+    })];
+    if options.tun {
+        inbounds.push(json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "vpn-cc-tun",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "auto_route": true,
+            "strict_route": false
+        }));
+    }
     let mut root = json!({
         "log": { "level": "info", "timestamp": true },
         "experimental": {
@@ -1216,12 +1238,7 @@ pub fn create_singbox_config_with_runtime_dir(
             },
             "cache_file": { "enabled": true, "path": "cache-singbox.db" }
         },
-        "inbounds": [{
-            "type": "mixed",
-            "tag": "mixed-in",
-            "listen": if options.lan_share { "0.0.0.0" } else { "127.0.0.1" },
-            "listen_port": mixed_port
-        }],
+        "inbounds": inbounds,
         "outbounds": all,
         "route": {
             "rules": rules,
@@ -1231,6 +1248,9 @@ pub fn create_singbox_config_with_runtime_dir(
             "default_domain_resolver": { "server": "dns-local" }
         }
     });
+    if options.tun {
+        root["route"]["auto_detect_interface"] = json!(true);
+    }
     root["dns"] = build_dns(&options.dns, &rule_set_tags, options.schema);
     Ok(root)
 }

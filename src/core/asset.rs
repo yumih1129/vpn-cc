@@ -52,10 +52,10 @@ impl Drop for DownloadMarker {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct DownloadMarkerOwner {
-    pid: u32,
-    process_start: Option<String>,
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct DownloadMarkerOwner {
+    pub(crate) pid: u32,
+    pub(crate) process_start: Option<String>,
 }
 
 pub fn core_download_marker(path: &Path) -> PathBuf {
@@ -68,6 +68,25 @@ pub fn core_download_marker(path: &Path) -> PathBuf {
 
 pub fn geo_download_marker(runtime_dir: &Path, file: &str) -> PathBuf {
     runtime_dir.join(format!(".{file}.downloading"))
+}
+
+pub(crate) fn download_marker_owner(path: &Path) -> Option<DownloadMarkerOwner> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<DownloadMarkerOwner>(&raw).ok()
+}
+
+pub(crate) fn cancel_download_marker(path: &Path) -> Option<DownloadMarkerOwner> {
+    let owner = download_marker_owner(path);
+    if let Some(owner) = owner.as_ref() {
+        if owner.pid != 0 && owner.pid != std::process::id() {
+            crate::system_proxy::terminate_process_tree_if_matches(
+                owner.pid,
+                owner.process_start.as_deref(),
+            );
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    owner
 }
 
 pub fn mark_downloading(path: &Path) -> AppResult<DownloadMarker> {
@@ -279,6 +298,26 @@ mod tests {
         let marker = core_download_marker(&core);
         std::fs::write(&marker, r#"{"pid":0,"process_start":null}"#).unwrap();
         assert_eq!(core_file(&core), AssetStatus::Ready);
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_download_marker_removes_marker_and_returns_owner() {
+        let dir =
+            std::env::temp_dir().join(format!("vpn-cc-cancel-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(".xray.exe.downloading");
+        let pid = std::process::id();
+        let body = serde_json::to_string(&DownloadMarkerOwner {
+            pid,
+            process_start: crate::daemon::process_start_key(pid),
+        })
+        .unwrap();
+        std::fs::write(&marker, body).unwrap();
+        let owner = cancel_download_marker(&marker).expect("读取下载标记");
+        assert_eq!(owner.pid, pid);
         assert!(!marker.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

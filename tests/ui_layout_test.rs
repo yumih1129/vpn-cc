@@ -104,12 +104,6 @@ fn compact(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
-fn display_width_in_test(text: &str) -> u16 {
-    text.chars()
-        .map(|ch| if (ch as u32) >= 0x2E80 { 2u16 } else { 1u16 })
-        .sum()
-}
-
 fn row_text(terminal: &Terminal<TestBackend>, y: u16) -> String {
     let buffer = terminal.backend().buffer();
     let area = buffer.area;
@@ -176,7 +170,7 @@ fn renders_two_column_layout_with_all_panels() {
         "订阅管理4",
         "核心管理5",
         "状态",
-        "代理模式：",
+        "路由模式：",
         "全局代理",
         "运行状态：",
         "未运行",
@@ -288,7 +282,7 @@ fn renders_two_column_layout_with_all_panels() {
         if view == View::Subscription {
             for expected in [
                 "订阅地址",
-                "代理模式",
+                "路由模式",
                 "分流规则",
                 "刷新周期",
                 "15分钟",
@@ -611,7 +605,7 @@ fn renders_normalized_action_hints() {
         (View::Connections, "r 刷新 s 启动/停止核心"),
         (
             View::Subscription,
-            "↑↓ 选择设置项 Enter 确认/编辑 ←→ 切换选项 r 刷新订阅 x 重置默认规则",
+            "↑↓ 选择 Enter 切换/刷新 a 添加 e 编辑 d 删除 r 刷新订阅 x 重置默认规则",
         ),
         (
             View::Core,
@@ -901,7 +895,7 @@ fn toast_shows_full_wide_message() {
 }
 
 #[test]
-fn subscription_address_row_matches_nodes_search_style() {
+fn subscription_list_card_layout_and_inline_edit() {
     let dir = std::env::temp_dir().join(format!("vpn-cc-sub-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -912,6 +906,9 @@ fn subscription_address_row_matches_nodes_search_style() {
         guard
             .set_subscription("https://b.bbydy.org/sub?token=secret", &parsed)
             .expect("保存订阅");
+        guard
+            .add_subscription("https://backup.example.org/clash")
+            .expect("添加备用订阅");
     }
     let core = MihomoCore::new(
         store.clone(),
@@ -926,67 +923,99 @@ fn subscription_address_row_matches_nodes_search_style() {
 
     let terminal = render_sized(&mut app, 100, 32);
     let compact_text = compact(&buffer_text(&terminal));
+    for expected in [
+        "订阅列表",
+        "当前订阅：https://b.bbydy.org",
+        "订阅地址",
+        "更新时间",
+        "●https://b.bbydy.org/sub?token=secret",
+        "○https://backup.example.org/clash",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "订阅列表缺少：{expected}\n{compact_text}"
+        );
+    }
     assert!(
-        compact_text.contains("地址：https://b.bbydy.org"),
-        "地址标签应为「地址」：{compact_text}"
-    );
-    assert!(!compact_text.contains("来源："), "不应再显示「来源」标签");
-    let (addr_x, addr_y) = locate(&terminal, "地址：").expect("未找到地址标签");
-    assert_eq!(
-        terminal.backend().buffer()[(addr_x - 1, addr_y)].symbol(),
-        " ",
-        "地址行左侧应留 1 列空白"
-    );
-    let (updated_x, updated_y) = locate(&terminal, "更新时间：").expect("未找到更新时间");
-    assert!(updated_x > 50, "更新时间应靠右显示，实际 x={updated_x}");
-    let updated_row = row_text(&terminal, updated_y);
-    let updated_end = updated_x + display_width_in_test("更新时间：") + 16;
-    assert_eq!(
-        terminal.backend().buffer()[(updated_end, updated_y)].symbol(),
-        " ",
-        "地址行右侧应留 1 列空白"
+        !compact_text.contains("地址："),
+        "不应再显示旧的「地址：」标签：{compact_text}"
     );
     assert!(
-        !updated_row.contains('T'),
-        "更新时间不应保留 ISO 里的 T：{updated_row}"
+        !compact_text.contains("更新时间："),
+        "第一行右侧与表头不再使用「更新时间：」标签：{compact_text}"
     );
-    let date: String = compact(&updated_row)
-        .split("更新时间：")
-        .nth(1)
+    let (current_x, current_y) = locate(&terminal, "当前订阅：").expect("未找到当前订阅行");
+    let current_row = row_text(&terminal, current_y);
+    assert!(
+        !current_row.contains("更新时间") && !current_row.contains("2026-"),
+        "当前订阅行右侧不应再显示更新时间：{current_row}"
+    );
+    let (header_x, header_y) = locate(&terminal, "订阅地址").expect("未找到订阅地址表头");
+    assert_eq!(
+        header_x, current_x,
+        "订阅地址起始位置应与当前订阅左对齐"
+    );
+    let (time_x, time_y) = locate(&terminal, "更新时间").expect("未找到更新时间表头");
+    assert_eq!(time_y, header_y, "表头应同处一行");
+    assert!(time_x > 50, "更新时间列应靠右显示，实际 x={time_x}");
+    let row_y = (0..32u16)
+        .find(|y| compact(&row_text(&terminal, *y)).contains("token=secret"))
+        .expect("未找到订阅地址行");
+    let (marker_x, marker_y) = locate(&terminal, "●").expect("未找到当前订阅标记");
+    assert_eq!(marker_y, row_y, "当前订阅标记应位于订阅地址行内");
+    assert_eq!(
+        marker_x, header_x,
+        "当前订阅标记应位于订阅地址列内容最前方"
+    );
+    let backup_y = (0..32u16)
+        .find(|y| compact(&row_text(&terminal, *y)).contains("backup.example.org"))
+        .expect("未找到非当前订阅行");
+    let (inactive_x, inactive_y) = locate(&terminal, "○").expect("未找到非当前订阅标记");
+    assert_eq!(
+        inactive_y, backup_y,
+        "非当前订阅标记应位于对应订阅地址行内"
+    );
+    assert_eq!(
+        inactive_x, header_x,
+        "非当前订阅标记应位于订阅地址列内容最前方"
+    );
+    let row = row_text(&terminal, row_y);
+    let date: String = row
+        .split_whitespace()
+        .find(|part| part.len() == 10 && part.chars().filter(|ch| *ch == '-').count() == 2)
         .unwrap_or_default()
-        .chars()
-        .take(15)
-        .collect();
+        .to_string();
+    let time: String = row
+        .split_whitespace()
+        .find(|part| part.len() == 5 && part.contains(':'))
+        .unwrap_or_default()
+        .to_string();
     assert!(
-        date.len() == 15
-            && date.chars().enumerate().all(|(index, ch)| match index {
-                4 | 7 => ch == '-',
-                12 => ch == ':',
-                _ => ch.is_ascii_digit(),
-            }),
-        "更新时间应为 yyyy-MM-dd HH:mm，实际：{date:?}"
+        !date.is_empty() && time.len() == 5,
+        "订阅行应显示 yyyy-MM-dd HH:mm 更新时间：{row}"
     );
 
     app.subscription_editing = true;
+    app.subscription_edit_index = Some(0);
     app.subscription_input = "https://b.bbydy.org/sub?token=secret".to_string();
     let terminal = render_sized(&mut app, 100, 32);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
         compact_text.contains("token=secret"),
-        "编辑态应在地址行内联显示输入内容"
+        "编辑态应在列表行内联显示输入内容"
     );
     assert!(
         !compact_text.contains('▏'),
         "原生光标模式下不应再绘制字符光标"
     );
     assert!(
-        compact_text.contains("地址："),
-        "编辑态仍应保留「地址」标签"
+        compact_text.contains("当前订阅："),
+        "编辑态仍应保留「当前订阅」标签"
     );
     for removed in ["Enter编辑订阅地址", "Enter导入并保存"] {
         assert!(
             !compact_text.contains(removed),
-            "订阅地址框内不应再显示提示行：{removed}"
+            "订阅列表内不应再显示提示行：{removed}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1664,7 +1693,7 @@ fn subscription_mode_block_lists_options_vertically() {
     );
     assert!(
         !compact_text.contains("规则分流"),
-        "代理模式名称应统一为「规则代理」"
+        "路由模式名称应统一为「规则代理」"
     );
     for colon in ["全局代理：", "规则代理："] {
         assert!(
@@ -1684,7 +1713,7 @@ fn subscription_mode_block_lists_options_vertically() {
     assert!(global_y < rule_y, "全局代理应在上、规则代理在下");
     assert_eq!(
         selected_y, global_y,
-        "默认代理模式为全局代理，选中标记应落在全局代理行"
+        "默认路由模式为全局代理，选中标记应落在全局代理行"
     );
     let buffer = terminal.backend().buffer();
     assert_eq!(
@@ -1745,10 +1774,6 @@ fn subscription_address_edit_scrolls_to_tail_with_cursor() {
     let mut terminal = render_sized(&mut app, 100, 32);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
-        !compact_text.contains("https://b.bbydy.org/sub?token="),
-        "超宽地址应裁掉头部，只显示尾部：{compact_text}"
-    );
-    assert!(
         compact_text.contains("efghijklmnopqrstuvwxyz0123456789"),
         "超宽地址应保留尾部：{compact_text}"
     );
@@ -1759,6 +1784,11 @@ fn subscription_address_edit_scrolls_to_tail_with_cursor() {
         .expect("读取光标位置");
     let needle = "efghijklmnopqrstuvwxyz0123456789";
     let (caret_x, caret_y) = locate(&terminal, needle).expect("未找到地址尾部");
+    let edit_row = row_text(&terminal, caret_y);
+    assert!(
+        !edit_row.contains("https://b.bbydy.org/sub?token="),
+        "超宽地址编辑行应裁掉头部，只显示尾部：{edit_row}"
+    );
     assert_eq!(
         (cursor.x, cursor.y),
         (caret_x + needle.chars().count() as u16, caret_y),
@@ -1788,8 +1818,8 @@ fn subscription_mode_block_small_terminal_and_meaning_color() {
     for expected in [
         "●全局代理全部",
         "○规则代理按",
-        "尚未配置订阅",
-        "更新时间：—",
+        "当前订阅：尚未配置订阅",
+        "暂无订阅，按a添加订阅",
     ] {
         assert!(
             compact_text.contains(expected),
@@ -1892,7 +1922,7 @@ fn subscription_view_r_refreshes_saved_subscription_or_prompts_when_missing() {
         "未配置订阅时应给出提示词：{message}"
     );
     assert!(
-        message.contains("导入订阅"),
+        message.contains("添加订阅"),
         "提示词应说明后续操作：{message}"
     );
     assert!(
@@ -2272,13 +2302,13 @@ fn platform_block_shows_detected_info_and_cycles_two_fields() {
     assert_eq!(memory_x, platform_x, "运行内存应与平台类型同处左列起点");
 
     app.core_focus = vpn_cc::app::CoreField::Kind;
-    for _ in 0..4 {
+    for _ in 0..5 {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
     assert_eq!(
         app.core_focus,
         vpn_cc::app::CoreField::Cdn,
-        "四次下移（核心类型 → 核心目录 → 监听端口 → 存储位置 → CDN 加速）应聚焦到 CDN 加速面板"
+        "五次下移（核心类型 → 核心目录 → 监听端口 → 接管模式 → 存储位置 → CDN 加速）应聚焦到 CDN 加速面板"
     );
     for _ in 0..app.cdn_row_count() {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));

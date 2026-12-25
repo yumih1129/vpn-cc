@@ -290,6 +290,12 @@ async fn static_handler(uri: axum::http::Uri) -> Response {
     }
 }
 
+fn exit_event() -> Event {
+    Event::default()
+        .event("exit")
+        .data(r#"{"ok":true,"message":"Web 服务已退出"}"#)
+}
+
 fn serialize_event(event: ServiceEvent) -> (&'static str, Option<String>) {
     match event {
         ServiceEvent::Status(data) => ("status", serde_json::to_string(&data).ok()),
@@ -359,18 +365,24 @@ async fn api_events(
     service.probe_nodes_after_load();
     let interval = tokio::time::interval(Duration::from_secs(15));
     let shutdown = state.shutdown.clone();
-    let state = (Some(initial), queued, receiver, interval, shutdown, service);
+    let state = (Some(initial), queued, receiver, interval, shutdown, service, false);
     let stream = stream::unfold(
         state,
-        |(mut initial, mut queued, mut receiver, mut interval, mut shutdown, service)| async move {
+        |(mut initial, mut queued, mut receiver, mut interval, mut shutdown, service, exit_sent)| async move {
             if initial.is_none() && queued.is_empty() && *shutdown.borrow() {
-                return None;
+                if exit_sent {
+                    return None;
+                }
+                return Some((
+                    Ok::<_, Infallible>(exit_event()),
+                    (initial, queued, receiver, interval, shutdown, service, true),
+                ));
             }
             if let Some(data) = initial.take() {
                 let event = Event::default().event("snapshot").data(data);
                 return Some((
                     Ok::<_, Infallible>(event),
-                    (initial, queued, receiver, interval, shutdown, service),
+                    (initial, queued, receiver, interval, shutdown, service, exit_sent),
                 ));
             }
             if let Some(message) = queued.pop_front() {
@@ -379,7 +391,7 @@ async fn api_events(
                     let event = Event::default().event(name).data(data);
                     return Some((
                         Ok(event),
-                        (initial, queued, receiver, interval, shutdown, service),
+                        (initial, queued, receiver, interval, shutdown, service, exit_sent),
                     ));
                 }
             }
@@ -393,7 +405,7 @@ async fn api_events(
                                     let event = Event::default().event(name).data(data);
                                     return Some((
                                         Ok(event),
-                                        (initial, queued, receiver, interval, shutdown, service),
+                                        (initial, queued, receiver, interval, shutdown, service, exit_sent),
                                     ));
                                 }
                             }
@@ -403,7 +415,7 @@ async fn api_events(
                                 let event = Event::default().event("snapshot").data(data);
                                 return Some((
                                     Ok(event),
-                                    (initial, queued, receiver, interval, shutdown, service),
+                                    (initial, queued, receiver, interval, shutdown, service, exit_sent),
                                 ));
                             }
                             Err(broadcast::error::RecvError::Closed) => return None,
@@ -413,10 +425,18 @@ async fn api_events(
                         let event = Event::default().comment("keep-alive");
                         return Some((
                             Ok(event),
-                            (initial, queued, receiver, interval, shutdown, service),
+                            (initial, queued, receiver, interval, shutdown, service, exit_sent),
                         ));
                     }
-                    _ = shutdown.changed() => return None,
+                    _ = shutdown.changed() => {
+                        if exit_sent {
+                            return None;
+                        }
+                        return Some((
+                            Ok(exit_event()),
+                            (initial, queued, receiver, interval, shutdown, service, true),
+                        ));
+                    }
                 }
             }
         },
@@ -495,8 +515,77 @@ async fn api_subscription_import(
     api_ok(state.service.import_subscription(&payload.url).await)
 }
 
-async fn api_subscription_refresh(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
-    api_ok(state.service.refresh_subscription().await)
+async fn api_subscription_add(
+    State(state): State<WebState>,
+    payload: Result<Json<UrlPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.add_subscription(&payload.url).await)
+}
+
+#[derive(Deserialize)]
+struct SubscriptionTargetPayload {
+    target: String,
+}
+
+async fn api_subscription_use(
+    State(state): State<WebState>,
+    payload: Result<Json<SubscriptionTargetPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.use_subscription(&payload.target).await)
+}
+
+async fn api_subscription_remove(
+    State(state): State<WebState>,
+    payload: Result<Json<SubscriptionTargetPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.remove_subscription(&payload.target).await)
+}
+
+#[derive(Deserialize)]
+struct SubscriptionEditPayload {
+    target: String,
+    url: String,
+}
+
+async fn api_subscription_edit(
+    State(state): State<WebState>,
+    payload: Result<Json<SubscriptionEditPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(
+        state
+            .service
+            .edit_subscription(&payload.target, &payload.url)
+            .await,
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct SubscriptionRefreshPayload {
+    #[serde(default)]
+    target: Option<String>,
+}
+
+async fn api_subscription_refresh(
+    State(state): State<WebState>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let target = if body.is_empty() {
+        None
+    } else {
+        let payload: SubscriptionRefreshPayload = serde_json::from_slice(&body)
+            .map_err(|_| ApiError(AppError::bad_request("请求内容格式错误")))?;
+        payload.target
+    };
+    api_ok(
+        state
+            .service
+            .refresh_subscription_target(target.as_deref())
+            .await,
+    )
 }
 
 #[derive(Deserialize)]
@@ -709,6 +798,26 @@ async fn api_job_cancel(
     Ok(Json(json!({ "ok": true, "job": job })))
 }
 
+async fn api_download_cancel(
+    State(state): State<WebState>,
+    AxumPath(target): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let job = state.service.cancel_download(&target).map_err(ApiError)?;
+    Ok(Json(json!({ "ok": true, "job": job })))
+}
+
+async fn api_download_restart(
+    State(state): State<WebState>,
+    AxumPath(target): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let job = state
+        .service
+        .restart_download_job(&target)
+        .await
+        .map_err(ApiError)?;
+    Ok(Json(json!({ "ok": true, "job": job })))
+}
+
 fn build_router(state: WebState) -> Router {
     let api = Router::new()
         .route("/health", get(api_health))
@@ -720,6 +829,10 @@ fn build_router(state: WebState) -> Router {
         .route("/nodes/select", post(api_node_select))
         .route("/nodes/test", post(api_node_test))
         .route("/subscription/import", post(api_subscription_import))
+        .route("/subscription/add", post(api_subscription_add))
+        .route("/subscription/use", post(api_subscription_use))
+        .route("/subscription/remove", post(api_subscription_remove))
+        .route("/subscription/edit", post(api_subscription_edit))
         .route("/subscription/refresh", post(api_subscription_refresh))
         .route("/rules", put(api_rules_set))
         .route("/rules/reset", post(api_rules_reset))
@@ -735,6 +848,8 @@ fn build_router(state: WebState) -> Router {
         .route("/mirrors/probe", post(api_mirror_probe))
         .route("/geo/install", post(api_geo_install))
         .route("/jobs/{id}/cancel", post(api_job_cancel))
+        .route("/downloads/{target}/cancel", post(api_download_cancel))
+        .route("/downloads/{target}/restart", post(api_download_restart))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

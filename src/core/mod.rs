@@ -20,9 +20,9 @@ use tokio::sync::{broadcast, oneshot, watch};
 
 use crate::config::mihomo::{write_mihomo_config, ConfigOptions};
 use crate::config::singbox::{write_singbox_config, SingBoxOptions};
-use crate::config::xray::{write_xray_config, XrayOptions};
+use crate::config::xray::{write_xray_config, XrayOptions, XraySchema};
 use crate::config::{
-    is_geoip_rule, is_geosite_rule, public_proxy, NodeTags, ProxyMode, PublicNode,
+    is_geoip_rule, is_geosite_rule, public_proxy, CaptureMode, NodeTags, ProxyMode, PublicNode,
 };
 use crate::error::{AppError, AppResult};
 use crate::paths;
@@ -34,6 +34,149 @@ use crate::system_proxy::{
 };
 
 use api::Controller;
+
+#[cfg(windows)]
+fn has_tun_privilege() -> bool {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            information_class: u32,
+            information: *mut c_void,
+            information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+    let mut token: *mut c_void = ptr::null_mut();
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevated: u32 = 0;
+        let mut length: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevated as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut length,
+        );
+        CloseHandle(token);
+        ok != 0 && elevated != 0
+    }
+}
+
+#[cfg(unix)]
+fn has_tun_privilege() -> bool {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() == 0 }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn has_tun_privilege() -> bool {
+    false
+}
+
+const TUN_INTERFACE_NAME: &str = "vpn-cc-tun";
+
+fn tun_state_path() -> PathBuf {
+    paths::runtime_dir().join("tun-state.json")
+}
+
+fn write_tun_state(kind: CoreKind, pid: u32) {
+    let content = serde_json::json!({
+        "interface": TUN_INTERFACE_NAME,
+        "coreKind": kind.label(),
+        "pid": pid,
+    });
+    let path = tun_state_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = crate::store::atomic_write_text(
+        &path,
+        &serde_json::to_string(&content).unwrap_or_default(),
+        true,
+    );
+}
+
+fn clear_tun_state() {
+    let path = tun_state_path();
+    if path.is_file() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn tun_state_exists() -> bool {
+    tun_state_path().is_file()
+}
+
+async fn run_tun_cleanup_command(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> bool {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    matches!(
+        tokio::time::timeout(timeout, command.status()).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+async fn cleanup_tun_interface(reason: &str) -> bool {
+    let _ = reason;
+    #[cfg(windows)]
+    {
+        let script = format!(
+            "$adapter = Get-NetAdapter -Name '{TUN_INTERFACE_NAME}' -ErrorAction SilentlyContinue\nif ($null -eq $adapter) {{ exit 0 }}\n$adapter | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue\nStart-Sleep -Milliseconds 200\nif (Get-NetAdapter -Name '{TUN_INTERFACE_NAME}' -ErrorAction SilentlyContinue) {{ exit 1 }}\nexit 0"
+        );
+        return run_tun_cleanup_command(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", &script],
+            Duration::from_secs(8),
+        )
+        .await;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let script = format!(
+            "ip link show dev {TUN_INTERFACE_NAME} >/dev/null 2>&1 || exit 0\nip link del dev {TUN_INTERFACE_NAME} >/dev/null 2>&1 || true\nif ip link show dev {TUN_INTERFACE_NAME} >/dev/null 2>&1; then exit 1; fi\nexit 0"
+        );
+        return run_tun_cleanup_command("sh", &["-c", &script], Duration::from_secs(5)).await;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "ifconfig {TUN_INTERFACE_NAME} >/dev/null 2>&1 || exit 0\nifconfig {TUN_INTERFACE_NAME} destroy >/dev/null 2>&1 || true\nif ifconfig {TUN_INTERFACE_NAME} >/dev/null 2>&1; then exit 1; fi\nexit 0"
+        );
+        return run_tun_cleanup_command("sh", &["-c", &script], Duration::from_secs(5)).await;
+    }
+    #[allow(unreachable_code)]
+    false
+}
 
 const MAX_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024;
@@ -83,6 +226,7 @@ pub struct CoreStatus {
     pub mixed_port: u16,
     pub proxy_address: String,
     pub proxy_mode: ProxyMode,
+    pub capture_mode: CaptureMode,
     pub system_proxy: SystemProxyStatus,
     pub restart_pending: bool,
     pub crash_restarts: u32,
@@ -173,6 +317,8 @@ struct Session {
     core_kind: Option<CoreKind>,
     #[serde(default)]
     proxy_mode: Option<ProxyMode>,
+    #[serde(default)]
+    capture_mode: Option<CaptureMode>,
     #[serde(default)]
     process_start: Option<String>,
     #[serde(default)]
@@ -696,6 +842,7 @@ impl MihomoCore {
             last_error,
             mixed_port,
             proxy_mode,
+            capture_mode,
             restart_pending,
             crash_restarts,
         ) = {
@@ -733,6 +880,16 @@ impl MihomoCore {
                 .running_mode
                 .or_else(|| live.as_ref().and_then(|session| session.proxy_mode))
                 .unwrap_or(settings.proxy_mode);
+            let capture_mode = if state == CoreState::Stopped {
+                CaptureMode::SystemProxy
+            } else {
+                inner
+                    .running_settings
+                    .as_ref()
+                    .map(|value| value.capture_mode)
+                    .or_else(|| live.as_ref().and_then(|session| session.capture_mode))
+                    .unwrap_or(settings.capture_mode)
+            };
             let busy = shared.as_ref().map_or_else(
                 || inner.busy || live.as_ref().is_some_and(|session| session.starting),
                 |state| state.busy || state.starting,
@@ -754,6 +911,7 @@ impl MihomoCore {
                 last_error,
                 mixed_port,
                 proxy_mode,
+                capture_mode,
                 restart_pending,
                 crash_restarts,
             )
@@ -768,6 +926,7 @@ impl MihomoCore {
             mixed_port,
             proxy_address: format!("127.0.0.1:{mixed_port}"),
             proxy_mode,
+            capture_mode,
             system_proxy: self.system_proxy.status(),
             restart_pending,
             crash_restarts,
@@ -1560,17 +1719,43 @@ impl MihomoCore {
         let proxies = settings.proxies.clone();
         let selected = settings.selected_node.clone();
         let mode = settings.proxy_mode;
+        let capture_mode = settings.capture_mode;
+        let tun = capture_mode == CaptureMode::Tun;
+        if tun && !has_tun_privilege() {
+            return Err(AppError::conflict(
+                "隧道模式需要管理员权限（Windows）或以 root 运行（macOS / Linux）",
+            ));
+        }
+        if tun || tun_state_exists() {
+            let cleaned = cleanup_tun_interface("启动前清理残留 TUN").await;
+            if cleaned {
+                clear_tun_state();
+            }
+        }
         let rules = settings.rules.clone();
         let mixed_port = settings.mixed_port;
         let dns = settings.dns.clone();
         let block_ads = settings.block_ads;
         let ipv6 = settings.ipv6;
         let lan_share = settings.lan_share;
+        let profile_yaml = settings.profile_yaml.clone();
+        let rules_override = settings.rules_override;
+        let profile_active = profile_yaml.is_some();
         if proxies.is_empty() {
             return Err(AppError::conflict("请先导入订阅，再启动代理"));
         }
         crate::config::check_dns_for(kind, &dns)?;
         let executable = self.resolve_core_path_for(kind)?;
+        if tun
+            && kind == CoreKind::Xray
+            && cfg!(windows)
+            && !crate::install::xray_wintun_path(&executable).is_file()
+        {
+            return Err(AppError::conflict(format!(
+                "Xray 隧道模式缺少 {}，请执行 vpn-cc core install xray --force 重新安装",
+                crate::install::XRAY_WINTUN_DLL
+            )));
+        }
         let session_exe = paths::canonical_path(&executable)
             .to_string_lossy()
             .to_string();
@@ -1591,6 +1776,15 @@ impl MihomoCore {
         let owner_process_start = crate::daemon::process_start_key(std::process::id());
         let geo_status = geo::status(&self.runtime_dir);
         let rules = crate::config::effective_rules(&rules, block_ads);
+        let rules = if profile_active && kind != CoreKind::Mihomo {
+            crate::config::profile::adapt_rules_for_core(
+                kind,
+                &rules,
+                profile_yaml.as_deref().unwrap_or(""),
+            )
+        } else {
+            rules
+        };
         if kind == CoreKind::Xray && crate::config::xray::has_no_resolve_rules(&rules) {
             self.add_log(
                 "Xray 不支持逐规则 no-resolve；本次按 IPIfNonMatch 全局解析语义运行，含 no-resolve 的 IP 规则可能额外触发 DNS",
@@ -1691,21 +1885,31 @@ impl MihomoCore {
             }
         }
         self.ensure_start_generation(generation)?;
-        let issues = crate::config::check_rules(kind, &rules);
-        if !issues.is_empty() {
-            let kinds: std::collections::HashSet<&str> =
-                issues.iter().map(|issue| issue.kind.as_str()).collect();
-            let unsupported = rules
-                .iter()
-                .filter(|rule| kinds.contains(crate::config::rule_kind(rule).as_str()))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("、");
-            return Err(AppError::bad_request(format!(
-                "当前 {} 核心不支持以下分流规则：{unsupported}",
-                kind.label()
-            )));
+        if !(kind == CoreKind::Mihomo && profile_active) {
+            let issues = crate::config::check_rules(kind, &rules);
+            if !issues.is_empty() {
+                let kinds: std::collections::HashSet<&str> =
+                    issues.iter().map(|issue| issue.kind.as_str()).collect();
+                let unsupported = rules
+                    .iter()
+                    .filter(|rule| kinds.contains(crate::config::rule_kind(rule).as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("、");
+                return Err(AppError::bad_request(format!(
+                    "当前 {} 核心不支持以下分流规则：{unsupported}",
+                    kind.label()
+                )));
+            }
         }
+        let mut xray_version: Option<String> = None;
+        let xray_schema = if kind == CoreKind::Xray {
+            xray_version = probe_version(CoreKind::Xray, &executable).await;
+            self.ensure_start_generation(generation)?;
+            XraySchema::from_version(xray_version.as_deref())
+        } else {
+            XraySchema::Flat
+        };
         let singbox_schema = if kind == CoreKind::SingBox {
             let version = probe_version(CoreKind::SingBox, &executable).await;
             self.ensure_start_generation(generation)?;
@@ -1742,6 +1946,9 @@ impl MihomoCore {
                     ipv6,
                     sniffer: true,
                     lan_share,
+                    tun,
+                    profile_yaml,
+                    rules_override,
                 },
             )?,
             CoreKind::Xray => write_xray_config(
@@ -1758,6 +1965,9 @@ impl MihomoCore {
                     geoip_ready: xray_geoip_ready,
                     dns: dns.clone(),
                     lan_share,
+                    profile_rules: profile_active,
+                    tun,
+                    schema: xray_schema,
                 },
             )?,
             CoreKind::SingBox => write_singbox_config(
@@ -1773,6 +1983,8 @@ impl MihomoCore {
                     dns: singbox_dns,
                     schema: singbox_schema,
                     lan_share,
+                    profile_rules: profile_active,
+                    tun,
                 },
             )?,
         };
@@ -1782,25 +1994,37 @@ impl MihomoCore {
             inner.version.clear();
         }
         if kind == CoreKind::Xray {
-            if let Some(version) = probe_version(CoreKind::Xray, &executable).await {
+            if let Some(version) = xray_version {
                 self.lock().version = version;
             }
             self.ensure_start_generation(generation)?;
+        }
+        if tun {
+            write_tun_state(kind, 0);
         }
         let (pid, child, kill_rx, session_result) = {
             let mut inner = self.lock();
             if inner.crash_restart_gen != generation || inner.state != CoreState::Starting {
                 return Err(AppError::conflict("核心启动已取消"));
             }
-            let child = process::spawn_core(
+            let child = match process::spawn_core(
                 &executable,
                 &self.runtime_dir,
                 &config_path,
                 kind,
                 self.clone(),
                 xray_assets.as_deref(),
-            )?;
+            ) {
+                Ok(child) => child,
+                Err(error) => {
+                    clear_tun_state();
+                    return Err(error);
+                }
+            };
             let pid = child.id().unwrap_or(0);
+            if tun {
+                write_tun_state(kind, pid);
+            }
             let process_start = crate::daemon::process_start_key(pid);
             let (kill_tx, kill_rx) = oneshot::channel();
             inner.pid = Some(pid);
@@ -1823,6 +2047,7 @@ impl MihomoCore {
                 exe: session_exe.clone(),
                 core_kind: Some(kind),
                 proxy_mode: Some(mode),
+                capture_mode: Some(capture_mode),
                 process_start: process_start.clone(),
                 starting: true,
             });
@@ -1831,6 +2056,12 @@ impl MihomoCore {
         if let Err(error) = session_result {
             let core = self.clone();
             tokio::spawn(async move { core.watch_child(pid, generation, child, kill_rx).await });
+            if tun {
+                let cleaned = cleanup_tun_interface("启动失败清理 TUN").await;
+                if cleaned {
+                    clear_tun_state();
+                }
+            }
             return Err(error);
         }
         self.lock().owner_active = true;
@@ -1840,7 +2071,16 @@ impl MihomoCore {
         if kind != CoreKind::Xray && !geo::is_ready_for(&self.runtime_dir, kind) {
             geo::spawn_prepare(&self.runtime_dir, self.clone());
         }
-        self.wait_until_ready(kind, mixed_port).await?;
+        if let Err(error) = self.wait_until_ready(kind, mixed_port).await {
+            if tun {
+                let _ = self.stop_child().await;
+                let cleaned = cleanup_tun_interface("启动失败清理 TUN 残留").await;
+                if cleaned {
+                    clear_tun_state();
+                }
+            }
+            return Err(error);
+        }
         {
             let mut inner = self.lock();
             if inner.crash_restart_gen != generation || inner.state != CoreState::Starting {
@@ -1866,6 +2106,7 @@ impl MihomoCore {
                 exe: session_exe.clone(),
                 core_kind: Some(kind),
                 proxy_mode: Some(mode),
+                capture_mode: Some(capture_mode),
                 process_start: inner.process_start.clone(),
                 starting: false,
             }) {
@@ -1887,26 +2128,33 @@ impl MihomoCore {
         self.ensure_start_generation(generation)?;
         let _cleanup = self.exit_cleanup_lock.lock().await;
         self.ensure_start_generation(generation)?;
-        match self.system_proxy.enable(mixed_port, xray_socks_port).await {
-            Ok(()) => match xray_socks_port {
-                Some(socks) if socks != mixed_port => self.add_log(
-                    &format!(
-                        "系统代理已自动设置为 HTTP 127.0.0.1:{mixed_port} / SOCKS 127.0.0.1:{socks}"
+        if tun {
+            if self.system_proxy.status().enabled {
+                let _ = self.system_proxy.disable().await;
+            }
+            self.add_log("隧道模式已启用：由核心通过 TUN 接管设备流量", "info");
+        } else {
+            match self.system_proxy.enable(mixed_port, xray_socks_port).await {
+                Ok(()) => match xray_socks_port {
+                    Some(socks) if socks != mixed_port => self.add_log(
+                        &format!(
+                            "系统代理已自动设置为 HTTP 127.0.0.1:{mixed_port} / SOCKS 127.0.0.1:{socks}"
+                        ),
+                        "info",
                     ),
-                    "info",
+                    _ => self.add_log(
+                        &format!("系统代理已自动设置为 127.0.0.1:{mixed_port}"),
+                        "info",
+                    ),
+                },
+                Err(error) => self.add_log(
+                    &format!(
+                        "系统代理未接管（不影响代理运行）：{}；可手动把 HTTP/SOCKS 代理指向 127.0.0.1:{mixed_port}",
+                        error.message
+                    ),
+                    "warn",
                 ),
-                _ => self.add_log(
-                    &format!("系统代理已自动设置为 127.0.0.1:{mixed_port}"),
-                    "info",
-                ),
-            },
-            Err(error) => self.add_log(
-                &format!(
-                    "系统代理未接管（不影响代理运行）：{}；可手动把 HTTP/SOCKS 代理指向 127.0.0.1:{mixed_port}",
-                    error.message
-                ),
-                "warn",
-            ),
+            }
         }
         if kind == CoreKind::Xray {
             self.start_xray_stats(executable);
@@ -2498,9 +2746,16 @@ impl MihomoCore {
             }
         }
         let tracked = self.tracked_core_processes();
+        let was_tun = self
+            .lock()
+            .running_settings
+            .as_ref()
+            .is_some_and(|value| value.capture_mode == CaptureMode::Tun);
         self.emit_status();
         let child_error = self.stop_child().await.err();
         self.clear_xray_snapshot();
+        self.cleanup_tun_after_stop("停止后清理 TUN 残留", was_tun)
+            .await;
         let release = self.release_proxy_port(&tracked, port).await;
         self.lock().last_error.clear();
         let _cleanup = self.exit_cleanup_lock.lock().await;
@@ -2558,6 +2813,26 @@ impl MihomoCore {
         }
         self.emit_status();
         Ok(())
+    }
+
+    async fn cleanup_tun_after_stop(&self, reason: &str, was_tun: bool) {
+        if !was_tun && !tun_state_exists() {
+            return;
+        }
+        let cleaned = cleanup_tun_interface(reason).await;
+        if cleaned {
+            clear_tun_state();
+        }
+        if was_tun {
+            if cleaned {
+                self.add_log("隧道模式已停止，TUN 接管已释放，网络已恢复", "info");
+            } else {
+                self.add_log(
+                    "隧道模式已停止，但 TUN 残留清理未确认成功，已保留清理标记，请检查系统网络适配器",
+                    "warn",
+                );
+            }
+        }
     }
 
     async fn stop_hosted(
@@ -2673,6 +2948,9 @@ impl MihomoCore {
             }
         }
         self.clear_xray_snapshot();
+        let was_tun = tun_state_exists();
+        self.cleanup_tun_after_stop("停止托管核心后清理 TUN 残留", was_tun)
+            .await;
         let (message, level) = if proxy_failed {
             (
                 format!(
@@ -2779,6 +3057,9 @@ impl MihomoCore {
                 .await?;
         let release = self.release_proxy_port(&tracked, port).await;
         self.clear_xray_snapshot();
+        let was_tun = tun_state_exists();
+        self.cleanup_tun_after_stop("停止外部托管核心后清理 TUN 残留", was_tun)
+            .await;
         let mut proxy_failed = false;
         if self.live_session().is_some_and(|session| {
             session.owner_pid != owner || !self.session_matches_tracked(&session, &tracked)
@@ -3082,6 +3363,11 @@ impl MihomoCore {
             return result;
         }
         let tracked = self.tracked_core_processes();
+        let was_tun = self
+            .lock()
+            .running_settings
+            .as_ref()
+            .is_some_and(|value| value.capture_mode == CaptureMode::Tun);
         {
             let mut inner = self.lock();
             inner.state = CoreState::Stopping;
@@ -3126,6 +3412,8 @@ impl MihomoCore {
             inner.running_settings = None;
             inner.secret.clear();
         }
+        self.cleanup_tun_after_stop("退出后清理 TUN 残留", was_tun)
+            .await;
         let mut errors = Vec::new();
         if remaining.is_empty() {
             for process in &tracked {
@@ -3176,10 +3464,25 @@ impl MihomoCore {
             let mut store = lock_store(&self.store);
             store.set_proxy_mode(mode)?;
         }
-        self.add_log(&format!("代理模式已切换为 {}", mode.label()), "info");
+        self.add_log(&format!("路由模式已切换为 {}", mode.label()), "info");
         if let Err(error) = self.restart().await {
             return Err(AppError::conflict(format!(
                 "设置已保存，但核心重启失败：{}",
+                error.message
+            )));
+        }
+        Ok(mode)
+    }
+
+    pub async fn set_capture_mode(self: &Arc<Self>, mode: CaptureMode) -> AppResult<CaptureMode> {
+        {
+            let mut store = lock_store(&self.store);
+            store.set_capture_mode(mode)?;
+        }
+        self.add_log(&format!("接管模式已切换为 {}", mode.label()), "info");
+        if let Err(error) = self.restart().await {
+            return Err(AppError::conflict(format!(
+                "接管模式已保存，但重启核心失败：{}",
                 error.message
             )));
         }
@@ -3207,7 +3510,7 @@ impl MihomoCore {
             store.reset_rules()?
         };
         self.add_log(
-            &format!("分流规则已重置为默认，共 {} 条", rules.len()),
+            &format!("分流规则已重置，共 {} 条", rules.len()),
             "info",
         );
         if let Err(error) = self.restart().await {
@@ -3233,6 +3536,17 @@ impl MihomoCore {
             })
             .cloned()
             .collect()
+    }
+
+    fn profile_group_selections(&self, runtime_name: &str) -> Vec<(String, String)> {
+        let profile_yaml = {
+            let store = lock_store(&self.store);
+            store.settings().profile_yaml.clone()
+        };
+        let Some(profile_yaml) = profile_yaml else {
+            return Vec::new();
+        };
+        crate::config::profile::group_selections_for_node(&profile_yaml, runtime_name)
     }
 
     fn runtime_node_tags(&self) -> AppResult<NodeTags> {
@@ -3375,6 +3689,19 @@ impl MihomoCore {
                         Duration::from_secs(6),
                     )
                     .await?;
+                if self.core_kind() == CoreKind::Mihomo {
+                    for (group, value) in self.profile_group_selections(runtime_name) {
+                        let encoded: String =
+                            url::form_urlencoded::byte_serialize(group.as_bytes()).collect();
+                        let _ = controller
+                            .put(
+                                &format!("/proxies/{encoded}"),
+                                serde_json::json!({ "name": value }),
+                                Duration::from_secs(6),
+                            )
+                            .await;
+                    }
+                }
                 Ok(())
             }
             .await;
@@ -3556,7 +3883,10 @@ impl MihomoCore {
         proxies: &[crate::config::Proxy],
     ) -> AppResult<Vec<Option<u32>>> {
         let ports = allocate_ports(proxies.len())?;
-        let config = crate::config::xray::build_probe_config(proxies, &ports)?;
+        let schema = XraySchema::from_version(
+            probe_version(CoreKind::Xray, executable).await.as_deref(),
+        );
+        let config = crate::config::xray::build_probe_config(proxies, &ports, schema)?;
         let content = serde_json::to_string_pretty(&config)
             .map_err(|error| AppError::internal(format!("测速配置序列化失败：{error}")))?;
         let config_path = self.runtime_dir.join(format!(
@@ -4442,6 +4772,7 @@ mod tests {
             exe: String::new(),
             core_kind: None,
             proxy_mode: None,
+            capture_mode: None,
             process_start: None,
             starting: false,
         };
@@ -4538,6 +4869,7 @@ mod tests {
             exe: String::new(),
             core_kind: None,
             proxy_mode: None,
+            capture_mode: None,
             process_start: None,
             starting: false,
         };
@@ -4897,6 +5229,7 @@ echo 'sing-box version 9.9.9'\n",
             exe: "/tmp/mihomo".to_string(),
             core_kind: Some(CoreKind::Xray),
             proxy_mode: Some(ProxyMode::Rule),
+            capture_mode: None,
             process_start: Some("linux:123".to_string()),
             starting: false,
         };

@@ -56,7 +56,7 @@ const VIEW_GROUPS: Array<{ label: string; items: ViewItem[] }> = [
   {
     label: '配置',
     items: [
-      { key: 'subscription', label: '订阅管理', description: '订阅、代理模式、分流规则', icon: RadioTower },
+      { key: 'subscription', label: '订阅管理', description: '订阅、路由模式、分流规则', icon: RadioTower },
       { key: 'core', label: '核心管理', description: '核心、Geo 数据与 CDN 镜像', icon: Cpu },
     ],
   },
@@ -119,6 +119,9 @@ export default function App() {
   const [confirmExit, setConfirmExit] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [exiting, setExiting] = useState(false)
+  const [exitNotice, setExitNotice] = useState<string | null>(null)
+  const [exitCountdown, setExitCountdown] = useState(3)
+  const [exitCloseBlocked, setExitCloseBlocked] = useState(false)
   const [dirtyViews, setDirtyViews] = useState<Set<ViewKey>>(() => new Set())
   const [pendingView, setPendingView] = useState<ViewKey | null>(null)
   const refreshTimer = useRef<number | null>(null)
@@ -277,6 +280,50 @@ export default function App() {
     setRefreshing(false)
   }, [])
 
+  const finishExit = useCallback(
+    (message: string) => {
+      invalidateSnapshotRequest()
+      unsubscribeRef.current?.()
+      unsubscribeRef.current = null
+      if (refreshTimer.current) {
+        window.clearTimeout(refreshTimer.current)
+        refreshTimer.current = null
+      }
+      hasConnectedRef.current = false
+      wasConnectedRef.current = false
+      setConnected(false)
+      setExiting(false)
+      setConfirmExit(false)
+      setExitCloseBlocked(false)
+      setExitCountdown(3)
+      setExitNotice(message)
+    },
+    [invalidateSnapshotRequest],
+  )
+
+  useEffect(() => {
+    if (!exitNotice) return
+    let remaining = 3
+    let timer = 0
+    const tick = () => {
+      if (remaining > 1) {
+        remaining -= 1
+        setExitCountdown(remaining)
+        timer = window.setTimeout(tick, 1000)
+        return
+      }
+      setExitCountdown(0)
+      window.close()
+      window.setTimeout(() => {
+        if (mountedRef.current && !window.closed) setExitCloseBlocked(true)
+      }, 250)
+    }
+    setExitCountdown(remaining)
+    setExitCloseBlocked(false)
+    timer = window.setTimeout(tick, 1000)
+    return () => window.clearTimeout(timer)
+  }, [exitNotice])
+
   const refresh = useCallback(async () => {
     const refreshId = ++refreshSequence.current
     const requestId = ++snapshotRequest.current
@@ -344,6 +391,14 @@ export default function App() {
         unsubscribe = subscribeEvents(
           (name, payload) => {
             if (disposed) return
+            if (name === 'exit') {
+              finishExit(
+                typeof payload?.message === 'string' && payload.message
+                  ? payload.message
+                  : 'Web 服务已退出',
+              )
+              return
+            }
             if (name === 'snapshot') {
               stateGeneration.current += 1
               invalidateSnapshotRequest()
@@ -392,7 +447,7 @@ export default function App() {
       unsubscribeRef.current = null
       if (refreshTimer.current) window.clearTimeout(refreshTimer.current)
     }
-  }, [invalidateSnapshotRequest])
+  }, [finishExit, invalidateSnapshotRequest])
 
   useEffect(() => {
     if (refreshTimer.current) window.clearTimeout(refreshTimer.current)
@@ -503,6 +558,33 @@ export default function App() {
   )
   const CurrentViewIcon = currentView.icon
 
+  if (exitNotice) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background p-6">
+        <Card className="w-full max-w-md">
+          <CardHeader className="p-6 pb-4">
+            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+              <LogOut className="h-5 w-5" />
+            </div>
+            <CardTitle className="text-[19px]">Web 控制台已退出</CardTitle>
+            <CardDescription>{exitNotice}</CardDescription>
+          </CardHeader>
+          <CardContent className="p-6 pt-0 text-xs leading-relaxed text-muted-foreground">
+            <p>
+              {exitCloseBlocked
+                ? '浏览器阻止自动关闭，可以手动关闭此页签；如需重新使用，请在终端执行 '
+                : exitCountdown > 0
+                  ? `将在 ${exitCountdown} 秒后自动关闭此页签；如需重新使用，请在终端执行 `
+                  : '正在关闭此页签；如需重新使用，请在终端执行 '}
+              <code className="font-mono text-foreground">vpn-cc web</code>。
+            </p>
+          </CardContent>
+        </Card>
+        <Toaster />
+      </div>
+    )
+  }
+
   if (loading) {
     return (
       <div className="min-h-screen bg-background p-6 lg:p-8">
@@ -577,6 +659,11 @@ export default function App() {
         view={view}
         onNavigate={changeView}
         core={core}
+        captureMode={data.config.captureMode}
+        captureModeLabel={
+          data.config.captureModeLabel ||
+          (data.config.captureMode === 'tun' ? '隧道模式' : '系统代理')
+        }
         proxyModeLabel={
           data.config.proxyModeLabel ||
           (core.proxyMode === 'rule' ? '规则代理' : '全局代理')
@@ -674,7 +761,7 @@ export default function App() {
 
         <div
           className={`min-h-0 w-full flex-1 p-6 ${
-            ['overview', 'nodes', 'connections', 'subscription'].includes(view)
+            ['overview', 'nodes', 'connections'].includes(view)
               ? 'overflow-hidden'
               : 'overflow-auto'
           }`}

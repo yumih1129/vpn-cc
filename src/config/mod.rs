@@ -1,5 +1,6 @@
 pub mod geo_ruleset;
 pub mod mihomo;
+pub mod profile;
 pub mod singbox;
 pub mod xray;
 
@@ -95,6 +96,47 @@ const SINGBOX_RULE_KINDS: [&str; 11] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureMode {
+    #[default]
+    SystemProxy,
+    Tun,
+}
+
+impl CaptureMode {
+    pub fn parse(value: &str) -> AppResult<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "system-proxy" | "system_proxy" | "system" | "proxy" => Ok(Self::SystemProxy),
+            "tun" | "tunnel" => Ok(Self::Tun),
+            _ => Err(AppError::bad_request(
+                "接管模式仅支持：system-proxy / tun",
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemProxy => "system-proxy",
+            Self::Tun => "tun",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SystemProxy => "系统代理",
+            Self::Tun => "隧道模式",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::SystemProxy => "仅对主动读取并遵循系统代理设置的应用生效",
+            Self::Tun => "通过虚拟网络接口并按系统路由接管设备流量",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyMode {
     #[default]
@@ -107,7 +149,7 @@ impl ProxyMode {
         match value.trim().to_lowercase().as_str() {
             "global" => Ok(Self::Global),
             "rule" => Ok(Self::Rule),
-            _ => Err(AppError::bad_request("代理模式仅支持：global / rule")),
+            _ => Err(AppError::bad_request("路由模式仅支持：global / rule")),
         }
     }
 
@@ -1141,31 +1183,48 @@ pub fn normalize_rules_for_nodes(raw_rules: &[String], tags: &NodeTags) -> AppRe
     normalize_rules_with_tags(raw_rules, Some(tags))
 }
 
+pub fn normalize_profile_rules_for_nodes(
+    raw_rules: &[String],
+    tags: &NodeTags,
+) -> AppResult<Vec<String>> {
+    normalize_rules_with_tags_limit(raw_rules, Some(tags), None)
+}
+
 fn normalize_rules_with_tags(
     raw_rules: &[String],
     tags: Option<&NodeTags>,
+) -> AppResult<Vec<String>> {
+    normalize_rules_with_tags_limit(raw_rules, tags, Some(MAX_RULES))
+}
+
+fn normalize_rules_with_tags_limit(
+    raw_rules: &[String],
+    tags: Option<&NodeTags>,
+    limit: Option<usize>,
 ) -> AppResult<Vec<String>> {
     let rule_count = raw_rules
         .iter()
         .map(|rule| rule.trim())
         .filter(|rule| !rule.is_empty() && !rule.starts_with('#'))
         .count();
-    if rule_count > MAX_RULES {
-        return Err(AppError::bad_request(format!(
-            "规则数量超过上限（{MAX_RULES} 条，未包含 MATCH 兜底规则时需为其预留 1 条）"
-        )));
-    }
-    if rule_count == MAX_RULES
-        && !raw_rules.iter().map(|rule| rule.trim()).any(|rule| {
-            rule.split_once(',')
-                .map(|(kind, _)| kind.trim())
-                .unwrap_or(rule)
-                .eq_ignore_ascii_case("MATCH")
-        })
-    {
-        return Err(AppError::bad_request(format!(
-            "规则数量超过上限（{MAX_RULES} 条，未包含 MATCH 兜底规则时需为其预留 1 条）"
-        )));
+    if let Some(max) = limit {
+        if rule_count > max {
+            return Err(AppError::bad_request(format!(
+                "规则数量超过上限（{max} 条，未包含 MATCH 兜底规则时需为其预留 1 条）"
+            )));
+        }
+        if rule_count == max
+            && !raw_rules.iter().map(|rule| rule.trim()).any(|rule| {
+                rule.split_once(',')
+                    .map(|(kind, _)| kind.trim())
+                    .unwrap_or(rule)
+                    .eq_ignore_ascii_case("MATCH")
+            })
+        {
+            return Err(AppError::bad_request(format!(
+                "规则数量超过上限（{max} 条，未包含 MATCH 兜底规则时需为其预留 1 条）"
+            )));
+        }
     }
     let mut rules: Vec<String> = Vec::new();
     for raw in raw_rules {
@@ -1187,10 +1246,12 @@ fn normalize_rules_with_tags(
             "MATCH 兜底规则只能出现一次且必须位于最后一条",
         ));
     }
-    if rules.len() > MAX_RULES {
-        return Err(AppError::bad_request(format!(
-            "规则数量超过上限（{MAX_RULES} 条，未包含 MATCH 兜底规则时需为其预留 1 条）"
-        )));
+    if let Some(max) = limit {
+        if rules.len() > max {
+            return Err(AppError::bad_request(format!(
+                "规则数量超过上限（{max} 条，未包含 MATCH 兜底规则时需为其预留 1 条）"
+            )));
+        }
     }
     Ok(rules)
 }

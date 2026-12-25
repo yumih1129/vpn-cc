@@ -36,6 +36,9 @@ pub struct ConfigOptions {
     pub ipv6: bool,
     pub sniffer: bool,
     pub lan_share: bool,
+    pub tun: bool,
+    pub profile_yaml: Option<String>,
+    pub rules_override: bool,
 }
 
 fn text(value: impl Into<String>) -> Value {
@@ -106,11 +109,22 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
     crate::config::validate_dns_options(&options.dns)?;
     crate::config::check_dns_for(crate::core::kind::CoreKind::Mihomo, &options.dns)?;
 
-    let tags = NodeTags::new(proxies)?;
     let mut geo = Mapping::new();
     for (key, url) in GEOX_URLS {
         geo.insert(text(key), text(url));
     }
+    if let Some(profile_yaml) = options.profile_yaml.as_deref() {
+        return create_mihomo_profile_config(
+            profile_yaml,
+            proxies,
+            options,
+            mixed_port,
+            controller_port,
+            geo,
+        );
+    }
+
+    let tags = NodeTags::new(proxies)?;
 
     let mut group = Mapping::new();
     group.insert(text("name"), text("PROXY"));
@@ -183,14 +197,366 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
         text("proxy-groups"),
         Value::Sequence(vec![Value::Mapping(group)]),
     );
-    if let Some(dns) = dns_mapping(options) {
+    let mut dns = dns_mapping(options);
+    if options.tun && dns.is_none() {
+        let mut fallback = Mapping::new();
+        fallback.insert(text("enable"), Value::Bool(true));
+        fallback.insert(text("ipv6"), Value::Bool(options.ipv6));
+        fallback.insert(text("enhanced-mode"), text("redir-host"));
+        fallback.insert(
+            text("nameserver"),
+            server_list(&["223.5.5.5".to_string(), "119.29.29.29".to_string()]),
+        );
+        dns = Some(fallback);
+    }
+    if let Some(dns) = dns {
         root.insert(text("dns"), Value::Mapping(dns));
     }
     if options.sniffer {
         root.insert(text("sniffer"), Value::Mapping(sniffer_mapping()));
     }
+    if options.tun {
+        root.insert(text("tun"), Value::Mapping(tun_mapping()));
+    }
     root.insert(text("rules"), Value::Sequence(rules));
     Ok(Value::Mapping(root))
+}
+
+fn tun_mapping() -> Mapping {
+    let mut tun = Mapping::new();
+    tun.insert(text("enable"), Value::Bool(true));
+    tun.insert(text("device"), text("vpn-cc-tun"));
+    tun.insert(text("stack"), text("system"));
+    tun.insert(text("auto-route"), Value::Bool(true));
+    tun.insert(text("auto-detect-interface"), Value::Bool(true));
+    tun.insert(
+        text("dns-hijack"),
+        Value::Sequence(vec![text("any:53")]),
+    );
+    tun
+}
+
+fn raw_proxy_names(root: &Mapping) -> Vec<String> {
+    root.get(Value::String("proxies".to_string()))
+        .and_then(Value::as_sequence)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_mapping())
+                .filter_map(|proxy| {
+                    proxy
+                        .get(Value::String("name".to_string()))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ensure_match_rule(mut rules: Vec<Value>) -> Vec<Value> {
+    let has_match = rules.iter().any(|rule| {
+        rule.as_str()
+            .is_some_and(|text| crate::config::is_match_rule(text))
+    });
+    if !has_match {
+        rules.push(text("MATCH,PROXY"));
+    }
+    rules
+}
+
+fn generated_mihomo_rules(options: &ConfigOptions, tags: &NodeTags) -> AppResult<Vec<Value>> {
+    let source = if options.rules.is_empty() {
+        default_rules()
+    } else {
+        options.rules.clone()
+    };
+    let source = normalize_rules_for_nodes(&source, tags)?;
+    crate::config::validate_rules_for_core(crate::core::kind::CoreKind::Mihomo, &source)?;
+    let source: Vec<String> = source
+        .into_iter()
+        .filter(|rule| {
+            if is_geosite_rule(rule) {
+                options.geosite_ready
+            } else if is_geoip_rule(rule) {
+                options.geoip_ready
+            } else {
+                true
+            }
+        })
+        .map(|rule| rewrite_rule_node(&rule, tags))
+        .collect();
+    Ok(source.into_iter().map(text).collect())
+}
+
+fn create_mihomo_profile_config(
+    profile_yaml: &str,
+    proxies: &[Proxy],
+    options: &ConfigOptions,
+    mixed_port: u16,
+    controller_port: u16,
+    geo: Mapping,
+) -> AppResult<Value> {
+    let value: Value = serde_yaml::from_str(profile_yaml)
+        .map_err(|error| AppError::internal(format!("订阅配置解析失败：{error}")))?;
+    let Some(mut root) = value.as_mapping().cloned() else {
+        return Err(AppError::internal("订阅配置不是有效对象"));
+    };
+    for key in [
+        "tun",
+        "listeners",
+        "port",
+        "socks-port",
+        "redir-port",
+        "tproxy-port",
+        "authentication",
+        "skip-auth-prefixes",
+        "external-ui",
+        "external-ui-url",
+        "external-ui-name",
+        "external-controller-tls",
+        "external-controller-unix",
+        "external-controller-pipe",
+        "external-controller-cors",
+        "external-controller-cors-allow-private-network",
+        "external-doh-server",
+        "web",
+        "profile",
+        "interface-name",
+        "routing-mark",
+        "ebpf",
+    ] {
+        root.remove(Value::String(key.to_string()));
+    }
+    if let Some(Value::Mapping(dns)) = root.get_mut(Value::String("dns".to_string())) {
+        dns.remove(Value::String("listen".to_string()));
+        dns.remove(Value::String("listen-routing-mark".to_string()));
+    }
+    sanitize_providers(&mut root);
+
+    let tags = NodeTags::new(proxies)?;
+    let raw_names = raw_proxy_names(&root);
+    if !raw_names.is_empty()
+        && raw_names.len() == proxies.len()
+        && raw_names != tags.tags()
+    {
+        let renames: std::collections::HashMap<String, String> = raw_names
+            .iter()
+            .cloned()
+            .zip(tags.tags())
+            .filter(|(old, new)| old != new)
+            .collect();
+        if !renames.is_empty() {
+            rename_profile_nodes(&mut root, &renames);
+        }
+    }
+    let raw_names = raw_proxy_names(&root);
+    if raw_names.is_empty() {
+        let mut proxies_yaml = Vec::with_capacity(proxies.len());
+        for (index, proxy) in proxies.iter().enumerate() {
+            proxies_yaml.push(proxy_to_yaml(
+                proxy,
+                tags.tag_at(index)
+                    .ok_or_else(|| AppError::internal("节点 tag 映射缺失"))?,
+            )?);
+        }
+        root.insert(text("proxies"), Value::Sequence(proxies_yaml));
+    }
+
+    let mut groups = root
+        .get(Value::String("proxy-groups".to_string()))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    let has_proxy_group = groups.iter().any(|group| {
+        group
+            .as_mapping()
+            .and_then(|mapping| mapping.get(Value::String("name".to_string())))
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("PROXY"))
+    });
+    if !has_proxy_group {
+        let names = if raw_names.is_empty() {
+            tags.tags()
+        } else {
+            raw_names
+        };
+        let mut group = Mapping::new();
+        group.insert(text("name"), text("PROXY"));
+        group.insert(text("type"), text("select"));
+        let mut members: Vec<Value> = names.into_iter().map(text).collect();
+        members.push(text("DIRECT"));
+        group.insert(text("proxies"), Value::Sequence(members));
+        groups.push(Value::Mapping(group));
+    }
+    root.insert(text("proxy-groups"), Value::Sequence(groups));
+
+    let rules = match options.proxy_mode {
+        ProxyMode::Global => vec![text("MATCH,PROXY")],
+        ProxyMode::Rule => {
+            let raw_rules = root
+                .get(Value::String("rules".to_string()))
+                .and_then(Value::as_sequence)
+                .cloned()
+                .unwrap_or_default();
+            if options.rules_override {
+                let edited: Vec<Value> = options
+                    .rules
+                    .iter()
+                    .map(|rule| rule.trim())
+                    .filter(|rule| !rule.is_empty() && !rule.starts_with('#'))
+                    .map(text)
+                    .collect();
+                if edited.is_empty() {
+                    generated_mihomo_rules(options, &tags)?
+                } else {
+                    edited
+                }
+            } else if raw_rules.is_empty() {
+                generated_mihomo_rules(options, &tags)?
+            } else {
+                ensure_match_rule(raw_rules)
+            }
+        }
+    };
+    root.insert(text("rules"), Value::Sequence(rules));
+
+    root.insert(text("mixed-port"), Value::Number(mixed_port.into()));
+    root.insert(text("allow-lan"), Value::Bool(options.lan_share));
+    root.insert(
+        text("bind-address"),
+        text(if options.lan_share {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        }),
+    );
+    root.insert(text("mode"), text("rule"));
+    root.insert(text("log-level"), text("info"));
+    root.insert(text("ipv6"), Value::Bool(options.ipv6));
+    root.insert(
+        text("external-controller"),
+        text(format!("127.0.0.1:{controller_port}")),
+    );
+    root.insert(text("secret"), text(options.secret.clone()));
+    root.insert(text("unified-delay"), Value::Bool(true));
+    root.insert(text("tcp-concurrent"), Value::Bool(true));
+    root.insert(text("find-process-mode"), text("always"));
+    root.insert(text("geox-url"), Value::Mapping(geo));
+    if root.contains_key(Value::String("dns".to_string())) {
+        if options.tun {
+            ensure_profile_tun_dns(&mut root, options);
+        }
+    } else if let Some(dns) = dns_mapping(options) {
+        root.insert(text("dns"), Value::Mapping(dns));
+    } else if options.tun {
+        ensure_profile_tun_dns(&mut root, options);
+    }
+    if options.sniffer && !root.contains_key(Value::String("sniffer".to_string())) {
+        root.insert(text("sniffer"), Value::Mapping(sniffer_mapping()));
+    }
+    if options.tun {
+        root.insert(text("tun"), Value::Mapping(tun_mapping()));
+    }
+    Ok(Value::Mapping(root))
+}
+
+fn sanitize_providers(root: &mut Mapping) {
+    for key in ["proxy-providers", "rule-providers"] {
+        let Some(Value::Mapping(providers)) = root.get_mut(Value::String(key.to_string())) else {
+            continue;
+        };
+        providers.retain(|_, value| {
+            let Some(mapping) = value.as_mapping() else {
+                return false;
+            };
+            let kind = mapping
+                .get(Value::String("type".to_string()))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let url = mapping
+                .get(Value::String("url".to_string()))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            kind.eq_ignore_ascii_case("http")
+                && (url.starts_with("http://") || url.starts_with("https://"))
+        });
+    }
+}
+
+fn rename_profile_nodes(root: &mut Mapping, renames: &std::collections::HashMap<String, String>) {
+    if let Some(Value::Sequence(proxies)) = root.get_mut(Value::String("proxies".to_string())) {
+        for proxy in proxies.iter_mut() {
+            if let Some(mapping) = proxy.as_mapping_mut() {
+                if let Some(Value::String(name)) =
+                    mapping.get_mut(Value::String("name".to_string()))
+                {
+                    if let Some(new_name) = renames.get(name.as_str()) {
+                        *name = new_name.clone();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Value::Sequence(groups)) =
+        root.get_mut(Value::String("proxy-groups".to_string()))
+    {
+        for group in groups.iter_mut() {
+            if let Some(mapping) = group.as_mapping_mut() {
+                if let Some(Value::Sequence(members)) =
+                    mapping.get_mut(Value::String("proxies".to_string()))
+                {
+                    for member in members.iter_mut() {
+                        if let Some(name) = member.as_str() {
+                            if let Some(new_name) = renames.get(name) {
+                                *member = text(new_name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Value::Sequence(rules)) = root.get_mut(Value::String("rules".to_string())) {
+        for rule in rules.iter_mut() {
+            let Some(text_value) = rule.as_str() else {
+                continue;
+            };
+            let mut parts = split_rule_fields(text_value);
+            for part in parts.iter_mut() {
+                if let Some(new_name) = renames.get(part.as_str()) {
+                    *part = new_name.clone();
+                }
+            }
+            *rule = text(parts.join(","));
+        }
+    }
+}
+
+fn ensure_profile_tun_dns(root: &mut Mapping, options: &ConfigOptions) {
+    let dns_key = Value::String("dns".to_string());
+    match root.get_mut(&dns_key) {
+        Some(Value::Mapping(dns)) => {
+            dns.insert(text("enable"), Value::Bool(true));
+        }
+        _ => {
+            let mut dns = dns_mapping(options).unwrap_or_else(|| {
+                let mut fallback = Mapping::new();
+                fallback.insert(text("enable"), Value::Bool(true));
+                fallback.insert(text("ipv6"), Value::Bool(false));
+                fallback.insert(text("enhanced-mode"), text("redir-host"));
+                fallback.insert(
+                    text("nameserver"),
+                    server_list(&["223.5.5.5".to_string(), "119.29.29.29".to_string()]),
+                );
+                fallback
+            });
+            dns.insert(text("enable"), Value::Bool(true));
+            root.insert(dns_key, Value::Mapping(dns));
+        }
+    }
 }
 
 fn rewrite_rule_node(rule: &str, tags: &NodeTags) -> String {
