@@ -315,6 +315,7 @@ fn singbox_options(mode: ProxyMode, rules: Vec<String>) -> SingBoxOptions {
         lan_share: false,
         profile_rules: false,
         tun: false,
+        tun_interface: "vpn-cc-tun".to_string(),
     }
 }
 
@@ -511,6 +512,7 @@ fn xray_options(mode: ProxyMode, rules: Vec<String>) -> XrayOptions {
         lan_share: false,
         profile_rules: false,
         tun: false,
+        tun_interface: "vpn-cc-tun".to_string(),
         schema: XraySchema::Flat,
     }
 }
@@ -2069,12 +2071,15 @@ fn capture_mode_tun_generates_core_tun_configuration() {
         .iter()
         .any(|item| item["type"] == "tun"));
     sb_opts.tun = true;
+    sb_opts.tun_interface = "utun10".to_string();
     let tun = create_singbox_config(&[sample_proxy("A")], &sb_opts).expect("sing-box tun");
-    assert!(tun["inbounds"]
+    let sb_tun = tun["inbounds"]
         .as_array()
         .expect("inbounds")
         .iter()
-        .any(|item| item["type"] == "tun"));
+        .find(|item| item["type"] == "tun")
+        .expect("sing-box tun inbound");
+    assert_eq!(sb_tun["interface_name"], "utun10");
     assert_eq!(tun["route"]["auto_detect_interface"], true);
 
     let dir = std::env::temp_dir().join(format!("vpn-cc-tun-xray-{}", std::process::id()));
@@ -2087,12 +2092,15 @@ fn capture_mode_tun_generates_core_tun_configuration() {
         .iter()
         .any(|item| item["protocol"] == "tun"));
     xr_opts.tun = true;
+    xr_opts.tun_interface = "utun11".to_string();
     let tun = create_xray_config(&dir, &[sample_proxy("A")], &xr_opts).expect("xray tun");
-    assert!(tun["inbounds"]
+    let xray_tun = tun["inbounds"]
         .as_array()
         .expect("inbounds")
         .iter()
-        .any(|item| item["protocol"] == "tun"));
+        .find(|item| item["protocol"] == "tun")
+        .expect("xray tun inbound");
+    assert_eq!(xray_tun["settings"]["name"], "utun11");
 }
 
 #[test]

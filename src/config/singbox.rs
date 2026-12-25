@@ -25,6 +25,7 @@ pub struct SingBoxOptions {
     pub lan_share: bool,
     pub profile_rules: bool,
     pub tun: bool,
+    pub tun_interface: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1223,7 +1224,7 @@ pub fn create_singbox_config_with_runtime_dir(
         inbounds.push(json!({
             "type": "tun",
             "tag": "tun-in",
-            "interface_name": "vpn-cc-tun",
+            "interface_name": options.tun_interface.as_str(),
             "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
             "auto_route": true,
             "strict_route": false

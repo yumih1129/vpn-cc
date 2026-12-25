@@ -98,9 +98,12 @@ fn tun_state_path() -> PathBuf {
     paths::runtime_dir().join("tun-state.json")
 }
 
-fn write_tun_state(kind: CoreKind, pid: u32) {
+fn write_tun_state(kind: CoreKind, pid: u32, interface: Option<&str>) {
+    let interface = interface
+        .map(str::to_string)
+        .unwrap_or_else(tun_interface_name);
     let content = serde_json::json!({
-        "interface": tun_interface_name(),
+        "interface": interface,
         "coreKind": kind.label(),
         "pid": pid,
     });
@@ -113,6 +116,50 @@ fn write_tun_state(kind: CoreKind, pid: u32) {
         &serde_json::to_string(&content).unwrap_or_default(),
         true,
     );
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_utun_indices(output: &str) -> HashSet<u32> {
+    output
+        .split_whitespace()
+        .filter_map(|name| name.strip_prefix("utun"))
+        .filter_map(|suffix| suffix.parse::<u32>().ok())
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+async fn select_macos_utun_name() -> AppResult<String> {
+    let mut output = tokio::process::Command::new("/sbin/ifconfig")
+        .arg("-l")
+        .output()
+        .await;
+    if !matches!(&output, Ok(result) if result.status.success()) {
+        output = tokio::process::Command::new("ifconfig")
+            .arg("-l")
+            .output()
+            .await;
+    }
+    let output = output
+        .map_err(|error| AppError::internal(format!("读取网络接口列表失败：{error}")))?;
+    if !output.status.success() {
+        return Err(AppError::internal("读取网络接口列表失败"));
+    }
+    let used = parse_utun_indices(&String::from_utf8_lossy(&output.stdout));
+    for index in 10..=2047u32 {
+        if !used.contains(&index) {
+            return Ok(format!("utun{index}"));
+        }
+    }
+    Err(AppError::internal("未找到可用的 utun 接口名称"))
+}
+
+async fn tun_interface_for_core(kind: CoreKind) -> AppResult<String> {
+    #[cfg(target_os = "macos")]
+    if matches!(kind, CoreKind::Xray | CoreKind::SingBox) {
+        return select_macos_utun_name().await;
+    }
+    let _ = kind;
+    Ok(TUN_INTERFACE_NAME.to_string())
 }
 
 fn valid_tun_interface_name(name: &str) -> bool {
@@ -1841,6 +1888,11 @@ impl MihomoCore {
                 clear_tun_state();
             }
         }
+        let tun_interface = if tun {
+            tun_interface_for_core(kind).await?
+        } else {
+            TUN_INTERFACE_NAME.to_string()
+        };
         let rules = settings.rules.clone();
         let mixed_port = settings.mixed_port;
         let dns = settings.dns.clone();
@@ -2076,6 +2128,7 @@ impl MihomoCore {
                     lan_share,
                     profile_rules: profile_active,
                     tun,
+                    tun_interface: tun_interface.clone(),
                     schema: xray_schema,
                 },
             )?,
@@ -2094,6 +2147,7 @@ impl MihomoCore {
                     lan_share,
                     profile_rules: profile_active,
                     tun,
+                    tun_interface: tun_interface.clone(),
                 },
             )?,
         };
@@ -2109,7 +2163,12 @@ impl MihomoCore {
             self.ensure_start_generation(generation)?;
         }
         if tun {
-            write_tun_state(kind, 0);
+            let interface = if kind == CoreKind::Mihomo {
+                None
+            } else {
+                Some(tun_interface.as_str())
+            };
+            write_tun_state(kind, 0, interface);
         }
         let (pid, child, kill_rx, session_result) = {
             let mut inner = self.lock();
@@ -2132,7 +2191,7 @@ impl MihomoCore {
             };
             let pid = child.id().unwrap_or(0);
             if tun {
-                write_tun_state(kind, pid);
+                write_tun_state(kind, pid, None);
             }
             let process_start = crate::daemon::process_start_key(pid);
             let (kill_tx, kill_rx) = oneshot::channel();
@@ -5657,5 +5716,15 @@ echo 'sing-box version 9.9.9'\n",
             vec!["b", "d", "a", "c"],
             "连接列表应按开始时间倒序，缺少开始时间的排最后"
         );
+    }
+
+    #[test]
+    fn parses_macos_utun_indices() {
+        let used = parse_utun_indices("lo0 en0 utun0 utun9 utun10 utun11 utunx");
+        assert_eq!(used.len(), 4);
+        assert!(used.contains(&0));
+        assert!(used.contains(&9));
+        assert!(used.contains(&10));
+        assert!(used.contains(&11));
     }
 }

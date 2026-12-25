@@ -39,6 +39,7 @@ pub struct XrayOptions {
     pub lan_share: bool,
     pub profile_rules: bool,
     pub tun: bool,
+    pub tun_interface: String,
     pub schema: XraySchema,
 }
 
@@ -775,7 +776,7 @@ pub fn create_xray_config(
             "tag": "tun-in",
             "protocol": "tun",
             "settings": {
-                "name": "vpn-cc-tun",
+                "name": options.tun_interface.as_str(),
                 "mtu": 1500,
                 "gateway": ["172.19.0.1/30"],
                 "dns": ["1.1.1.1"],
@@ -855,6 +856,7 @@ mod tests {
             lan_share: false,
             profile_rules: false,
             tun: false,
+            tun_interface: "vpn-cc-tun".to_string(),
             schema: XraySchema::Flat,
         }
     }
