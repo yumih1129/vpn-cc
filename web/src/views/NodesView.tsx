@@ -389,7 +389,7 @@ export function NodesView({
               <colgroup>
                 <col />
                 <col style={{ width: 140 }} />
-                <col style={{ width: 320 }} />
+                <col style={{ width: 280 }} />
                 <col style={{ width: 180 }} />
                 <col style={{ width: 130 }} />
                 <col style={{ width: 130 }} />
