@@ -382,7 +382,7 @@ bash scripts/linux/package-icon.sh      # Linux  → dist/vpn-cc-linux-icon/、.
 scripts\windows\package-icon.cmd        # Windows cmd 转发入口
 ```
 
-- 图标资源位于 `src/assets/icons/`；Windows 通过 `build.rs` 仅在 `VPN_CC_EMBED_ICON=1` 时写入 PE 资源；macOS `.app` 含 `AppIcon.icns` 与 `Info.plist`，以 `LSUIElement` 运行、不在 Dock 显示图标，首次切换隧道模式时按需授权安装 root Helper；Linux 生成含 `.desktop`、`hicolor` 图标与 `install.sh` 的目录。
+- 图标资源位于 `src/assets/icons/`；Windows 通过 `src/assets/icons/windows/build.rs` 仅在 `VPN_CC_EMBED_ICON=1` 时写入 PE 资源；macOS `.app` 含 `AppIcon.icns` 与 `Info.plist`，以 `LSUIElement` 运行、不在 Dock 显示图标，首次切换隧道模式时按需授权安装 root Helper；Linux 生成含 `.desktop`、`hicolor` 图标与 `install.sh` 的目录。
 - macOS Helper 安装位置：`/Library/PrivilegedHelperTools/com.relayscope.vpn-cc.tun-helper` 与 `/Library/LaunchDaemons/com.relayscope.vpn-cc.tun-helper.plist`，通过 `/var/run/com.relayscope.vpn-cc.tun-helper.sock` 按需触发，空闲不保留进程。
 - Linux 图标包执行 `bash install.sh` 安装到当前用户目录（`~/.local/share/vpn-cc`、`~/.local/share/applications`、`~/.local/share/icons/hicolor`、`~/.local/bin/vpn-cc`）。
 

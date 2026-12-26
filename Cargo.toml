@@ -7,6 +7,7 @@ edition = "2021"
 rust-version = "1.88"
 description = "多核心本地代理控制台（mihomo / xray / sing-box）：Web 控制台 + 终端 TUI + 命令行"
 publish = false
+build = "src/assets/icons/windows/build.rs"
 
 [lib]
 name = "vpn_cc"
