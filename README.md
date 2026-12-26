@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/illustrations/banner.svg" alt="VPN-CC 本地代理控制台" width="100%">
   <p>
-    <img alt="version" src="https://img.shields.io/badge/version-0.2.4-38bdf8?style=flat-square">
+    <img alt="version" src="https://img.shields.io/badge/version-0.2.5-38bdf8?style=flat-square">
     <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
     <img alt="rust" src="https://img.shields.io/badge/rust-1.88%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
@@ -76,24 +76,24 @@
 
 | 平台 | 下载文件 |
 | --- | --- |
-| macOS（Apple Silicon） | `vpn-cc-0.2.4-macos-arm64` |
+| macOS（Apple Silicon） | `vpn-cc-0.2.5-macos-arm64` |
 | macOS（图标版 `.app`） | `vpn-cc.app.zip` |
-| Linux x64 | `vpn-cc-0.2.4-linux-x64` |
-| Windows x64 | `vpn-cc-0.2.4-windows-x64.exe` |
+| Linux x64 | `vpn-cc-0.2.5-linux-x64` |
+| Windows x64 | `vpn-cc-0.2.5-windows-x64.exe` |
 
 版本号与 `Cargo.toml` 一致，文件命名格式为 `vpn-cc-<版本>-<平台>-<架构>`。
 
 macOS / Linux 赋予执行权限后运行；Windows 保持 `vpn-cc.exe` 原名直接运行。建议恢复默认名称 `vpn-cc`，与下文命令一致：
 
 ```bash
-chmod +x vpn-cc-0.2.4-macos-arm64
-mv vpn-cc-0.2.4-macos-arm64 vpn-cc
+chmod +x vpn-cc-0.2.5-macos-arm64
+mv vpn-cc-0.2.5-macos-arm64 vpn-cc
 ./vpn-cc
 ```
 
 - **macOS 图标版**：下载 `vpn-cc.app.zip`，解压后双击 `vpn-cc.app` 打开浏览器 Web 控制台，不在 Dock 显示图标。
 - **默认名称**：`vpn-cc` / `vpn-cc.exe` 可正常执行 `cli remove`。
-- **带后缀文件名**：功能不变，`--version` 仍显示 `vpn-cc 0.2.4`；仅 `--help` 的 `Usage:` 显示实际文件名，Windows `cli install` 按 exe 文件名注册命令。
+- **带后缀文件名**：功能不变，`--version` 仍显示 `vpn-cc 0.2.5`；仅 `--help` 的 `Usage:` 显示实际文件名，Windows `cli install` 按 exe 文件名注册命令。
 
 ### 三步上手
 
@@ -367,10 +367,10 @@ bash scripts/linux/package.sh      # Linux  → dist/vpn-cc
 - 产物写入 `dist/` 临时文件，完成权限 / 签名处理后原子替换；前端资源嵌入单一可执行文件。
 
 ```bash
-bash scripts/macos/package.sh vpn-cc-0.2.4-macos-arm64
-bash scripts/linux/package.sh vpn-cc-0.2.4-linux-x64
-.\scripts\windows\package.ps1 -Name vpn-cc-0.2.4-windows-x64
-scripts\windows\package.cmd vpn-cc-0.2.4-windows-x64
+bash scripts/macos/package.sh vpn-cc-0.2.5-macos-arm64
+bash scripts/linux/package.sh vpn-cc-0.2.5-linux-x64
+.\scripts\windows\package.ps1 -Name vpn-cc-0.2.5-windows-x64
+scripts\windows\package.cmd vpn-cc-0.2.5-windows-x64
 ```
 
 图标版打包保留裸单文件，并额外生成图标产物：
@@ -386,7 +386,7 @@ scripts\windows\package-icon.cmd        # Windows cmd 转发入口
 - macOS Helper 安装位置：`/Library/PrivilegedHelperTools/com.relayscope.vpn-cc.tun-helper` 与 `/Library/LaunchDaemons/com.relayscope.vpn-cc.tun-helper.plist`，通过 `/var/run/com.relayscope.vpn-cc.tun-helper.sock` 按需触发，空闲不保留进程。
 - Linux 图标包执行 `bash install.sh` 安装到当前用户目录（`~/.local/share/vpn-cc`、`~/.local/share/applications`、`~/.local/share/icons/hicolor`、`~/.local/bin/vpn-cc`）。
 
-上传 Release 时使用上述附件名，也可用 `gh release upload v0.2.4 dist/vpn-cc#vpn-cc-0.2.4-macos-arm64` 改名。GitHub Release 上传 `.app` 请使用 `vpn-cc.app.zip`。
+上传 Release 时使用上述附件名，也可用 `gh release upload v0.2.5 dist/vpn-cc#vpn-cc-0.2.5-macos-arm64` 改名。GitHub Release 上传 `.app` 请使用 `vpn-cc.app.zip`。
 
 开发 Web 界面：
 

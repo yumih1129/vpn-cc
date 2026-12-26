@@ -1,6 +1,6 @@
 [package]
 name = "vpn-cc"
-version = "0.2.4"
+version = "0.2.5"
 authors = ["Yumih"]
 license = "Apache-2.0"
 edition = "2021"
