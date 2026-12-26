@@ -212,6 +212,7 @@ pub struct WebDto {
     pub port: u16,
     pub url: String,
     pub log_path: String,
+    pub launch_source: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -557,10 +558,13 @@ pub struct ControlService {
     core_versions: Mutex<HashMap<(CoreKind, std::path::PathBuf), Option<String>>>,
     core_generation: AtomicU64,
     last_logs_sig: Mutex<String>,
+    logs_state_lock: Mutex<()>,
     last_config_sig: Mutex<String>,
     node_test_lock: Arc<tokio::sync::Mutex<()>>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
+    row_locks: [Arc<tokio::sync::Mutex<()>>; 4],
     web_port: Option<u16>,
+    web_launch_source: Option<String>,
     job_seq: AtomicU64,
     geo_prepare_started: AtomicBool,
     env_files: Vec<std::path::PathBuf>,
@@ -574,6 +578,7 @@ impl ControlService {
         core: Arc<MihomoCore>,
         store: Arc<Mutex<Store>>,
         web_port: Option<u16>,
+        web_launch_source: Option<String>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
         let env_files = paths::env_file_paths();
@@ -605,10 +610,13 @@ impl ControlService {
             core_versions: Mutex::new(HashMap::new()),
             core_generation: AtomicU64::new(0),
             last_logs_sig: Mutex::new(String::new()),
+            logs_state_lock: Mutex::new(()),
             last_config_sig: Mutex::new(String::new()),
             node_test_lock: Arc::new(tokio::sync::Mutex::new(())),
             action_lock: Arc::new(tokio::sync::Mutex::new(())),
+            row_locks: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
             web_port,
+            web_launch_source,
             job_seq: AtomicU64::new(0),
             geo_prepare_started: AtomicBool::new(false),
             env_files,
@@ -739,6 +747,27 @@ impl ControlService {
             .map_err(|_| AppError::conflict("已有配置或订阅操作正在进行中，请稍后重试"))
     }
 
+    fn row_lock(&self, target: DownloadTarget) -> Arc<tokio::sync::Mutex<()>> {
+        let index = match target {
+            DownloadTarget::Core(CoreKind::Mihomo) => 0,
+            DownloadTarget::Core(CoreKind::Xray) => 1,
+            DownloadTarget::Core(CoreKind::SingBox) => 2,
+            DownloadTarget::Geo => 3,
+        };
+        self.row_locks[index].clone()
+    }
+
+    fn try_row_guard(&self, target: DownloadTarget) -> AppResult<OwnedMutexGuard<()>> {
+        self.row_lock(target)
+            .try_lock_owned()
+            .map_err(|_| {
+                AppError::conflict(format!(
+                    "{} 正在执行其他操作，请稍后重试",
+                    target.label()
+                ))
+            })
+    }
+
     fn emit_runtime_stopped(&self) {
         self.reset_traffic();
         self.send(ServiceEvent::Traffic(self.traffic_snapshot()));
@@ -786,17 +815,32 @@ impl ControlService {
     }
 
     fn current_logs(&self) -> Vec<LogEntry> {
+        let _ = self.core.sync_log_epoch();
         if !self.core.is_running() {
             return Vec::new();
         }
         if self.core.external_running() {
             return self.core.tail_log_file(MAX_LOGS);
         }
-        let mut logs = self.core.logs();
+        let mut logs = self.core.logs_cached();
         if logs.is_empty() {
             logs = self.core.tail_log_file(MAX_LOGS);
         }
         logs
+    }
+
+    pub fn clear_logs(&self) -> AppResult<Value> {
+        let _logs_guard = self
+            .logs_state_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.core.clear_logs()?;
+        let logs = self.current_logs();
+        if let Ok(mut last) = self.last_logs_sig.lock() {
+            *last = logs_signature(&logs);
+        }
+        self.send(ServiceEvent::Logs(logs));
+        Ok(json!({ "ok": true, "message": "运行日志已清理" }))
     }
 
     fn jobs_list(&self) -> Vec<Job> {
@@ -963,6 +1007,7 @@ impl ControlService {
                 let target_path = self.core.core_file_target(kind);
                 let version_key = path.as_ref().map(|path| (kind, path.clone()));
                 let latest = install::latest_version(kind);
+                let has_latest = install::cached_latest_version(kind).is_some();
                 let version = (kind == active_kind && status.running && !status.version.is_empty())
                     .then(|| status.version.clone())
                     .or_else(|| {
@@ -970,9 +1015,10 @@ impl ControlService {
                             .as_ref()
                             .and_then(|key| versions.get(key).cloned().flatten())
                     });
-                let update_available = version
-                    .as_deref()
-                    .is_some_and(|current| install::is_newer_version(&latest, current));
+                let update_available = has_latest
+                    && version
+                        .as_deref()
+                        .is_some_and(|current| install::is_newer_version(&latest, current));
                 let file_status = if self.running_job_for(kind.label()) {
                     AssetStatus::Downloading
                 } else {
@@ -1059,6 +1105,10 @@ impl ControlService {
                 port,
                 url: format!("http://127.0.0.1:{port}/"),
                 log_path: paths::web_log_path().display().to_string(),
+                launch_source: self
+                    .web_launch_source
+                    .clone()
+                    .unwrap_or_else(|| "cli".to_string()),
             }),
             lan,
             platform,
@@ -1224,28 +1274,28 @@ impl ControlService {
                     service.send(ServiceEvent::Config(Box::new(config)));
                 }
 
-                let logs = service.current_logs();
-                let logs_sig = format!(
-                    "{}:{}",
-                    logs.len(),
-                    logs.first()
-                        .map(|entry| format!("{}{}", entry.timestamp, entry.message))
-                        .unwrap_or_default()
-                );
-                let logs_changed = {
-                    let mut last = service
-                        .last_logs_sig
+                {
+                    let _logs_guard = service
+                        .logs_state_lock
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if *last != logs_sig {
-                        *last = logs_sig;
-                        true
-                    } else {
-                        false
+                    let logs = service.current_logs();
+                    let logs_sig = logs_signature(&logs);
+                    let logs_changed = {
+                        let mut last = service
+                            .last_logs_sig
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if *last != logs_sig {
+                            *last = logs_sig;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if logs_changed {
+                        service.send(ServiceEvent::Logs(logs));
                     }
-                };
-                if logs_changed {
-                    service.send(ServiceEvent::Logs(logs));
                 }
 
                 if running && !transitioning {
@@ -1359,9 +1409,11 @@ impl ControlService {
         let runtime = paths::runtime_dir();
         tokio::spawn(async move {
             match geo::ensure_downloaded(&runtime, service.core.clone()).await {
-                Ok(_) => {
-                    if let Some(warning) = service.restart_after_geo().await {
-                        service.announce("warning", &warning);
+                Ok(prepared) => {
+                    if prepared {
+                        if let Some(warning) = service.restart_after_geo().await {
+                            service.announce("warning", &warning);
+                        }
                     }
                     service.geo_prepare_started.store(false, Ordering::SeqCst);
                 }
@@ -1380,6 +1432,10 @@ impl ControlService {
     }
 
     async fn restart_after_geo(&self) -> Option<String> {
+        let status = self.core.status();
+        if !geo_restart_needed(status.proxy_mode, status.state) {
+            return None;
+        }
         let _guard = match self.try_action_guard() {
             Ok(guard) => guard,
             Err(error) => {
@@ -1391,10 +1447,6 @@ impl ControlService {
                 });
             }
         };
-        let status = self.core.status();
-        if !geo_restart_needed(status.proxy_mode, status.state) {
-            return None;
-        }
         match self.core.restart().await {
             Ok(()) => {
                 self.announce("success", "Geo 数据已就绪，核心已重启，规则生效");
@@ -1419,6 +1471,7 @@ impl ControlService {
             }));
         }
         let kind = self.core.core_kind();
+        let _row_guard = self.try_row_guard(DownloadTarget::Core(kind))?;
         if self.running_job_for(kind.label()) {
             return Err(AppError::conflict(
                 "当前核心正在安装或更新，请等待下载任务完成后再启动",
@@ -1462,6 +1515,22 @@ impl ControlService {
 
     pub async fn prepare_web_exit(self: &Arc<Self>) -> AppResult<Value> {
         let _guard = self.action_lock.clone().lock_owned().await;
+        let _mihomo_row = self
+            .row_lock(DownloadTarget::Core(CoreKind::Mihomo))
+            .lock_owned()
+            .await;
+        let _xray_row = self
+            .row_lock(DownloadTarget::Core(CoreKind::Xray))
+            .lock_owned()
+            .await;
+        let _sing_box_row = self
+            .row_lock(DownloadTarget::Core(CoreKind::SingBox))
+            .lock_owned()
+            .await;
+        let _geo_row = self
+            .row_lock(DownloadTarget::Geo)
+            .lock_owned()
+            .await;
         self.reload_store_if_changed();
         self.core.restore_tun_for_exit().await?;
         let core = self.stop_core().await?;
@@ -2440,6 +2509,7 @@ impl ControlService {
             let mut versions: HashMap<(CoreKind, std::path::PathBuf), Option<String>> =
                 HashMap::new();
             let mut errors: Vec<String> = Vec::new();
+            let mut failed_labels: Vec<String> = Vec::new();
             for kind in CoreKind::ALL {
                 let path = self.core_path_for_kind(kind);
                 let version = match path.as_ref() {
@@ -2447,6 +2517,7 @@ impl ControlService {
                         Some(version) => Some(version),
                         None => {
                             errors.push(format!("{} 版本探测失败", kind.display_name()));
+                            failed_labels.push(kind.label().to_string());
                             None
                         }
                     },
@@ -2456,10 +2527,19 @@ impl ControlService {
                     versions.insert((kind, path), version);
                 }
             }
-            (versions, errors)
+            (versions, errors, failed_labels)
         };
-        let ((versions, errors), _) =
-            tokio::join!(local_versions, crate::install::refresh_latest_versions());
+        let ((versions, mut errors, failed_labels), latest_results) = tokio::join!(
+            local_versions,
+            crate::install::refresh_latest_versions_detailed()
+        );
+        let mut failed_latest: Vec<String> = Vec::new();
+        for (kind, result) in &latest_results {
+            if let Err(error) = result {
+                failed_latest.push(kind.label().to_string());
+                errors.push(format!("{} 最新版本探测失败：{error}", kind.display_name()));
+            }
+        }
         if generation == self.core_generation.load(Ordering::SeqCst) {
             let mut guard = self
                 .core_versions
@@ -2469,30 +2549,33 @@ impl ControlService {
         }
         let cores = self.core_infos();
         self.send(ServiceEvent::Cores(cores.clone()));
-        let message = if errors.is_empty() {
-            "本地核心版本检查完成".to_string()
+        let updates: Vec<String> = cores
+            .iter()
+            .filter(|core| core.update_available)
+            .map(|core| format!("{} {}", core.label, core.latest_version))
+            .collect();
+        let message =
+            crate::install::check_updates_message(&updates, &failed_labels, &failed_latest);
+        let level = if !errors.is_empty() {
+            "warning"
+        } else if updates.is_empty() {
+            "info"
         } else {
-            format!("本地核心版本检查部分失败：{}", errors.join("；"))
+            "success"
         };
         let error = if errors.is_empty() {
             serde_json::Value::Null
         } else {
             json!({ "message": message })
         };
-        self.announce(
-            if errors.is_empty() {
-                "success"
-            } else {
-                "warning"
-            },
-            &message,
-        );
+        self.announce(level, &message);
         Ok(json!({
             "ok": errors.is_empty(),
             "error": error,
             "cores": cores,
             "errors": errors,
-            "message": message
+            "message": message,
+            "level": level
         }))
     }
 
@@ -2873,9 +2956,7 @@ impl ControlService {
         ))
     }
 
-    pub async fn restart_download_job(self: &Arc<Self>, target: &str) -> AppResult<Job> {
-        let download_target = DownloadTarget::parse(target)?;
-        let target_code = download_target.target_code();
+    async fn cancel_target_download_job(&self, target_code: &str) -> bool {
         let pending = {
             let mut jobs = self
                 .jobs
@@ -2893,28 +2974,36 @@ impl ControlService {
                     )
                 })
         };
-        if let Some((id, pid, process_start, done)) = pending {
-            if pid != 0 {
-                terminate_download_tree_verified(pid, process_start.as_deref());
-            }
-            let notified = done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let running = self
-                .jobs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .any(|state| state.job.id == id && state.job.status == "running");
-            if running {
-                let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
-            }
+        let Some((id, pid, process_start, done)) = pending else {
+            return false;
+        };
+        if pid != 0 {
+            terminate_download_tree_verified(pid, process_start.as_deref());
         }
+        let notified = done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let running = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|state| state.job.id == id && state.job.status == "running");
+        if running {
+            let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
+        }
+        true
+    }
+
+    pub async fn restart_download_job(self: &Arc<Self>, target: &str) -> AppResult<Job> {
+        let download_target = DownloadTarget::parse(target)?;
+        let target_code = download_target.target_code();
+        self.cancel_target_download_job(&target_code).await;
         let owners = self.cancel_external_marker_owners(download_target);
         for owner in owners.into_iter().flatten() {
             wait_external_owner_exit(&owner).await;
         }
-        let job = self.start_download_job(target, true)?;
+        let job = self.start_download_job(target, true).await?;
         self.announce(
             "info",
             &format!("正在重新下载：{}", download_target.label()),
@@ -3047,6 +3136,16 @@ fn geo_restart_needed(mode: ProxyMode, state: crate::core::CoreState) -> bool {
     mode == ProxyMode::Rule && state == crate::core::CoreState::Running
 }
 
+fn logs_signature(logs: &[LogEntry]) -> String {
+    format!(
+        "{}:{}",
+        logs.len(),
+        logs.first()
+            .map(|entry| format!("{}{}", entry.timestamp, entry.message))
+            .unwrap_or_default()
+    )
+}
+
 fn truncate_text(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         text.to_string()
@@ -3112,9 +3211,94 @@ fn parse_progress_chunk(text: &str) -> (Option<u8>, Option<String>, String) {
 }
 
 impl ControlService {
-    pub fn start_download_job(self: &Arc<Self>, target: &str, force: bool) -> AppResult<Job> {
-        let _guard = self.try_action_guard()?;
+    pub async fn upload_core(
+        &self,
+        raw_target: &str,
+        files: &[install::UploadFile],
+    ) -> AppResult<Value> {
+        let kind = CoreKind::from_label(raw_target)
+            .ok_or_else(|| AppError::bad_request("上传目标仅支持：mihomo / xray / sing-box"))?;
+        self.reload_store_if_changed();
+        let target = DownloadTarget::Core(kind);
+        let _row_guard = self.row_lock(target).lock_owned().await;
+        if self.core.core_kind() == kind {
+            let status = self.core.status();
+            if status.running || status.busy || status.state != CoreState::Stopped {
+                return Err(AppError::conflict(
+                    "当前核心正在使用，请先停止核心后再上传替换",
+                ));
+            }
+        }
+        if self.running_job_for(kind.label()) {
+            self.cancel_target_download_job(&target.target_code()).await;
+        }
+        let outcome = install::import_core_files(kind, files).await?;
+        self.core_generation.fetch_add(1, Ordering::SeqCst);
+        let path = self
+            .core_path_for_kind(kind)
+            .unwrap_or_else(|| install::target_path(kind));
+        if let Ok(mut versions) = self.core_versions.lock() {
+            versions.retain(|(existing_kind, _), _| *existing_kind != kind);
+            versions.insert((kind, path.clone()), Some(outcome.version.clone()));
+        }
+        let message = format!(
+            "{} 上传替换完成（版本 {}），临时文件已清理；启动核心后生效",
+            kind.label(),
+            outcome.version
+        );
+        self.emit_state();
+        self.announce("success", &message);
+        Ok(json!({
+            "ok": true,
+            "target": kind.label(),
+            "message": message,
+            "version": outcome.version,
+            "bytes": outcome.bytes,
+            "sha256": outcome.digest,
+            "path": path.display().to_string(),
+        }))
+    }
+
+    pub async fn upload_geo(&self, files: &[install::UploadFile]) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let target = DownloadTarget::Geo;
+        let _row_guard = self.row_lock(target).lock_owned().await;
+        let status = self.core.status();
+        if status.running || status.busy || status.state != CoreState::Stopped {
+            return Err(AppError::conflict(
+                "Geo 数据正在使用，请先停止核心后再上传替换",
+            ));
+        }
+        if self.running_job_for("geo") {
+            self.cancel_target_download_job(&target.target_code()).await;
+        }
+        let runtime_dir = paths::runtime_dir();
+        let outcome = geo::import_local(&runtime_dir, files).await?;
+        let mut message = outcome.message.clone();
+        if !outcome.installed.is_empty() {
+            message.push_str("；启动核心后生效");
+        }
+        let level = if outcome.installed.is_empty() {
+            "info"
+        } else if outcome.unchanged.is_empty() {
+            "success"
+        } else {
+            "warning"
+        };
+        self.emit_state();
+        self.announce(level, &message);
+        Ok(json!({
+            "ok": true,
+            "message": message,
+            "installed": outcome.installed,
+            "unchanged": outcome.unchanged,
+        }))
+    }
+
+    pub async fn start_download_job(self: &Arc<Self>, target: &str, force: bool) -> AppResult<Job> {
         let download_target = DownloadTarget::parse(target)?;
+        self.reload_store_if_changed();
+        let _row_guard = self.row_lock(download_target).lock_owned().await;
         if let DownloadTarget::Core(kind) = download_target {
             if self.core.core_kind() == kind {
                 let status = self.core.status();

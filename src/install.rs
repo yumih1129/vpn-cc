@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,11 @@ const PROGRESS_WIDTH: usize = 20;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 const SPEED_SAMPLE_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_ASSET_BYTES: usize = 100 * 1024 * 1024;
+const MIN_CORE_BYTES: u64 = 1024 * 1024;
+const MAX_DLL_BYTES: u64 = 16 * 1024 * 1024;
+const UPLOAD_PREFIX_BYTES: usize = 512 * 1024;
+
+static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 const BAR_FILLED: &str = "#";
 #[cfg(windows)]
@@ -181,12 +187,15 @@ fn asset_file_name(
 
 pub const MAX_MIRRORS: usize = 8;
 
-pub fn latest_version(kind: CoreKind) -> String {
+pub fn cached_latest_version(kind: CoreKind) -> Option<String> {
     latest_version_cache()
         .lock()
         .ok()
         .and_then(|cache| cache.get(&kind).cloned())
-        .unwrap_or_else(|| fallback_version(kind).to_string())
+}
+
+pub fn latest_version(kind: CoreKind) -> String {
+    cached_latest_version(kind).unwrap_or_else(|| fallback_version(kind).to_string())
 }
 
 pub fn version_parts(raw: &str) -> Option<(u32, u32, u32)> {
@@ -747,37 +756,74 @@ async fn resolve_install_release(
     Ok((fallback.to_string(), fallback_release, asset_file))
 }
 
-pub async fn refresh_latest_version(kind: CoreKind) -> String {
-    let fallback = fallback_version(kind);
-    let Ok(client) = metadata_client() else {
-        forget_latest_version(kind);
-        return fallback.to_string();
-    };
+pub async fn refresh_latest_version_result(kind: CoreKind) -> Result<String, String> {
+    let client = metadata_client().map_err(|error| error.message)?;
     match fetch_release_json(&client, kind, "releases/latest").await {
         Ok(release) => match release_tag(&release) {
             Some(tag) => {
                 remember_latest_version(kind, &tag);
-                tag
+                Ok(tag)
             }
             None => {
                 forget_latest_version(kind);
-                fallback.to_string()
+                Err("发布信息缺少有效版本号".to_string())
             }
         },
-        Err(_) => {
+        Err(error) => {
             forget_latest_version(kind);
-            fallback.to_string()
+            Err(error.message)
         }
     }
 }
 
-pub async fn refresh_latest_versions() -> Vec<(CoreKind, String)> {
+pub async fn refresh_latest_version(kind: CoreKind) -> String {
+    match refresh_latest_version_result(kind).await {
+        Ok(tag) => tag,
+        Err(_) => fallback_version(kind).to_string(),
+    }
+}
+
+pub async fn refresh_latest_versions_detailed() -> Vec<(CoreKind, Result<String, String>)> {
     futures_util::future::join_all(
         CoreKind::ALL
             .into_iter()
-            .map(|kind| async move { (kind, refresh_latest_version(kind).await) }),
+            .map(|kind| async move { (kind, refresh_latest_version_result(kind).await) }),
     )
     .await
+}
+
+pub async fn refresh_latest_versions() -> Vec<(CoreKind, String)> {
+    refresh_latest_versions_detailed()
+        .await
+        .into_iter()
+        .map(|(kind, result)| {
+            (
+                kind,
+                result.unwrap_or_else(|_| fallback_version(kind).to_string()),
+            )
+        })
+        .collect()
+}
+
+pub fn check_updates_message(
+    updates: &[String],
+    failed_local: &[String],
+    failed_latest: &[String],
+) -> String {
+    let mut failure_parts: Vec<String> = Vec::new();
+    if !failed_local.is_empty() {
+        failure_parts.push(format!("部分核心检查失败：{}", failed_local.join("、")));
+    }
+    if !failed_latest.is_empty() {
+        failure_parts.push(format!("最新版本探测失败：{}", failed_latest.join("、")));
+    }
+    let failure = (!failure_parts.is_empty()).then(|| failure_parts.join("；"));
+    match (updates.is_empty(), failure) {
+        (false, None) => format!("发现新版本：{}", updates.join("、")),
+        (false, Some(failure)) => format!("发现新版本：{}；{failure}", updates.join("、")),
+        (true, Some(failure)) => failure,
+        (true, None) => "未发现可用更新".to_string(),
+    }
 }
 
 fn human_bytes(value: u64) -> String {
@@ -1043,7 +1089,12 @@ fn cleanup_staging(core_dir: &Path) {
                 .and_then(|time| time.elapsed().ok())
                 .is_some_and(|elapsed| elapsed > Duration::from_secs(300));
             if old {
-                let _ = fs::remove_file(entry.path());
+                let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                if is_dir {
+                    let _ = fs::remove_dir_all(entry.path());
+                } else {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -1280,6 +1331,11 @@ pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
 pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
     let target = target_path(kind);
     if !force && asset::core_file(&target).is_ready() && core_runtime_deps_ready(kind, &target) {
+        if load_core_recorded_digest(kind).is_none() {
+            if let Ok((_, digest)) = file_sha256(&target) {
+                let _ = record_core_digest(kind, &target, &digest, None, "existing");
+            }
+        }
         println!(
             "[{}] 已就绪：{}（跳过下载，如需重装请使用 --force）",
             kind.label(),
@@ -1301,6 +1357,9 @@ pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResul
             fs::copy(&legacy, &target)?;
             restrict_file(&target);
             make_executable(&target);
+            if let Ok((_, installed_digest)) = file_sha256(&target) {
+                let _ = record_core_digest(kind, &target, &installed_digest, None, "local");
+            }
             println!("[{}] 已复用本地核心：{}", kind.label(), target.display());
             return Ok(target);
         }
@@ -1397,6 +1456,17 @@ pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResul
             "写入核心文件失败：{}",
             error.message
         )));
+    }
+    if let Ok((_, installed_digest)) = file_sha256(&target) {
+        if let Err(error) =
+            record_core_digest(kind, &target, &installed_digest, Some(hash.as_str()), "download")
+        {
+            eprintln!(
+                "[{}] 记录核心 SHA-256 失败：{}",
+                kind.label(),
+                error.message
+            );
+        }
     }
     println!("[{}] 安装完成：{}", kind.label(), target.display());
     println!("[{}] SHA-256 校验值：{hash}", kind.label());
@@ -1705,6 +1775,729 @@ pub async fn probe_mirrors(prefixes: Vec<String>, include_direct: bool) -> Vec<M
     }
     results.sort_by(|left, right| left.prefix.cmp(&right.prefix));
     results
+}
+
+#[derive(Clone, Debug)]
+pub struct UploadFile {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct CoreImportResult {
+    pub version: String,
+    pub bytes: u64,
+    pub digest: String,
+}
+
+struct StagingDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoreArchiveKind {
+    Zip,
+    Gzip,
+}
+
+pub(crate) fn upload_basename(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+fn read_upload_magic(path: &Path) -> AppResult<[u8; 4]> {
+    let mut magic = [0u8; 4];
+    let mut file = fs::File::open(path)?;
+    let mut filled = 0usize;
+    while filled < magic.len() {
+        let read = file.read(&mut magic[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    Ok(magic)
+}
+
+fn detect_upload_archive(path: &Path) -> AppResult<Option<CoreArchiveKind>> {
+    let magic = read_upload_magic(path)?;
+    let magic = magic.as_slice();
+    if magic.starts_with(&[0x50, 0x4b, 0x03, 0x04]) || magic.starts_with(&[0x50, 0x4b, 0x05, 0x06])
+    {
+        return Ok(Some(CoreArchiveKind::Zip));
+    }
+    if magic.starts_with(&[0x1f, 0x8b]) {
+        return Ok(Some(CoreArchiveKind::Gzip));
+    }
+    Ok(None)
+}
+
+fn looks_like_archive_name(name: &str) -> bool {
+    let lower = upload_basename(name).to_ascii_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar")
+}
+
+fn core_upload_names(kind: CoreKind) -> Vec<String> {
+    let mut names = vec![
+        kind.file_name().to_ascii_lowercase(),
+        kind.label().to_ascii_lowercase(),
+    ];
+    if std::env::consts::OS == "windows" {
+        names.push(format!("{}.exe", kind.label()));
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn read_file_prefix(path: &Path, max: usize) -> AppResult<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut buffer = Vec::new();
+    let mut limited = file.take(max as u64);
+    limited.read_to_end(&mut buffer)?;
+    Ok(buffer)
+}
+
+fn file_sha256(path: &Path) -> AppResult<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total += read as u64;
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok((total, digest))
+}
+
+fn u16_le(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..offset + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn u32_le(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn u32_be(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn validate_pe(head: &[u8], arch: &str) -> Result<(), String> {
+    if head.len() < 64 || !head.starts_with(b"MZ") {
+        return Err("不是有效的 Windows 可执行文件（缺少 MZ 头）".to_string());
+    }
+    let pe_offset = u32_le(head, 0x3c).ok_or_else(|| "Windows 可执行文件头不完整".to_string())? as usize;
+    if head.get(pe_offset..pe_offset + 4) != Some(&b"PE\0\0"[..]) {
+        return Err("不是有效的 Windows PE 可执行文件".to_string());
+    }
+    let machine = u16_le(head, pe_offset + 4)
+        .ok_or_else(|| "Windows 可执行文件机器类型缺失".to_string())?;
+    let expected = match arch {
+        "x86_64" => 0x8664u16,
+        "aarch64" => 0xaa64u16,
+        _ => return Err("当前系统架构不支持导入核心文件".to_string()),
+    };
+    if machine != expected {
+        return Err(format!(
+            "Windows 可执行文件架构与当前系统不匹配（machine=0x{machine:04x}）"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_macho(head: &[u8], arch: &str) -> Result<(), String> {
+    let expected = match arch {
+        "x86_64" => 0x0100_0007u32,
+        "aarch64" => 0x0100_000cu32,
+        _ => return Err("当前系统架构不支持导入核心文件".to_string()),
+    };
+    if head.len() < 8 {
+        return Err("macOS 可执行文件头不完整".to_string());
+    }
+    if head.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        let cpu = u32_le(head, 4).ok_or_else(|| "macOS 可执行文件 CPU 类型缺失".to_string())?;
+        return (cpu == expected)
+            .then_some(())
+            .ok_or_else(|| "macOS 可执行文件架构与当前系统不匹配".to_string());
+    }
+    if head.starts_with(&[0xfe, 0xed, 0xfa, 0xcf]) {
+        let cpu = u32_be(head, 4).ok_or_else(|| "macOS 可执行文件 CPU 类型缺失".to_string())?;
+        return (cpu == expected)
+            .then_some(())
+            .ok_or_else(|| "macOS 可执行文件架构与当前系统不匹配".to_string());
+    }
+    let fat_entry_size = if head.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
+        20usize
+    } else if head.starts_with(&[0xca, 0xfe, 0xba, 0xbf]) {
+        32usize
+    } else {
+        return Err("不是有效的 macOS 可执行文件".to_string());
+    };
+    let count = u32_be(head, 4).ok_or_else(|| "macOS 通用二进制头不完整".to_string())? as usize;
+    if count == 0 || count > 64 {
+        return Err("macOS 通用二进制架构数量异常".to_string());
+    }
+    for index in 0..count {
+        let offset = 8 + index * fat_entry_size;
+        let cpu = u32_be(head, offset).ok_or_else(|| "macOS 通用二进制架构信息不完整".to_string())?;
+        if cpu == expected {
+            return Ok(());
+        }
+    }
+    Err("macOS 可执行文件架构与当前系统不匹配".to_string())
+}
+
+fn validate_elf(head: &[u8], arch: &str) -> Result<(), String> {
+    if head.len() < 20 || !head.starts_with(b"\x7fELF") {
+        return Err("不是有效的 Linux ELF 可执行文件".to_string());
+    }
+    if head.get(4) != Some(&2u8) {
+        return Err("仅支持 64 位 Linux 可执行文件".to_string());
+    }
+    let machine = u16_le(head, 18).ok_or_else(|| "Linux ELF 架构信息缺失".to_string())?;
+    let expected = match arch {
+        "x86_64" => 0x003eu16,
+        "aarch64" => 0x00b7u16,
+        _ => return Err("当前系统架构不支持导入核心文件".to_string()),
+    };
+    if machine != expected {
+        return Err(format!(
+            "Linux ELF 可执行文件架构与当前系统不匹配（machine=0x{machine:04x}）"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_executable_format(path: &Path) -> AppResult<()> {
+    let head = read_file_prefix(path, UPLOAD_PREFIX_BYTES)?;
+    let arch = std::env::consts::ARCH;
+    let result = match std::env::consts::OS {
+        "windows" => validate_pe(&head, arch),
+        "macos" => validate_macho(&head, arch),
+        "linux" => validate_elf(&head, arch),
+        _ => Err("当前平台不支持自动校验核心文件".to_string()),
+    };
+    result.map_err(|message| AppError::unprocessable(format!("核心校验失败：{message}")))
+}
+
+#[derive(Serialize, Deserialize)]
+struct CoreDigestRecord {
+    sha256: String,
+    #[serde(default)]
+    archive_sha256: Option<String>,
+    path: String,
+    source: String,
+    updated_at: String,
+}
+
+fn core_digest_record_path(kind: CoreKind) -> PathBuf {
+    paths::runtime_dir().join(format!("core-{}.sha256.json", kind.label()))
+}
+
+fn record_core_digest(
+    kind: CoreKind,
+    path: &Path,
+    digest: &str,
+    archive_digest: Option<&str>,
+    source: &str,
+) -> AppResult<()> {
+    let record = CoreDigestRecord {
+        sha256: digest.to_ascii_lowercase(),
+        archive_sha256: archive_digest.map(|value| value.to_ascii_lowercase()),
+        path: path.display().to_string(),
+        source: source.to_string(),
+        updated_at: crate::store::now_iso(),
+    };
+    crate::store::atomic_write_json(&core_digest_record_path(kind), &record)
+}
+
+fn load_core_record(kind: CoreKind) -> Option<CoreDigestRecord> {
+    let raw = fs::read_to_string(core_digest_record_path(kind)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn valid_sha256(value: &str) -> Option<String> {
+    let digest = value.trim().to_ascii_lowercase();
+    (digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit())).then_some(digest)
+}
+
+fn load_core_recorded_digest(kind: CoreKind) -> Option<String> {
+    let record = load_core_record(kind)?;
+    valid_sha256(&record.sha256)
+}
+
+fn core_record_matches_installed(kind: CoreKind, target: &Path) -> bool {
+    let Some(record) = load_core_record(kind) else {
+        return false;
+    };
+    let Some(recorded) = valid_sha256(&record.sha256) else {
+        return false;
+    };
+    target.is_file()
+        && file_sha256(target)
+            .ok()
+            .is_some_and(|(_, digest)| digest.eq_ignore_ascii_case(&recorded))
+}
+
+async fn probe_latest_core_archive_digest(kind: CoreKind) -> Option<String> {
+    let platform = platform_name().ok()?;
+    let arch = arch_name().ok()?;
+    let client = metadata_client().ok()?;
+    let url = format!("{RELEASE_API}/{}/releases/latest", release_repo(kind));
+    let release = match tokio::time::timeout(
+        Duration::from_secs(10),
+        fetch_release_at(&client, &url),
+    )
+    .await
+    {
+        Ok(Ok(value)) => value,
+        _ => return None,
+    };
+    let tag = release_tag(&release)?;
+    let asset_file = asset_file_name(kind, platform, arch, &tag).ok()?;
+    let asset = release
+        .get("assets")?
+        .as_array()?
+        .iter()
+        .find(|asset| {
+            asset.get("name").and_then(|name| name.as_str()) == Some(asset_file.as_str())
+        })?;
+    let raw = asset.get("digest")?.as_str()?;
+    let digest = raw
+        .strip_prefix("sha256:")
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    (digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit())).then_some(digest)
+}
+
+fn clear_staged_core(staging_bin: &Path, staging_dll: &Path) {
+    let _ = fs::remove_file(staging_bin);
+    let _ = fs::remove_file(staging_dll);
+}
+
+fn extract_core_archive_candidate(
+    kind: CoreKind,
+    archive_kind: CoreArchiveKind,
+    bytes: &[u8],
+    staging_bin: &Path,
+    staging_dll: &Path,
+) -> AppResult<bool> {
+    match archive_kind {
+        CoreArchiveKind::Zip => {
+            extract_zip_binary(bytes, staging_bin, Some(kind.file_name()), kind.label())
+                .map_err(|error| {
+                    AppError::unprocessable(format!("核心校验失败：{}", error.message))
+                })?;
+            if std::env::consts::OS == "windows" && kind == CoreKind::Xray {
+                match extract_zip_named(bytes, staging_dll, XRAY_WINTUN_DLL, XRAY_WINTUN_DLL) {
+                    Ok(()) => return Ok(true),
+                    Err(_) => {
+                        let _ = fs::remove_file(staging_dll);
+                    }
+                }
+            }
+            Ok(false)
+        }
+        CoreArchiveKind::Gzip => {
+            if kind == CoreKind::SingBox {
+                if extract_tar_gz_binary(bytes, staging_bin, kind.file_name(), kind.label())
+                    .is_err()
+                {
+                    let _ = fs::remove_file(staging_bin);
+                    extract_gzip(bytes, staging_bin).map_err(|error| {
+                        AppError::unprocessable(format!("核心校验失败：{}", error.message))
+                    })?;
+                }
+            } else {
+                extract_gzip(bytes, staging_bin).map_err(|error| {
+                    AppError::unprocessable(format!("核心校验失败：{}", error.message))
+                })?;
+            }
+            Ok(false)
+        }
+    }
+}
+
+async fn validate_staged_core(
+    kind: CoreKind,
+    staging_bin: &Path,
+    staging_dll: &Path,
+    windows_xray: bool,
+    dll_staged: bool,
+    existing_dll_ready: bool,
+) -> AppResult<(String, u64, String)> {
+    if !staging_bin.is_file() {
+        return Err(AppError::unprocessable(
+            "核心校验失败：未找到对应的核心可执行文件",
+        ));
+    }
+    let bin_size = fs::metadata(staging_bin)?.len();
+    if bin_size < MIN_CORE_BYTES || bin_size > MAX_ASSET_BYTES as u64 {
+        return Err(AppError::unprocessable(format!(
+            "核心校验失败：核心文件大小异常（{bin_size} 字节，需在 1 MB – 100 MB 之间）"
+        )));
+    }
+    validate_executable_format(staging_bin)?;
+    restrict_file(staging_bin);
+    make_executable(staging_bin);
+    let version = crate::core::probe_version(kind, staging_bin)
+        .await
+        .ok_or_else(|| {
+            AppError::unprocessable(format!(
+                "核心校验失败：{} 无法在当前平台运行或版本识别失败，请确认平台/架构匹配",
+                kind.label()
+            ))
+        })?;
+    let (bytes, digest) = file_sha256(staging_bin)?;
+    if windows_xray {
+        if dll_staged {
+            let dll_size = fs::metadata(staging_dll)?.len();
+            if dll_size == 0 || dll_size > MAX_DLL_BYTES {
+                return Err(AppError::unprocessable(
+                    "核心校验失败：wintun.dll 大小异常",
+                ));
+            }
+            validate_executable_format(staging_dll)?;
+            restrict_file(staging_dll);
+        } else if !existing_dll_ready {
+            return Err(AppError::unprocessable(
+                "核心校验失败：Windows 版 xray 还需要 wintun.dll，请一并上传或使用官方压缩包",
+            ));
+        }
+    }
+    Ok((version, bytes, digest))
+}
+
+pub async fn import_core_files(kind: CoreKind, files: &[UploadFile]) -> AppResult<CoreImportResult> {
+    let _lock = acquire_core_install_lock(kind).map_err(|error| {
+        if error.code == 409 {
+            AppError::conflict("核心正在安装或更新，请等待下载任务完成后再上传替换")
+        } else {
+            error
+        }
+    })?;
+    import_core_files_locked(kind, files).await
+}
+
+async fn import_core_files_locked(
+    kind: CoreKind,
+    files: &[UploadFile],
+) -> AppResult<CoreImportResult> {
+    if files.is_empty() {
+        return Err(AppError::bad_request("请选择要上传的核心文件或压缩包"));
+    }
+    let core_dir = paths::core_dir();
+    fs::create_dir_all(&core_dir)?;
+    restrict_dir(&core_dir);
+    cleanup_staging(&core_dir);
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = core_dir.join(format!(
+        ".{}.{}.{seq}.upload.tmp",
+        kind.label(),
+        std::process::id()
+    ));
+    fs::create_dir(&staging_dir)?;
+    restrict_dir(&staging_dir);
+    let _guard = StagingDirGuard {
+        path: staging_dir.clone(),
+    };
+    let target = target_path(kind);
+    let staging_bin = staging_dir.join(kind.file_name());
+    let staging_dll = staging_dir.join(XRAY_WINTUN_DLL);
+    let windows_xray = std::env::consts::OS == "windows" && kind == CoreKind::Xray;
+    let existing_dll_ready = xray_wintun_path(&target).is_file();
+
+    let existing_record = load_core_record(kind);
+    let existing_archive_digest = existing_record
+        .as_ref()
+        .and_then(|record| record.archive_sha256.as_deref())
+        .and_then(valid_sha256);
+    let expected_names = core_upload_names(kind);
+    let dll_upload = if windows_xray {
+        files.iter().find(|file| {
+            upload_basename(&file.name).eq_ignore_ascii_case(XRAY_WINTUN_DLL)
+        })
+    } else {
+        None
+    };
+    let mut raw_candidates: Vec<&UploadFile> = Vec::new();
+    let mut archive_candidates: Vec<(&UploadFile, CoreArchiveKind)> = Vec::new();
+    let mut invalid_archive_name: Option<&str> = None;
+    for file in files {
+        if dll_upload.is_some_and(|dll| dll.path == file.path) {
+            continue;
+        }
+        if let Some(archive_kind) = detect_upload_archive(&file.path)? {
+            archive_candidates.push((file, archive_kind));
+        } else if looks_like_archive_name(&file.name) {
+            if invalid_archive_name.is_none() {
+                invalid_archive_name = Some(file.name.as_str());
+            }
+        } else {
+            raw_candidates.push(file);
+        }
+    }
+    raw_candidates.sort_by_key(|file| {
+        let base = upload_basename(&file.name).to_ascii_lowercase();
+        usize::from(!expected_names.iter().any(|name| name == &base))
+    });
+
+    let mut chosen_version: Option<String> = None;
+    let mut chosen_bytes = 0u64;
+    let mut chosen_digest = String::new();
+    let mut chosen_archive_digest: Option<String> = None;
+    let mut chosen_dll_staged = false;
+    let mut last_error: Option<AppError> = None;
+    let mut github_mismatch_error: Option<AppError> = None;
+
+    for raw in &raw_candidates {
+        clear_staged_core(&staging_bin, &staging_dll);
+        fs::copy(&raw.path, &staging_bin)?;
+        let mut dll_staged = false;
+        if let Some(dll) = dll_upload {
+            fs::copy(&dll.path, &staging_dll)?;
+            dll_staged = true;
+        }
+        match validate_staged_core(
+            kind,
+            &staging_bin,
+            &staging_dll,
+            windows_xray,
+            dll_staged,
+            existing_dll_ready,
+        )
+        .await
+        {
+            Ok((version, bytes, digest)) => {
+                chosen_version = Some(version);
+                chosen_bytes = bytes;
+                chosen_digest = digest;
+                chosen_dll_staged = dll_staged;
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    if chosen_version.is_none() && !archive_candidates.is_empty() {
+        let latest_archive_digest = probe_latest_core_archive_digest(kind).await;
+        for (archive_file, archive_kind) in &archive_candidates {
+            clear_staged_core(&staging_bin, &staging_dll);
+            let archive_size = fs::metadata(&archive_file.path)?.len();
+            if archive_size == 0 || archive_size > MAX_ASSET_BYTES as u64 {
+                last_error = Some(AppError::unprocessable(
+                    "核心校验失败：压缩包大小异常（需在 100 MB 以内）",
+                ));
+                continue;
+            }
+            let bytes = fs::read(&archive_file.path)?;
+            let archive_digest = hex_digest(&bytes);
+            let mut dll_staged = match extract_core_archive_candidate(
+                kind,
+                *archive_kind,
+                &bytes,
+                &staging_bin,
+                &staging_dll,
+            ) {
+                Ok(value) => value,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            if windows_xray && !dll_staged {
+                if let Some(dll) = dll_upload {
+                    fs::copy(&dll.path, &staging_dll)?;
+                    dll_staged = true;
+                }
+            }
+            match validate_staged_core(
+                kind,
+                &staging_bin,
+                &staging_dll,
+                windows_xray,
+                dll_staged,
+                existing_dll_ready,
+            )
+            .await
+            {
+                Ok((version, bytes, digest)) => {
+                    if let Some(latest) = latest_archive_digest.as_ref() {
+                        if !archive_digest.eq_ignore_ascii_case(latest) {
+                            let existing_is_latest = existing_archive_digest
+                                .as_deref()
+                                .is_some_and(|current| current.eq_ignore_ascii_case(latest))
+                                && core_record_matches_installed(kind, &target);
+                            let message = if existing_is_latest {
+                                format!(
+                                    "核心校验失败：上传压缩包 SHA-256 与 GitHub 最新不一致，且当前 {} 已是 GitHub 最新版本，未替换",
+                                    kind.label()
+                                )
+                            } else {
+                                "核心校验失败：上传压缩包 SHA-256 与 GitHub 最新不一致，未替换"
+                                    .to_string()
+                            };
+                            let error = AppError::unprocessable(message);
+                            github_mismatch_error = Some(error.clone());
+                            last_error = Some(error);
+                            continue;
+                        }
+                    }
+                    chosen_version = Some(version);
+                    chosen_bytes = bytes;
+                    chosen_digest = digest;
+                    chosen_archive_digest = Some(archive_digest);
+                    chosen_dll_staged = dll_staged;
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+    }
+
+    let Some(version) = chosen_version else {
+        if let Some(error) = github_mismatch_error {
+            return Err(error);
+        }
+        if let Some(error) = last_error {
+            return Err(error);
+        }
+        if let Some(name) = invalid_archive_name {
+            return Err(AppError::unprocessable(format!(
+                "核心校验失败：{name} 不是有效的压缩包文件"
+            )));
+        }
+        return Err(AppError::unprocessable(format!(
+            "核心校验失败：未找到可在当前平台通过校验的 {} 核心文件或压缩包",
+            kind.label()
+        )));
+    };
+    let bytes = chosen_bytes;
+    let digest = chosen_digest;
+    let mut chosen_archive_digest = chosen_archive_digest;
+    let dll_staged = chosen_dll_staged;
+
+    if chosen_archive_digest.is_none() {
+        if let Some(record) = existing_record.as_ref() {
+            let recorded_binary = valid_sha256(&record.sha256);
+            let recorded_archive = record
+                .archive_sha256
+                .as_deref()
+                .and_then(valid_sha256);
+            match (recorded_binary, recorded_archive) {
+                (Some(recorded_binary), Some(recorded_archive)) => {
+                    let upload_matches_record = digest.eq_ignore_ascii_case(&recorded_binary);
+                    if let Some(latest) = probe_latest_core_archive_digest(kind).await {
+                        let recorded_is_latest = recorded_archive.eq_ignore_ascii_case(&latest);
+                        if recorded_is_latest {
+                            if !upload_matches_record {
+                                let installed_is_latest =
+                                    core_record_matches_installed(kind, &target);
+                                let message = if installed_is_latest {
+                                    format!(
+                                        "核心校验失败：上传核心文件 SHA-256 与历史下载记录（GitHub 最新版本）不一致，且当前 {} 已是 GitHub 最新版本，未替换",
+                                        kind.label()
+                                    )
+                                } else {
+                                    format!(
+                                        "核心校验失败：上传核心文件 SHA-256 与历史下载记录（GitHub 最新版本）不一致，未替换"
+                                    )
+                                };
+                                return Err(AppError::unprocessable(message));
+                            }
+                            chosen_archive_digest = Some(latest);
+                        } else if upload_matches_record {
+                            return Err(AppError::unprocessable(format!(
+                                "核心校验失败：上传核心文件与历史下载记录一致，但该记录不是 GitHub 最新版本，未替换"
+                            )));
+                        }
+                    } else if upload_matches_record {
+                        chosen_archive_digest = Some(recorded_archive);
+                    }
+                }
+                (Some(recorded_binary), None) => {
+                    if digest.eq_ignore_ascii_case(&recorded_binary) {
+                        chosen_archive_digest = record
+                            .archive_sha256
+                            .as_deref()
+                            .and_then(valid_sha256);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let dll_target = xray_wintun_path(&target);
+    let mut dll_backup: Option<PathBuf> = None;
+    let mut dll_installed = false;
+    if dll_staged {
+        if dll_target.is_file() {
+            let backup = staging_dir.join("wintun.old.bak");
+            fs::rename(&dll_target, &backup)?;
+            dll_backup = Some(backup);
+        }
+        if let Err(error) = crate::store::replace_file(&staging_dll, &dll_target) {
+            if let Some(backup) = dll_backup.take() {
+                let _ = fs::rename(backup, &dll_target);
+            }
+            return Err(error);
+        }
+        dll_installed = true;
+    }
+    if let Err(error) = crate::store::replace_file(&staging_bin, &target) {
+        if dll_installed {
+            let _ = fs::remove_file(&dll_target);
+        }
+        if let Some(backup) = dll_backup.take() {
+            let _ = fs::rename(backup, &dll_target);
+        }
+        return Err(error);
+    }
+    if let Some(backup) = dll_backup.take() {
+        let _ = fs::remove_file(backup);
+    }
+    let _ = fs::remove_dir_all(&staging_dir);
+    if let Err(error) = record_core_digest(
+        kind,
+        &target,
+        &digest,
+        chosen_archive_digest.as_deref(),
+        "upload",
+    ) {
+        eprintln!(
+            "[{}] 记录核心 SHA-256 失败：{}",
+            kind.label(),
+            error.message
+        );
+    }
+    Ok(CoreImportResult {
+        version,
+        bytes,
+        digest,
+    })
 }
 
 #[cfg(test)]

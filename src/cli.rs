@@ -70,6 +70,9 @@ pub enum Command {
         /// Web 控制台监听端口
         #[arg(long)]
         web_port: Option<u16>,
+        /// Web 启动来源：icon / cli
+        #[arg(long, hide = true)]
+        launch_source: Option<String>,
     },
     /// 停止核心并还原系统代理
     Stop,
@@ -78,8 +81,11 @@ pub enum Command {
     /// 查看活动连接
     #[command(visible_alias = "conn")]
     Connections,
-    /// 查看运行日志
-    Logs,
+    /// 查看或清理运行日志
+    Logs {
+        #[command(subcommand)]
+        cmd: Option<LogsCommand>,
+    },
     /// 配置管理
     Config {
         #[command(subcommand)]
@@ -135,6 +141,12 @@ pub enum WebCommand {
     Status,
     /// 停止 Web 后台服务
     Stop,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum LogsCommand {
+    /// 清理当前运行日志内容
+    Clear,
 }
 
 #[derive(Subcommand, Debug)]
@@ -1036,7 +1048,7 @@ fn command_web_port(command: &Option<Command>) -> Option<u16> {
             web_port,
             ..
         })
-        | Some(Command::ServeWeb { web_port }) => {
+        | Some(Command::ServeWeb { web_port, .. }) => {
             Some(web_port.unwrap_or_else(paths::default_web_port))
         }
         None => Some(paths::default_web_port()),
@@ -1074,6 +1086,7 @@ async fn start_web_command(
     core_path: &Option<PathBuf>,
     data_dir: &Option<PathBuf>,
     json: bool,
+    launch_source: &str,
 ) -> AppResult<()> {
     if let Some(info) = crate::web::launch::live_info() {
         if web_port.is_some_and(|requested| requested != info.port) {
@@ -1103,7 +1116,8 @@ async fn start_web_command(
         base_args.push(absolute_child_path(dir).display().to_string());
     }
     let log_path = paths::web_log_path();
-    let outcome = crate::web::launch::launch(port, &base_args, &log_path).await?;
+    let outcome =
+        crate::web::launch::launch(port, &base_args, &log_path, launch_source).await?;
     let opened = if no_open {
         false
     } else {
@@ -1526,6 +1540,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
     }
     let json = cli.json;
     let command_web_port = command_web_port(&cli.command);
+    let launch_source = if cli.command.is_none() { "icon" } else { "cli" };
 
     let default_command = Command::Web {
         cmd: None,
@@ -1548,15 +1563,25 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     &cli.core_path,
                     &cli.data_dir,
                     json,
+                    launch_source,
                 )
                 .await
             }
         },
-        Command::ServeWeb { web_port } => {
+        Command::ServeWeb {
+            web_port,
+            launch_source,
+        } => {
             let port = web_port.unwrap_or_else(paths::default_web_port);
             validate_web_port(&store, port)?;
             core.set_host_mode(crate::core::HOST_MODE_WEB);
-            crate::web::run_web_server(core, store, port).await
+            crate::web::run_web_server(
+                core,
+                store,
+                port,
+                launch_source.unwrap_or_else(|| "cli".to_string()),
+            )
+            .await
         }
         Command::Tui => ui::run_tui(core, store).await,
         Command::Start { daemon: background } => {
@@ -1863,33 +1888,45 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             }
             Ok(())
         }
-        Command::Logs => {
-            let mut logs = core.logs();
-            if logs.is_empty() {
-                logs = core.tail_log_file(200);
+        Command::Logs { cmd } => match cmd {
+            Some(LogsCommand::Clear) => {
+                core.clear_logs()?;
+                let message = "运行日志已清理";
+                if json {
+                    print_json(&json!({ "ok": true, "message": message }));
+                } else {
+                    println!("{message}");
+                }
+                Ok(())
             }
-            if json {
-                print_json(&json!({
-                    "logs": logs
-                        .iter()
-                        .map(|entry| json!({
-                            "timestamp": entry.timestamp,
-                            "level": entry.level,
-                            "message": entry.message,
-                        }))
-                        .collect::<Vec<_>>(),
-                }));
-                return Ok(());
+            None => {
+                let mut logs = core.logs();
+                if logs.is_empty() {
+                    logs = core.tail_log_file(200);
+                }
+                if json {
+                    print_json(&json!({
+                        "logs": logs
+                            .iter()
+                            .map(|entry| json!({
+                                "timestamp": entry.timestamp,
+                                "level": entry.level,
+                                "message": entry.message,
+                            }))
+                            .collect::<Vec<_>>(),
+                    }));
+                    return Ok(());
+                }
+                if logs.is_empty() {
+                    println!("暂无日志（启动核心后将在运行目录生成 core.log）");
+                    return Ok(());
+                }
+                for entry in logs {
+                    println!("{} [{}] {}", entry.timestamp, entry.level, entry.message);
+                }
+                Ok(())
             }
-            if logs.is_empty() {
-                println!("暂无日志（启动核心后将在运行目录生成 core.log）");
-                return Ok(());
-            }
-            for entry in logs {
-                println!("{} [{}] {}", entry.timestamp, entry.level, entry.message);
-            }
-            Ok(())
-        }
+        },
         Command::Config { cmd } => match cmd {
             ConfigCommand::Show => {
                 if json {

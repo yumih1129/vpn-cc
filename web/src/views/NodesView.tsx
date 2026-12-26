@@ -129,6 +129,8 @@ export function NodesView({
   }, [data.nodes, search, protocol, statusFilter, sort])
 
   const activeNode = activeIndex === null ? undefined : filtered[activeIndex]
+  const hasTestResult = data.nodes.some((node) => node.alive !== null)
+  const aliveCount = data.nodes.filter((node) => node.alive === true).length
   const coreActionDisabled =
     coreBusy !== null ||
     data.status.core.busy ||
@@ -404,7 +406,7 @@ export function NodesView({
                   <TableHead className="text-center">操作</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className="[&_tr:last-child]:border-b!">
+              <TableBody className={filtered.length > 0 ? '[&_tr:last-child]:border-b' : undefined}>
                 {filtered.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={7} className="h-[320px] p-0">
@@ -442,7 +444,7 @@ export function NodesView({
                         <TableCell className="text-center">
                           <Badge variant="secondary">{node.type}</Badge>
                         </TableCell>
-                        <TableCell className="truncate text-center font-mono text-xs">
+                        <TableCell className="truncate text-center font-mono">
                           {node.server}:{node.port}
                         </TableCell>
                         <TableCell className="text-center">
@@ -451,7 +453,7 @@ export function NodesView({
                             {node.tls && <Badge variant="outline">TLS</Badge>}
                           </div>
                         </TableCell>
-                        <TableCell className={`text-center font-mono text-xs ${delayClass(node.delay, node.alive)}`}>
+                        <TableCell className={`text-center font-mono ${delayClass(node.delay, node.alive)}`}>
                           {formatDelay(node.delay, node.alive)}
                         </TableCell>
                         <TableCell className="text-center">
@@ -521,8 +523,11 @@ export function NodesView({
               </TableBody>
             </Table>
           </div>
-          <div className="mt-3 shrink-0 text-xs text-muted-foreground">
-            显示 {filtered.length} / {data.nodes.length} 个节点
+          <div className="mt-3 flex shrink-0 items-center justify-between gap-3 text-xs text-muted-foreground">
+            <span>
+              显示 {filtered.length} / {data.nodes.length} 个节点
+            </span>
+            {hasTestResult && <span>可用 {aliveCount} 个</span>}
           </div>
         </CardContent>
       </Card>

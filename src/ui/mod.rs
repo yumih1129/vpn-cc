@@ -947,6 +947,15 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                     }
                 }
                 _ = fast_ticker.tick() => {
+                    let log_epoch = core.sync_log_epoch();
+                    if log_epoch != app.log_epoch {
+                        app.log_epoch = log_epoch;
+                        app.logs.clear();
+                        if core.external_running() {
+                            app.logs = core.tail_log_file(200).into_iter().collect();
+                        }
+                        dirty = true;
+                    }
                     if app.sync_external_status(core.status()) {
                         dirty = true;
                         nodes_refresh_pending = true;

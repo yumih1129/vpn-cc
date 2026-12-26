@@ -597,7 +597,7 @@ fn renders_normalized_action_hints() {
     );
     let mut app = App::new(core, store);
     let hints = [
-        (View::Overview, "r 刷新 s 启动/停止核心"),
+        (View::Overview, "r 刷新 s 启动/停止核心 c 清理日志"),
         (
             View::Nodes,
             "↑↓ 选择 / 搜索 Enter 切换出口 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速",
@@ -645,6 +645,7 @@ fn aligns_log_messages_after_chain_tags() {
         level: "info".to_string(),
         message: msg.to_string(),
         chain: chain.map(|c| c.to_string()),
+        epoch: 0,
     };
     app.logs.push_back(mk(Some("PROXY"), "TCP] proxy-line"));
     app.logs.push_back(mk(Some("DIRECT"), "TCP] direct-line"));
@@ -2731,7 +2732,11 @@ fn cdn_and_core_list_panels_and_keys() {
             mirror_probe: None,
             install_done: None,
             install_failed: None,
-            update_versions: Some(vec![(vpn_cc::app::InstallTarget::Geo, None)]),
+            update_versions: Some(vpn_cc::app::UpdateCheckOutcome {
+                versions: vec![(vpn_cc::app::InstallTarget::Geo, None)],
+                failed_local: Vec::new(),
+                failed_latest: Vec::new(),
+            }),
             rules_saved: false,
         });
         assert_eq!(

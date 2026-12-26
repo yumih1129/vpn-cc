@@ -220,7 +220,7 @@ export function ConnectionsView({
                   <TableHead className="text-center">开始时间</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className="[&_tr:last-child]:border-b!">
+              <TableBody className={rows.length > 0 ? '[&_tr:last-child]:border-b' : undefined}>
                 {rows.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={7} className="h-[320px] p-0">
@@ -249,10 +249,10 @@ export function ConnectionsView({
                       ref={index === activeIndex ? activeRowRef : undefined}
                       className={cn(index === activeIndex && 'bg-muted/60')}
                     >
-                      <TableCell className="truncate font-mono text-xs">
+                      <TableCell className="truncate font-mono">
                         {row.host}:{row.port}
                       </TableCell>
-                      <TableCell className="truncate text-center text-xs">
+                      <TableCell className="truncate text-center">
                         {row.process}
                       </TableCell>
                       <TableCell className="text-center">
@@ -261,7 +261,7 @@ export function ConnectionsView({
                       <TableCell className="text-center">
                         <div className="flex flex-wrap items-center justify-center gap-1">
                           {row.chains.length === 0 ? (
-                            <span className="text-xs text-muted-foreground">—</span>
+                            <span className="text-muted-foreground">—</span>
                           ) : (
                             row.chains.map((chain, index) => (
                               <span key={`${row.id}-${index}`} className="flex items-center gap-1">
@@ -272,13 +272,13 @@ export function ConnectionsView({
                           )}
                         </div>
                       </TableCell>
-                      <TableCell className="text-center font-mono text-xs">
+                      <TableCell className="text-center font-mono">
                         {connections.bytesKnown ? formatBytes(row.download) : '—'}
                       </TableCell>
-                      <TableCell className="text-center font-mono text-xs">
+                      <TableCell className="text-center font-mono">
                         {connections.bytesKnown ? formatBytes(row.upload) : '—'}
                       </TableCell>
-                      <TableCell className="whitespace-nowrap text-center text-xs text-muted-foreground">
+                      <TableCell className="whitespace-nowrap text-center text-muted-foreground">
                         {formatClock(row.start)}
                       </TableCell>
                     </TableRow>

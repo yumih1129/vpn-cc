@@ -3,12 +3,14 @@ pub mod launch;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Request, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -20,10 +22,12 @@ use futures_util::stream::{self, Stream};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 
 use crate::core::MihomoCore;
 use crate::error::{AppError, AppResult};
+use crate::install::UploadFile;
 use crate::paths;
 use crate::service::{ConfigPatch, ControlService, ServiceEvent};
 use crate::store::Store;
@@ -31,10 +35,144 @@ use crate::store::Store;
 use launch::{WebInfo, WebLock};
 
 const INDEX: &str = "index.html";
+const UPLOAD_BODY_LIMIT: usize = 320 * 1024 * 1024;
+const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_UPLOAD_FILES: usize = 16;
+const STALE_UPLOAD_AGE: Duration = Duration::from_secs(60 * 60);
+static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(RustEmbed)]
 #[folder = "web/dist/"]
 struct WebAssets;
+
+struct UploadTempDir {
+    path: PathBuf,
+}
+
+impl UploadTempDir {
+    fn create() -> AppResult<Self> {
+        let root = paths::runtime_dir();
+        std::fs::create_dir_all(&root)?;
+        cleanup_stale_upload_dirs(&root);
+        let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let path = root.join(format!(
+            ".vpn-cc-upload-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path)?;
+        let _ = crate::config::mihomo::restrict_dir(&path);
+        Ok(Self { path })
+    }
+}
+
+impl Drop for UploadTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn cleanup_stale_upload_dirs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(".vpn-cc-upload-") {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > STALE_UPLOAD_AGE);
+        if old {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn sanitize_upload_name(raw: &str) -> AppResult<String> {
+    let base = raw
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.contains('\0')
+        || base.chars().count() > 240
+    {
+        return Err(AppError::bad_request("上传文件名无效"));
+    }
+    Ok(base.to_string())
+}
+
+fn map_multipart_error(error: axum::extract::multipart::MultipartError) -> AppError {
+    let status = error.status();
+    let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+        "上传内容超过大小上限".to_string()
+    } else {
+        format!("上传请求解析失败：{}", error.body_text())
+    };
+    AppError::new(message, status.as_u16())
+}
+
+async fn receive_upload_files(
+    mut multipart: Multipart,
+    temp: &UploadTempDir,
+) -> AppResult<Vec<UploadFile>> {
+    let mut files: Vec<UploadFile> = Vec::new();
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(map_multipart_error)?
+    {
+        let Some(raw_name) = field.file_name().map(str::to_string) else {
+            continue;
+        };
+        let name = sanitize_upload_name(&raw_name)?;
+        if files.len() >= MAX_UPLOAD_FILES {
+            return Err(AppError::new("一次最多上传 16 个文件", 413));
+        }
+        let index = files.len() + 1;
+        let path = temp.path.join(format!("{index:02}.upload"));
+        let mut output = tokio::fs::File::create(&path).await?;
+        let mut bytes = 0u64;
+        while let Some(chunk) = field.chunk().await.map_err(map_multipart_error)? {
+            bytes += chunk.len() as u64;
+            if bytes > MAX_UPLOAD_FILE_BYTES {
+                return Err(AppError::new(
+                    format!("文件 {name} 超过 100 MB 上限，已中止上传"),
+                    413,
+                ));
+            }
+            output.write_all(&chunk).await?;
+        }
+        output.flush().await?;
+        drop(output);
+        if bytes == 0 {
+            return Err(AppError::unprocessable(format!("文件 {name} 为空，校验失败")));
+        }
+        files.push(UploadFile { name, path });
+    }
+    if files.is_empty() {
+        return Err(AppError::bad_request("请选择要上传的文件"));
+    }
+    Ok(files)
+}
 
 #[derive(Clone)]
 struct WebState {
@@ -197,6 +335,7 @@ async fn auth_middleware(State(state): State<WebState>, request: Request, next: 
     if crate::storage::restart_required()
         && request.method() != Method::GET
         && !path.ends_with("/storage")
+        && !path.ends_with("/logs/clear")
         && !path.ends_with("/web/exit")
         && !path.ends_with("/web/exit/confirm")
     {
@@ -319,6 +458,10 @@ async fn api_health(State(state): State<WebState>) -> Json<Value> {
         "pid": std::process::id(),
         "port": state.port,
     }))
+}
+
+async fn api_logs_clear(State(state): State<WebState>) -> Result<Json<Value>, ApiError> {
+    api_ok(state.service.clear_logs())
 }
 
 async fn api_snapshot(State(state): State<WebState>) -> Response {
@@ -663,6 +806,7 @@ async fn api_core_install(
     let job = state
         .service
         .start_download_job(&payload.target, payload.force)
+        .await
         .map_err(ApiError)?;
     Ok(Json(json!({ "ok": true, "job": job })))
 }
@@ -690,7 +834,11 @@ async fn api_cores_install(
     let mut jobs = Vec::new();
     let mut failed = Vec::new();
     for item in payload.targets {
-        match state.service.start_download_job(&item.target, item.force) {
+        match state
+            .service
+            .start_download_job(&item.target, item.force)
+            .await
+        {
             Ok(job) => jobs.push(job),
             Err(error) => failed.push(json!({
                 "target": item.target,
@@ -808,8 +956,38 @@ async fn api_geo_install(
     let job = state
         .service
         .start_download_job("geo", payload.force)
+        .await
         .map_err(ApiError)?;
     Ok(Json(json!({ "ok": true, "job": job })))
+}
+
+async fn api_core_upload(
+    State(state): State<WebState>,
+    AxumPath(target): AxumPath<String>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let multipart = multipart.map_err(|_| {
+        ApiError(AppError::bad_request(
+            "上传请求格式错误：必须为 multipart/form-data",
+        ))
+    })?;
+    let temp = UploadTempDir::create().map_err(ApiError)?;
+    let files = receive_upload_files(multipart, &temp).await.map_err(ApiError)?;
+    api_ok(state.service.upload_core(&target, &files).await)
+}
+
+async fn api_geo_upload(
+    State(state): State<WebState>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let multipart = multipart.map_err(|_| {
+        ApiError(AppError::bad_request(
+            "上传请求格式错误：必须为 multipart/form-data",
+        ))
+    })?;
+    let temp = UploadTempDir::create().map_err(ApiError)?;
+    let files = receive_upload_files(multipart, &temp).await.map_err(ApiError)?;
+    api_ok(state.service.upload_geo(&files).await)
 }
 
 async fn api_job_cancel(
@@ -844,6 +1022,7 @@ fn build_router(state: WebState) -> Router {
     let api = Router::new()
         .route("/health", get(api_health))
         .route("/snapshot", get(api_snapshot))
+        .route("/logs/clear", post(api_logs_clear))
         .route("/events", get(api_events))
         .route("/core/start", post(api_core_start))
         .route("/core/stop", post(api_core_stop))
@@ -864,11 +1043,19 @@ fn build_router(state: WebState) -> Router {
         .route("/cores/use", post(api_core_use))
         .route("/cores/install", post(api_core_install))
         .route("/cores/install-batch", post(api_cores_install))
+        .route(
+            "/cores/{target}/upload",
+            post(api_core_upload).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
         .route("/cores/check-updates", post(api_check_updates))
         .route("/mirrors", post(api_mirror_add))
         .route("/mirrors/remove", post(api_mirror_remove))
         .route("/mirrors/mode", put(api_mirror_mode))
         .route("/mirrors/probe", post(api_mirror_probe))
+        .route(
+            "/geo/upload",
+            post(api_geo_upload).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
         .route("/geo/install", post(api_geo_install))
         .route("/jobs/{id}/cancel", post(api_job_cancel))
         .route("/downloads/{target}/cancel", post(api_download_cancel))
@@ -903,6 +1090,7 @@ pub async fn run_web_server(
     core: Arc<MihomoCore>,
     store: Arc<std::sync::Mutex<Store>>,
     port: u16,
+    launch_source: String,
 ) -> AppResult<()> {
     let _lock = WebLock::acquire(&paths::web_lock_path())?;
     let address = SocketAddr::from(([127, 0, 0, 1], port));
@@ -918,7 +1106,17 @@ pub async fn run_web_server(
             }
         })?;
     let token = launch::generate_token()?;
-    let service = ControlService::new(core.clone(), store, Some(port));
+    let launch_source = if launch_source == "icon" {
+        "icon".to_string()
+    } else {
+        "cli".to_string()
+    };
+    let service = ControlService::new(
+        core.clone(),
+        store,
+        Some(port),
+        Some(launch_source),
+    );
     service.prepare_geo();
     service.start_collector();
     core.attach_live_monitor();

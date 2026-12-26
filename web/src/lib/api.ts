@@ -50,7 +50,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   const headers = new Headers(requestOptions.headers)
   const token = getToken()
   if (token) headers.set('X-VPN-CC-Token', token)
-  if (requestOptions.body && !headers.has('Content-Type')) {
+  if (
+    requestOptions.body &&
+    !(requestOptions.body instanceof FormData) &&
+    !headers.has('Content-Type')
+  ) {
     headers.set('Content-Type', 'application/json')
   }
   let response: Response
@@ -92,9 +96,28 @@ function put<T = any>(path: string, body: unknown) {
   return request<T>(path, { method: 'PUT', body: JSON.stringify(body) })
 }
 
+export type UploadFileItem = { file: File; name: string }
+
+export type UploadResponse = {
+  ok: boolean
+  message?: string
+  installed?: string[]
+  unchanged?: string[]
+  version?: string
+}
+
+function uploadFiles(path: string, files: UploadFileItem[]) {
+  const form = new FormData()
+  for (const item of files) {
+    form.append('files', item.file, item.name)
+  }
+  return request<UploadResponse>(path, { method: 'POST', body: form })
+}
+
 export const api = {
   snapshot: (signal?: AbortSignal) =>
     request<DashboardSnapshot>('/snapshot', { signal, cache: 'no-store' }),
+  clearLogs: () => post<{ ok: boolean; message?: string }>('/logs/clear'),
   startCore: () => post('/core/start'),
   stopCore: () =>
     post<{ ok: boolean; state?: string; proxyRestored?: boolean; message?: string }>(
@@ -136,8 +159,11 @@ export const api = {
     }>('/cores/install-batch', { targets }, { allowOkFalse: true }),
   installGeo: (force = false) =>
     post<{ ok: boolean; job: any }>('/geo/install', { force }),
+  uploadCore: (target: string, files: UploadFileItem[]) =>
+    uploadFiles(`/cores/${encodeURIComponent(target)}/upload`, files),
+  uploadGeo: (files: UploadFileItem[]) => uploadFiles('/geo/upload', files),
   checkUpdates: () =>
-    post<{ ok: boolean; message?: string; errors?: string[] }>('/cores/check-updates', undefined, {
+    post<{ ok: boolean; message?: string; errors?: string[]; level?: string }>('/cores/check-updates', undefined, {
       allowOkFalse: true,
     }),
   addMirror: (url: string) => post('/mirrors', { url }),

@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import {
   Activity,
   ArrowDownToLine,
@@ -6,13 +6,21 @@ import {
   Cable,
   Cpu,
   Database,
+  Eraser,
   Hash,
   Link2,
   Network,
   Timer,
   Waypoints,
 } from 'lucide-react'
-import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card'
+import { Button } from '@/components/ui/button'
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+} from '@/components/ui/card'
 import {
   Item,
   ItemActions,
@@ -21,7 +29,9 @@ import {
   ItemTitle,
 } from '@/components/ui/item'
 import { TrafficChart } from '@/components/traffic-chart'
-import { formatBytes, formatDelay } from '@/lib/format'
+import { api } from '@/lib/api'
+import { errorMessage, formatBytes, formatDelay } from '@/lib/format'
+import { toast } from '@/lib/toast'
 import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
 
@@ -91,6 +101,7 @@ export function OverviewView({
   onStopCore,
 }: OverviewViewProps) {
   const { status, connections, logs, traffic } = data
+  const [clearingLogs, setClearingLogs] = useState(false)
   const core = status.core
   const selectedNodeData = data.nodes.find((node) => node.selected)
   const selectedNode =
@@ -108,6 +119,20 @@ export function OverviewView({
     core.busy ||
     (core.running ? core.state !== 'running' : core.state !== 'stopped')
 
+  const clearLogs = async () => {
+    if (clearingLogs) return
+    setClearingLogs(true)
+    try {
+      const result = await api.clearLogs()
+      toast.success(result.message ?? '运行日志已清理')
+      await refresh()
+    } catch (error) {
+      toast.error(errorMessage(error))
+    } finally {
+      setClearingLogs(false)
+    }
+  }
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat || event.metaKey || event.ctrlKey || event.altKey) return
@@ -124,10 +149,22 @@ export function OverviewView({
           else onStartCore()
         }
       }
+      if (event.key.toLowerCase() === 'c') {
+        event.preventDefault()
+        if (!clearingLogs) void clearLogs()
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [coreActionDisabled, core.running, coreBusy, refresh, onStartCore, onStopCore])
+  }, [
+    clearingLogs,
+    coreActionDisabled,
+    core.running,
+    coreBusy,
+    refresh,
+    onStartCore,
+    onStopCore,
+  ])
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 text-sm">
@@ -220,6 +257,18 @@ export function OverviewView({
           <CardDescription className="flex items-center gap-2">
             <Activity className="h-4 w-4" /> 运行日志
           </CardDescription>
+          <CardAction>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              disabled={clearingLogs}
+              aria-label="清理运行日志"
+              title="清理运行日志 (c)"
+              onClick={() => void clearLogs()}
+            >
+              <Eraser />
+            </Button>
+          </CardAction>
         </CardHeader>
         <CardContent className="min-h-0 flex-1 overflow-hidden px-4 pb-4">
           <div className="h-full overflow-x-hidden overflow-y-auto rounded-xl border border-border/60 bg-muted/30 p-4 font-mono text-sm leading-6">

@@ -17,9 +17,11 @@ import {
   RefreshCw,
   RotateCcw,
   Server,
+  Upload,
   Wifi,
   X,
 } from 'lucide-react'
+import { CoreUploadDialog, type UploadTarget } from '@/components/core-upload-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -39,8 +41,8 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { useAction } from '@/hooks/use-action'
-import { api } from '@/lib/api'
+import { useConcurrentActions } from '@/hooks/use-action'
+import { api, type UploadFileItem } from '@/lib/api'
 import type { AssetStatus, Job, MirrorProbe, StorageInfo } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
@@ -150,12 +152,13 @@ export function CoreView({
   onStopCore,
 }: CoreViewProps) {
   const { status, config } = data
-  const { busy, run } = useAction(connected, refresh)
+  const { busyKeys, isBusy, run } = useConcurrentActions(connected, refresh)
   const [coreDir, setCoreDir] = useState(config.coreDirRaw)
   const [port, setPort] = useState(String(config.mixedPort))
   const [mirrorInput, setMirrorInput] = useState('')
   const [probes, setProbes] = useState<MirrorProbe[] | null>(null)
   const [selectedTargets, setSelectedTargets] = useState<string[]>([])
+  const [uploadTarget, setUploadTarget] = useState<UploadTarget | null>(null)
   const [storageDrafts, setStorageDrafts] = useState<Record<StorageKey, string>>(
     () => storageDraftsFromInfo(status.storage),
   )
@@ -215,12 +218,64 @@ export function CoreView({
   const refreshCoreDownload = (kind: string) => {
     void run(`refresh-${kind}`, () => api.restartDownload(kind))
   }
-  const rowActionBusy = (kind: string, job?: Job) =>
-    busy !== null &&
-    (busy === `install-${kind}` ||
-      busy === `use-${kind}` ||
-      busy === `refresh-${kind}` ||
-      busy === `cancel-${job?.id ?? kind}`)
+  const uploadBusyFor = (kind: string) => isBusy(`upload-${kind}`)
+  const useBusyFor = (kind: string) => isBusy(`use-${kind}`)
+
+  const coreDirBusy = Boolean(busyKeys['core-dir'])
+  const portBusy = Boolean(busyKeys.port)
+  const storageBusy = STORAGE_FIELDS.some((item) => Boolean(busyKeys[`storage-${item.key}`]))
+  const mirrorAddBusy = Boolean(busyKeys['mirror-add'])
+  const probeBusy = Boolean(busyKeys.probe)
+  const captureBusy = Boolean(busyKeys['capture-system-proxy']) || Boolean(busyKeys['capture-tun'])
+  const batchBusy = Boolean(busyKeys['install-batch'])
+  const checkUpdatesBusy = Boolean(busyKeys['check-updates'])
+  const lanShareBusy = Boolean(busyKeys['lan-share'])
+
+  const uploadBlockReasonFor = (kind: UploadTarget['kind'], key: string) => {
+    const inUse = status.core.running || status.core.busy || status.core.state !== 'stopped'
+    if (kind === 'geo') {
+      return inUse ? 'Geo 数据正在使用，请先停止核心后再上传替换' : null
+    }
+    if (key === status.kind && inUse) {
+      return `当前核心 ${status.kindLabel} 正在使用，请先停止核心后再上传替换`
+    }
+    return null
+  }
+  const openUpload = (target: UploadTarget) => {
+    if (uploadBusyFor(target.key)) {
+      toast.info(`${target.label} 上传任务正在进行`)
+      return
+    }
+    const reason = uploadBlockReasonFor(target.kind, target.key)
+    if (reason) {
+      toast.warning(reason)
+      return
+    }
+    setUploadTarget(target)
+  }
+  const uploadBlockedReason = uploadTarget
+    ? uploadBlockReasonFor(uploadTarget.kind, uploadTarget.key)
+    : null
+  const uploadBusyKey = uploadTarget ? `upload-${uploadTarget.key}` : null
+  const sendUpload = async (items: UploadFileItem[]): Promise<boolean> => {
+    const target = uploadTarget
+    if (!target) return false
+    const reason = uploadBlockReasonFor(target.kind, target.key)
+    if (reason) {
+      toast.warning(reason)
+      return false
+    }
+    const key = `upload-${target.key}`
+    if (isBusy(key)) {
+      toast.info(`${target.label} 上传任务正在进行`)
+      return false
+    }
+    setUploadTarget(null)
+    void run(key, () =>
+      target.kind === 'geo' ? api.uploadGeo(items) : api.uploadCore(target.key, items),
+    )
+    return true
+  }
 
   const saveCoreDir = async () => {
     const result = await run('core-dir', () => api.patchConfig({ coreDir: coreDir.trim() }))
@@ -273,7 +328,7 @@ export function CoreView({
     if (
       !value ||
       coreLocked ||
-      busy !== null ||
+      coreDirBusy ||
       value === config.coreDirRaw.trim() ||
       value === dirAttemptRef.current
     ) {
@@ -290,7 +345,7 @@ export function CoreView({
         dirTimerRef.current = null
       }
     }
-  }, [busy, config.coreDirRaw, coreDir, coreLocked])
+  }, [config.coreDirRaw, coreDir, coreDirBusy, coreLocked])
 
   useEffect(() => {
     setStorageDrafts((current) => {
@@ -316,7 +371,7 @@ export function CoreView({
         delete storageTimerRef.current[field.key]
       }
     }
-    if (coreLocked || busy !== null) return
+    if (coreLocked || storageBusy) return
     for (const field of STORAGE_FIELDS) {
       const key = field.key
       const value = (storageDrafts[key] ?? '').trim()
@@ -344,7 +399,7 @@ export function CoreView({
         }
       }
     }
-  }, [busy, coreLocked, status.storage, storageDrafts])
+  }, [coreLocked, status.storage, storageBusy, storageDrafts])
 
   useEffect(() => {
     const raw = port.trim()
@@ -359,7 +414,7 @@ export function CoreView({
       value < 1 ||
       value > 65535 ||
       coreLocked ||
-      busy !== null ||
+      portBusy ||
       value === config.mixedPort ||
       raw === portAttemptRef.current
     ) {
@@ -376,7 +431,7 @@ export function CoreView({
         portTimerRef.current = null
       }
     }
-  }, [busy, config.mixedPort, coreLocked, port])
+  }, [config.mixedPort, coreLocked, port, portBusy])
 
   const probeMirrors = async () => {
     const result = await run('probe', () => api.probeMirrors())
@@ -384,7 +439,7 @@ export function CoreView({
   }
   const addMirror = () => {
     const value = mirrorInput.trim()
-    if (busy !== null || value.length === 0) return
+    if (mirrorAddBusy || value.length === 0) return
     void (async () => {
       const result = await run('mirror-add', () => api.addMirror(value))
       if (result) {
@@ -396,10 +451,12 @@ export function CoreView({
   const checkUpdates = async () => {
     const result = await run('check-updates', () => api.checkUpdates(), { silentSuccess: true })
     if (!result || connected) return
-    if (result.ok) {
-      toast.success(result.message ?? '本地核心版本检查完成')
+    if (result.level === 'warning' || !result.ok) {
+      toast.warning(result.message ?? result.errors?.join('；') ?? '部分核心检查失败')
+    } else if (result.level === 'success') {
+      toast.success(result.message ?? '发现新版本')
     } else {
-      toast.warning(result.message ?? result.errors?.join('；') ?? '本地核心版本检查部分失败')
+      toast.info(result.message ?? '未发现可用更新')
     }
   }
 
@@ -444,7 +501,7 @@ export function CoreView({
     )
   }
   const startSelectedDownloads = () => {
-    if (busy !== null || selectedDownloadTargets.length === 0) return
+    if (batchBusy || selectedDownloadTargets.length === 0) return
     const items = selectedDownloadTargets.map(({ target, force }) => ({ target, force }))
     void (async () => {
       const result = await run('install-batch', () => api.installCores(items), {
@@ -506,8 +563,11 @@ export function CoreView({
   const targetCount = coreList.length + 1
   const selectedIndex = Math.min(listSelection, Math.max(0, targetCount - 1))
 
+  const coreSwitchBusy = coreList.some((core) => isBusy(`use-${core.kind}`))
+  const mirrorModeBusy = MIRROR_MODES.some((mode) => isBusy(`mirror-mode-${mode.value}`))
+
   const cycleCoreKind = (delta: 1 | -1) => {
-    if (busy !== null || coreLocked || coreList.length === 0) return
+    if (coreSwitchBusy || coreLocked || coreList.length === 0) return
     const current = Math.max(
       0,
       coreList.findIndex((core) => core.kind === config.coreType),
@@ -518,7 +578,7 @@ export function CoreView({
   }
 
   const cycleMirrorMode = (delta: 1 | -1) => {
-    if (busy !== null) return
+    if (mirrorModeBusy) return
     const options = MIRROR_MODES.map((mode) => mode.value)
     const current = Math.max(0, options.indexOf(config.mirrorMode))
     const next = options[(current + delta + options.length) % options.length]
@@ -600,7 +660,7 @@ export function CoreView({
             toast.info(
               core.updateAvailable
                 ? `${core.label} 已就绪，发现新版本 ${core.latestVersion}；按 u 更新`
-                : `${core.label} 已就绪，按 u 检查更新`,
+                : `${core.label} 已就绪，按 u 检查`,
             )
           }
         } else if (geoBusy) {
@@ -640,7 +700,7 @@ export function CoreView({
           selectedIndex < coreList.length
             ? runningJobFor(data.jobs, coreList[selectedIndex]?.kind ?? '')
             : geoJob
-        if (job && busy === null) {
+        if (job && !isBusy(`cancel-${job.id}`)) {
           event.preventDefault()
           void run(`cancel-${job.id}`, () => api.cancelJob(job.id))
         }
@@ -664,7 +724,7 @@ export function CoreView({
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
-    busy,
+    busyKeys,
     config.coreType,
     config.mirrorMode,
     connected,
@@ -705,7 +765,7 @@ export function CoreView({
                     key={core.kind}
                     size="sm"
                     variant={selected ? 'default' : 'outline'}
-                    disabled={busy !== null || coreLocked}
+                    disabled={coreLocked || coreSwitchBusy}
                     onClick={() => {
                       if (selected) return
                       void run(`use-${core.kind}`, () => api.useCore(core.kind))
@@ -731,7 +791,7 @@ export function CoreView({
                 }}
                 placeholder="core"
                 className="min-w-0 flex-1 font-mono text-xs"
-                disabled={coreLocked || busy === 'core-dir'}
+                disabled={coreLocked || coreDirBusy}
               />
             </div>
             <div className="flex min-w-0 items-center gap-2">
@@ -796,7 +856,7 @@ export function CoreView({
                   editing.current.port = true
                 }}
                 className="h-8 w-28 text-right font-mono text-xs [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
-                disabled={coreLocked || busy === 'port'}
+                disabled={coreLocked || portBusy}
               />
             </div>
           </ItemContent>
@@ -858,9 +918,9 @@ export function CoreView({
                 key={mode.value}
                 type="button"
                 aria-pressed={selected}
-                disabled={busy !== null}
+                disabled={captureBusy}
                 onClick={() => {
-                  if (selected || busy !== null) return
+                  if (selected || captureBusy) return
                   void run(`capture-${mode.value}`, () =>
                     api.patchConfig({ captureMode: mode.value }),
                   )
@@ -914,7 +974,7 @@ export function CoreView({
                   setStorageDrafts((current) => ({ ...current, [item.key]: value }))
                 }}
                 className="min-w-0 flex-1 font-mono text-xs"
-                disabled={coreLocked || busy === `storage-${item.key}`}
+                disabled={coreLocked || isBusy(`storage-${item.key}`)}
               />
             </div>
           ))}
@@ -937,7 +997,7 @@ export function CoreView({
                   key={mode.value}
                   size="sm"
                   variant={selected ? 'default' : 'outline'}
-                  disabled={busy !== null}
+                  disabled={mirrorModeBusy}
                   onClick={() => {
                     if (selected) return
                     void run(`mirror-mode-${mode.value}`, () =>
@@ -964,18 +1024,18 @@ export function CoreView({
             </div>
             <div className="flex shrink-0 gap-2">
               <Button
-                disabled={busy !== null || mirrorInput.trim().length === 0}
+                disabled={mirrorAddBusy || mirrorInput.trim().length === 0}
                 onClick={addMirror}
               >
                 添加
               </Button>
               <Button
                 variant="outline"
-                disabled={busy !== null}
+                disabled={probeBusy}
                 onClick={() => void probeMirrors()}
               >
                 <Gauge className="h-3.5 w-3.5" />
-                {busy === 'probe' ? '探测中…' : '探测'}
+                {probeBusy ? '探测中…' : '探测'}
               </Button>
             </div>
           </div>
@@ -989,20 +1049,20 @@ export function CoreView({
                   <TableHead className="w-[64px] text-center">操作</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className="[&_tr:last-child]:border-b!">
+              <TableBody>
                 {routes.map((route) => {
                   const probe = probes?.find((item) => item.prefix === route.prefix)
                   return (
                     <TableRow key={route.key}>
-                      <TableCell className="font-mono text-xs">
+                      <TableCell className="font-mono">
                         <span className="block truncate" title={route.mirror || route.label}>
                           {route.label}
                         </span>
                       </TableCell>
-                      <TableCell className="text-center text-xs text-muted-foreground">
+                      <TableCell className="text-center text-muted-foreground">
                         {route.kind}
                       </TableCell>
-                      <TableCell className="text-center font-mono text-xs">
+                      <TableCell className="text-center font-mono">
                         {probe ? (
                           <span
                             className={
@@ -1024,7 +1084,7 @@ export function CoreView({
                           <Button
                             size="icon-sm"
                             variant="ghost"
-                            disabled={busy !== null}
+                            disabled={isBusy(`mirror-remove-${route.index}`)}
                             onClick={async () => {
                               const result = await run(`mirror-remove-${route.index}`, () =>
                                 api.removeMirror(route.mirror),
@@ -1036,7 +1096,7 @@ export function CoreView({
                             <X className="h-3.5 w-3.5" />
                           </Button>
                         ) : (
-                          <span className="text-xs text-muted-foreground">—</span>
+                          <span className="text-muted-foreground">—</span>
                         )}
                       </TableCell>
                     </TableRow>
@@ -1058,34 +1118,34 @@ export function CoreView({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy !== null || selectedDownloadTargets.length === 0}
+                disabled={batchBusy || selectedDownloadTargets.length === 0}
                 onClick={startSelectedDownloads}
               >
                 <CloudDownload className="h-3.5 w-3.5" />
-                下载所选{selectedDownloadTargets.length > 0 ? ` (${selectedDownloadTargets.length})` : ''}
+                下载{selectedDownloadTargets.length > 0 ? ` (${selectedDownloadTargets.length})` : ''}
               </Button>
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy !== null}
+                disabled={checkUpdatesBusy}
                 onClick={() => void checkUpdates()}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                {busy === 'check-updates' ? '检查中…' : '检查更新'}
+                {checkUpdatesBusy ? '检查中…' : '检查'}
               </Button>
             </div>
           </div>
         </CardHeader>
         <CardContent className="space-y-2">
           <div className="overflow-hidden rounded-xl border border-border/60 bg-background/25">
-            <Table className="min-w-[1080px] table-fixed">
+            <Table className="min-w-[1120px] table-fixed">
               <colgroup>
                 <col style={{ width: 40 }} />
                 <col style={{ width: 110 }} />
                 <col style={{ width: 120 }} />
                 <col />
                 <col style={{ width: 220 }} />
-                <col style={{ width: 96 }} />
+                <col style={{ width: 128 }} />
               </colgroup>
               <TableHeader className="bg-muted">
                 <TableRow>
@@ -1097,14 +1157,26 @@ export function CoreView({
                   <TableHead className="text-center">操作</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className="[&_tr:last-child]:border-b!">
+              <TableBody>
                 {coreList.map((core, index) => {
                   const job = runningJobFor(data.jobs, core.kind)
                   const rowStatus = job ? 'downloading' : core.status
                   const rowStatusLabel = job ? '下载中' : core.statusLabel
                   const percent = job?.percent ?? (core.status === 'ready' ? 100 : 0)
                   const downloading = rowStatus === 'downloading'
-                  const rowBusy = rowActionBusy(core.kind, job)
+                  const rowUploadBusy = uploadBusyFor(core.kind)
+                  const rowInstallBusy = isBusy(`install-${core.kind}`)
+                  const rowRefreshBusy = isBusy(`refresh-${core.kind}`)
+                  const rowCancelBusy = isBusy(`cancel-${job?.id ?? core.kind}`)
+                  const rowUseBusy = useBusyFor(core.kind)
+                  const installActionLabel =
+                    core.status === 'not_ready'
+                      ? `安装 ${core.label}`
+                      : core.status === 'invalid'
+                        ? `重新下载 ${core.label}`
+                        : core.updateAvailable
+                          ? `更新 ${core.label} 至 ${core.latestVersion}`
+                          : `重装 ${core.label}`
                   const selectable = !downloading && !(core.active && coreLocked)
                   const selected = selectable && selectedTargets.includes(core.kind)
                   return (
@@ -1119,7 +1191,7 @@ export function CoreView({
                           className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
                           aria-label={`选择 ${core.label}`}
                           checked={selected}
-                          disabled={!selectable || rowBusy}
+                          disabled={!selectable || rowInstallBusy || rowRefreshBusy || rowCancelBusy}
                           onChange={(event) =>
                             toggleTargetSelection(core.kind, event.target.checked)
                           }
@@ -1133,32 +1205,48 @@ export function CoreView({
                         </Badge>
                       </TableCell>
                       <TableCell>
-                        <span className="block truncate font-mono text-xs" title={core.path}>
+                        <span className="block truncate font-mono" title={core.path}>
                           {core.path}
                         </span>
                       </TableCell>
                       <TableCell>
                         <div className="flex items-center gap-2">
                           <Progress value={percent} className="h-2 flex-1" />
-                          <span className="w-10 shrink-0 text-right font-mono text-xs">
+                          <span className="w-10 shrink-0 text-right font-mono">
                             {percent}%
                           </span>
                         </div>
                         {job?.speed && (
-                          <div className="mt-1 text-right text-xs text-muted-foreground">
+                          <div className="mt-1 text-right text-muted-foreground">
                             {job.speed}
                           </div>
                         )}
                       </TableCell>
                       <TableCell className="text-center">
                         <div className="flex items-center justify-center gap-1">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            disabled={rowUploadBusy}
+                            onClick={() =>
+                              openUpload({
+                                kind: 'core',
+                                key: core.kind,
+                                label: core.label,
+                              })
+                            }
+                            aria-label={`上传 ${core.label}`}
+                            title="上传/替换本地文件"
+                          >
+                            <Upload />
+                          </Button>
                           {downloading ? (
                             <>
                               <Button
                                 size="icon"
                                 variant="ghost"
                                 className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                disabled={rowBusy}
+                                disabled={rowCancelBusy}
                                 onClick={() => cancelCoreDownload(core.kind, job)}
                                 aria-label="取消下载"
                               >
@@ -1167,7 +1255,7 @@ export function CoreView({
                               <Button
                                 size="icon"
                                 variant="ghost"
-                                disabled={rowBusy}
+                                disabled={rowRefreshBusy}
                                 onClick={() => refreshCoreDownload(core.kind)}
                                 aria-label={`刷新下载 ${core.label}`}
                               >
@@ -1180,7 +1268,7 @@ export function CoreView({
                                 size="icon"
                                 variant="ghost"
                                 className={cn(core.active && 'text-emerald-500 disabled:opacity-100')}
-                                disabled={rowBusy || coreLocked || core.active}
+                                disabled={rowUseBusy || coreLocked || core.active}
                                 onClick={() =>
                                   void run(`use-${core.kind}`, () => api.useCore(core.kind))
                                 }
@@ -1191,19 +1279,12 @@ export function CoreView({
                               <Button
                                 size="icon"
                                 variant={core.updateAvailable ? 'default' : 'ghost'}
-                                disabled={rowBusy || (core.active && coreLocked)}
+                                disabled={rowInstallBusy || (core.active && coreLocked)}
                                 onClick={() =>
                                   startCoreInstall(core.kind, core.status !== 'not_ready')
                                 }
-                                aria-label={
-                                  core.status === 'not_ready'
-                                    ? `安装 ${core.label}`
-                                    : core.status === 'invalid'
-                                      ? `重新下载 ${core.label}`
-                                      : core.updateAvailable
-                                        ? `更新 ${core.label}`
-                                        : `重装 ${core.label}`
-                                }
+                                aria-label={installActionLabel}
+                                title={installActionLabel}
                               >
                                 {core.status === 'not_ready' ||
                                 core.status === 'invalid' ||
@@ -1230,7 +1311,7 @@ export function CoreView({
                       className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label="选择 Geo 数据"
                       checked={!geoBusy && selectedTargets.includes('geo')}
-                      disabled={geoBusy || rowActionBusy('geo', geoJob)}
+                      disabled={geoBusy || isBusy('install-geo')}
                       onChange={(event) => toggleTargetSelection('geo', event.target.checked)}
                     />
                   </TableCell>
@@ -1242,32 +1323,44 @@ export function CoreView({
                     </Badge>
                   </TableCell>
                   <TableCell>
-                    <span className="block truncate font-mono text-xs" title={geoPath}>
+                    <span className="block truncate font-mono" title={geoPath}>
                       {geoPath}
                     </span>
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2">
                       <Progress value={geoPercent} className="h-2 flex-1" />
-                      <span className="w-10 shrink-0 text-right font-mono text-xs">
+                      <span className="w-10 shrink-0 text-right font-mono">
                         {geoPercent}%
                       </span>
                     </div>
                     {geoJob?.speed && (
-                      <div className="mt-1 text-right text-xs text-muted-foreground">
+                      <div className="mt-1 text-right text-muted-foreground">
                         {geoJob.speed}
                       </div>
                     )}
                   </TableCell>
                   <TableCell className="text-center">
                     <div className="flex items-center justify-center gap-1">
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        disabled={uploadBusyFor('geo')}
+                        onClick={() =>
+                          openUpload({ kind: 'geo', key: 'geo', label: 'Geo 数据' })
+                        }
+                        aria-label="上传 Geo 数据"
+                        title="上传/替换本地 Geo 数据"
+                      >
+                        <Upload />
+                      </Button>
                       {displayGeoStatus === 'downloading' ? (
                         <>
                           <Button
                             size="icon"
                             variant="ghost"
                             className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                            disabled={rowActionBusy('geo', geoJob)}
+                            disabled={isBusy(`cancel-${geoJob?.id ?? 'geo'}`)}
                             onClick={() => cancelCoreDownload('geo', geoJob)}
                             aria-label="取消下载"
                           >
@@ -1276,7 +1369,7 @@ export function CoreView({
                           <Button
                             size="icon"
                             variant="ghost"
-                            disabled={rowActionBusy('geo', geoJob)}
+                            disabled={isBusy('refresh-geo')}
                             onClick={() => refreshCoreDownload('geo')}
                             aria-label="刷新下载 Geo 数据"
                           >
@@ -1287,7 +1380,7 @@ export function CoreView({
                         <Button
                           size="icon"
                           variant="ghost"
-                          disabled={rowActionBusy('geo', geoJob)}
+                          disabled={isBusy('install-geo')}
                           onClick={() => startGeoInstall(geoReady)}
                           aria-label={
                             displayGeoStatus === 'not_ready'
@@ -1326,7 +1419,7 @@ export function CoreView({
               <span className="text-muted-foreground">共享状态：</span>
               <Switch
                 checked={config.lanShare}
-                disabled={busy !== null}
+                disabled={lanShareBusy}
                 onCheckedChange={(checked) =>
                   void run('lan-share', () => api.patchConfig({ lanShare: checked }))
                 }
@@ -1355,7 +1448,7 @@ export function CoreView({
                   <TableHead className="w-[160px] text-center">代理状态</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className="[&_tr:last-child]:border-b!">
+              <TableBody>
                 {lanEntries.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={3} className="h-20 text-center text-muted-foreground">
@@ -1365,11 +1458,11 @@ export function CoreView({
                 ) : (
                   lanEntries.map((entry, index) => (
                     <TableRow key={entry.address}>
-                      <TableCell className="text-center font-mono text-xs">
+                      <TableCell className="text-center font-mono">
                         {index + 1}
                       </TableCell>
-                      <TableCell className="font-mono text-xs">{entry.address}</TableCell>
-                      <TableCell className="text-center text-xs">
+                      <TableCell className="font-mono">{entry.address}</TableCell>
+                      <TableCell className="text-center">
                         <span
                           className={
                             entry.state === '可用'
@@ -1390,6 +1483,18 @@ export function CoreView({
           </div>
         </CardContent>
       </Card>
+      <CoreUploadDialog
+        open={uploadTarget !== null}
+        onOpenChange={(open) => {
+          if (open) return
+          if (uploadBusyKey && isBusy(uploadBusyKey)) return
+          setUploadTarget(null)
+        }}
+        target={uploadTarget}
+        blockedReason={uploadBlockedReason}
+        busy={uploadBusyKey !== null && isBusy(uploadBusyKey)}
+        onUpload={sendUpload}
+      />
     </div>
   )
 }

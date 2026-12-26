@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import {
   Activity,
+  Check,
+  CircleAlert,
+  Copy,
   Cpu,
   Globe2,
   LayoutDashboard,
@@ -11,6 +14,8 @@ import {
   RefreshCw,
   ShieldCheck,
   Square,
+  Terminal,
+  Timer,
 } from 'lucide-react'
 import { Toaster } from '@/components/ui/toast'
 import { AppSidebar } from '@/components/app-sidebar'
@@ -123,6 +128,7 @@ export default function App() {
   const [exitNotice, setExitNotice] = useState<string | null>(null)
   const [exitCountdown, setExitCountdown] = useState(3)
   const [exitCloseBlocked, setExitCloseBlocked] = useState(false)
+  const [commandCopied, setCommandCopied] = useState(false)
   const [dirtyViews, setDirtyViews] = useState<Set<ViewKey>>(() => new Set())
   const [pendingView, setPendingView] = useState<ViewKey | null>(null)
   const refreshTimer = useRef<number | null>(null)
@@ -302,6 +308,7 @@ export default function App() {
       setConfirmExit(false)
       setExitCloseBlocked(false)
       setExitCountdown(3)
+      setCommandCopied(false)
       setExitNotice(message)
     },
     [invalidateSnapshotRequest],
@@ -626,28 +633,132 @@ export default function App() {
   )
   const CurrentViewIcon = currentView.icon
 
+  const exitProgress = exitCloseBlocked
+    ? 0
+    : Math.max(0, Math.min(100, ((3 - exitCountdown) / 3) * 100))
+
+  const copyStartCommand = async () => {
+    const command = 'vpn-cc web'
+    try {
+      if (navigator.clipboard?.writeText && window.isSecureContext) {
+        await navigator.clipboard.writeText(command)
+      } else {
+        const textarea = document.createElement('textarea')
+        textarea.value = command
+        textarea.setAttribute('readonly', '')
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.select()
+        const copied = document.execCommand('copy')
+        textarea.remove()
+        if (!copied) throw new Error('copy failed')
+      }
+      setCommandCopied(true)
+      toast.success('已复制启动命令')
+    } catch {
+      toast.error('复制失败，请手动选择命令')
+    }
+  }
+
   if (exitNotice) {
+    const isIconLaunch = data?.status.web?.launchSource === 'icon'
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background p-6">
-        <Card className="w-full max-w-md">
-          <CardHeader className="p-6 pb-4">
-            <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-muted text-muted-foreground">
-              <LogOut className="h-5 w-5" />
+      <div className="flex min-h-dvh min-h-screen items-center justify-center bg-background px-4 py-8">
+        <div className="w-full max-w-[430px] rounded-[26px] border border-border/70 bg-card px-6 py-7 shadow-lg shadow-black/[0.04] sm:px-8 dark:shadow-black/25">
+          <div className="flex flex-col items-center text-center">
+            <div
+              className={
+                exitCloseBlocked
+                  ? 'flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/10 text-amber-600 ring-1 ring-amber-500/20 dark:text-amber-400'
+                  : 'flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/10 text-emerald-600 ring-1 ring-emerald-500/15 dark:text-emerald-400'
+              }
+            >
+              {exitCloseBlocked ? (
+                <CircleAlert className="h-5 w-5" />
+              ) : (
+                <LogOut className="h-5 w-5" />
+              )}
             </div>
-            <CardTitle className="text-[19px]">Web 控制台已退出</CardTitle>
-            <CardDescription>{exitNotice}</CardDescription>
-          </CardHeader>
-          <CardContent className="p-6 pt-0 text-xs leading-relaxed text-muted-foreground">
-            <p>
-              {exitCloseBlocked
-                ? '浏览器阻止自动关闭，可以手动关闭此页签；如需重新使用，请在终端执行 '
-                : exitCountdown > 0
-                  ? `将在 ${exitCountdown} 秒后自动关闭此页签；如需重新使用，请在终端执行 `
-                  : '正在关闭此页签；如需重新使用，请在终端执行 '}
-              <code className="font-mono text-foreground">vpn-cc web</code>。
-            </p>
-          </CardContent>
-        </Card>
+            <h1 className="mt-4 text-[22px] font-semibold tracking-tight">
+              Web 控制台已退出
+            </h1>
+            <p className="mt-1.5 text-sm text-muted-foreground">{exitNotice}</p>
+          </div>
+
+          <div className="mt-7">
+            {exitCloseBlocked ? (
+              <div className="flex items-start gap-2.5 text-sm">
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <div>
+                  <p className="font-medium text-amber-700 dark:text-amber-300">
+                    浏览器阻止了自动关闭
+                  </p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    请手动关闭此页签
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div className="flex items-center justify-between gap-3 text-sm">
+                  <span className="flex items-center gap-2 text-muted-foreground">
+                    <Timer className="h-4 w-4" />
+                    {exitCountdown > 0
+                      ? `将在 ${exitCountdown} 秒后自动关闭页签`
+                      : '正在关闭此页签…'}
+                  </span>
+                  {exitCountdown > 0 && (
+                    <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                      {exitCountdown}s
+                    </span>
+                  )}
+                </div>
+                <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full rounded-full bg-primary transition-[width] duration-300 ease-linear"
+                    style={{ width: `${exitProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {!isIconLaunch && (
+            <>
+              <div className="my-6 border-t border-border/60" />
+
+              <div className="flex items-center gap-2 rounded-xl border border-border/70 bg-muted/35 px-3.5 py-2.5">
+                <Terminal className="h-4 w-4 shrink-0 text-muted-foreground" />
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  重新启动
+                </span>
+                <code className="min-w-0 flex-1 truncate font-mono text-sm text-foreground">
+                  vpn-cc web
+                </code>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="-mr-1 h-7 shrink-0 px-2 text-xs"
+                  aria-label="复制启动命令"
+                  title="复制启动命令"
+                  onClick={() => void copyStartCommand()}
+                >
+                  {commandCopied ? (
+                    <Check className="h-3.5 w-3.5" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {commandCopied ? '已复制' : '复制'}
+                </Button>
+              </div>
+            </>
+          )}
+
+          <p className="mt-5 text-center text-xs text-muted-foreground">
+            也可以手动关闭此页签
+          </p>
+        </div>
         <Toaster />
       </div>
     )

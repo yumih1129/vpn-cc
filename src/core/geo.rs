@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use crate::core::asset;
 use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
-use crate::install::{mirror_label, mirror_prefixes, usable_lines, DownloadProgress};
+use crate::install::{mirror_label, mirror_prefixes, usable_lines, DownloadProgress, UploadFile};
 
 use super::MihomoCore;
 
@@ -43,6 +43,7 @@ const OFFICIAL_DIGEST_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_DIGEST_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 static PREPARE_LOCK: Mutex<()> = Mutex::const_new(());
+static PREPARE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ReadyKey {
@@ -1043,17 +1044,80 @@ async fn download_to_runtime(
     Ok(bytes)
 }
 
+fn prepare_cancelled(generation: u64) -> bool {
+    PREPARE_GENERATION.load(Ordering::SeqCst) != generation
+}
+
+async fn wait_prepare_cancel(generation: u64) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if prepare_cancelled(generation) {
+            return;
+        }
+    }
+}
+
+fn cleanup_geo_download_temps(runtime_dir: &Path) {
+    let Ok(entries) = fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_geo_temp = ["geosite.dat.", "country.mmdb.", "geoip.dat."]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            && lower.ends_with(".download");
+        if is_geo_temp && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub async fn ensure_downloaded(runtime_dir: &Path, core: Arc<MihomoCore>) -> AppResult<bool> {
     let kind = core.core_kind();
     if is_ready_for(runtime_dir, kind) {
         return Ok(false);
     }
+    let generation = PREPARE_GENERATION.load(Ordering::SeqCst);
     let _guard = PREPARE_LOCK.lock().await;
-    let _file_lock = acquire_geo_lock(runtime_dir).await?;
+    if prepare_cancelled(generation) {
+        return Ok(false);
+    }
+    let file_lock_result = tokio::select! {
+        result = acquire_geo_lock(runtime_dir) => result,
+        _ = wait_prepare_cancel(generation) => {
+            Err(AppError::conflict("Geo 数据下载已取消：优先处理用户上传"))
+        }
+    };
+    let _file_lock = match file_lock_result {
+        Ok(lock) => lock,
+        Err(_) if prepare_cancelled(generation) => return Ok(false),
+        Err(error) => return Err(error),
+    };
     if is_ready_for(runtime_dir, kind) {
         return Ok(false);
     }
-    prepare(runtime_dir, kind, &core).await?;
+    if prepare_cancelled(generation) {
+        cleanup_geo_download_temps(runtime_dir);
+        return Ok(false);
+    }
+    let mut prepare_future = Box::pin(prepare(runtime_dir, kind, &core));
+    let result = tokio::select! {
+        result = &mut prepare_future => result,
+        _ = wait_prepare_cancel(generation) => {
+            Err(AppError::conflict("Geo 数据下载已取消：优先处理用户上传"))
+        }
+    };
+    if prepare_cancelled(generation) {
+        drop(prepare_future);
+        cleanup_geo_download_temps(runtime_dir);
+        return Ok(false);
+    }
+    result?;
     Ok(true)
 }
 
@@ -1431,6 +1495,340 @@ fn copy_asset(source: &Path, target: &Path) -> AppResult<()> {
     }
     crate::store::atomic_copy_file(source, target, true)?;
     Ok(())
+}
+
+#[derive(Debug)]
+pub struct GeoImportResult {
+    pub installed: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub message: String,
+}
+
+struct GeoStagingGuard {
+    path: PathBuf,
+}
+
+impl Drop for GeoStagingGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn canonical_geo_upload_name(name: &str) -> Option<&'static str> {
+    let base = crate::install::upload_basename(name).to_ascii_lowercase();
+    match base.as_str() {
+        "geosite.dat" => Some(GEOSITE_FILE),
+        "country.mmdb" => Some(MMDB_FILE),
+        "geoip.dat" => Some(GEOIP_FILE),
+        _ => None,
+    }
+}
+
+fn upload_name_is_zip(name: &str) -> bool {
+    crate::install::upload_basename(name)
+        .to_ascii_lowercase()
+        .ends_with(".zip")
+}
+
+fn read_upload_magic(path: &Path) -> AppResult<[u8; 4]> {
+    let mut magic = [0u8; 4];
+    let mut file = fs::File::open(path)?;
+    let mut filled = 0usize;
+    while filled < magic.len() {
+        let read = file.read(&mut magic[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    Ok(magic)
+}
+
+fn is_zip_magic(magic: &[u8; 4]) -> bool {
+    let magic = magic.as_slice();
+    magic.starts_with(&[0x50, 0x4b, 0x03, 0x04]) || magic.starts_with(&[0x50, 0x4b, 0x05, 0x06])
+}
+
+fn cleanup_stale_geo_upload_dirs(runtime_dir: &Path) {
+    let Ok(entries) = fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(".geo-upload-") || !name.ends_with(".tmp") {
+            continue;
+        }
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > Duration::from_secs(60 * 60));
+        if old {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+async fn probe_latest_geo_digests(files: &[&'static str]) -> Option<HashMap<String, String>> {
+    let client = build_client().ok()?;
+    let release = tokio::time::timeout(Duration::from_secs(10), fetch_geo_release(&client))
+        .await
+        .ok()?
+        .ok()?;
+    let mut digests = HashMap::new();
+    for file in files {
+        if let Some(digest) = release_asset_digest(&release, file) {
+            digests.insert((*file).to_string(), digest);
+        }
+    }
+    if digests.is_empty() {
+        None
+    } else {
+        Some(digests)
+    }
+}
+
+pub async fn import_local(
+    runtime_dir: &Path,
+    files: &[UploadFile],
+) -> AppResult<GeoImportResult> {
+    if files.is_empty() {
+        return Err(AppError::bad_request("请选择要上传的 Geo 数据文件"));
+    }
+    PREPARE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    let _prepare_guard = tokio::time::timeout(Duration::from_secs(3), PREPARE_LOCK.lock())
+        .await
+        .map_err(|_| AppError::conflict("其他 Geo 数据任务正在进行，请稍后重试"))?;
+    let _file_lock = acquire_geo_lock_timeout(runtime_dir, Duration::from_secs(2))
+        .await?
+        .ok_or_else(|| AppError::conflict("其他进程正在下载或更新 Geo 数据，请稍后重试"))?;
+    cleanup_geo_download_temps(runtime_dir);
+    import_local_inner(runtime_dir, files).await
+}
+
+async fn import_local_inner(
+    runtime_dir: &Path,
+    files: &[UploadFile],
+) -> AppResult<GeoImportResult> {
+    fs::create_dir_all(runtime_dir)?;
+    cleanup_stale_geo_upload_dirs(runtime_dir);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging_dir = runtime_dir.join(format!(
+        ".geo-upload-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    fs::create_dir(&staging_dir)?;
+    let _staging_guard = GeoStagingGuard {
+        path: staging_dir.clone(),
+    };
+
+    let mut order: Vec<&'static str> = Vec::new();
+    let mut pending: HashMap<&'static str, PathBuf> = HashMap::new();
+    let mut ignored_zip = false;
+
+    for upload in files {
+        let magic = read_upload_magic(&upload.path)?;
+        if is_zip_magic(&magic) || upload_name_is_zip(&upload.name) {
+            continue;
+        }
+        let Some(canonical) = canonical_geo_upload_name(&upload.name) else {
+            continue;
+        };
+        if pending.contains_key(canonical) {
+            continue;
+        }
+        let size = fs::metadata(&upload.path)?.len();
+        if size > MAX_GEO_BYTES {
+            return Err(AppError::unprocessable(format!(
+                "Geo 数据校验失败：{canonical} 超过 100 MB 上限"
+            )));
+        }
+        let dest = staging_dir.join(canonical);
+        fs::copy(&upload.path, &dest)?;
+        order.push(canonical);
+        pending.insert(canonical, dest);
+    }
+
+    for upload in files {
+        let magic = read_upload_magic(&upload.path)?;
+        if !is_zip_magic(&magic) {
+            if upload_name_is_zip(&upload.name) {
+                ignored_zip = true;
+            }
+            continue;
+        }
+        let archive_size = fs::metadata(&upload.path)?.len();
+        if archive_size == 0 || archive_size > MAX_GEO_BYTES {
+            ignored_zip = true;
+            continue;
+        }
+        let bytes = fs::read(&upload.path)?;
+        let mut archive = match zip::ZipArchive::new(Cursor::new(bytes)) {
+            Ok(archive) => archive,
+            Err(_) => {
+                ignored_zip = true;
+                continue;
+            }
+        };
+        let mut extracted: Vec<(&'static str, PathBuf)> = Vec::new();
+        let mut zip_failed = false;
+        for index in 0..archive.len() {
+            let entry = match archive.by_index(index) {
+                Ok(entry) => entry,
+                Err(_) => {
+                    zip_failed = true;
+                    break;
+                }
+            };
+            if !entry.is_file() {
+                continue;
+            }
+            let Some(canonical) = canonical_geo_upload_name(entry.name()) else {
+                continue;
+            };
+            if pending.contains_key(canonical)
+                || extracted.iter().any(|(file, _)| *file == canonical)
+            {
+                continue;
+            }
+            let dest = staging_dir.join(canonical);
+            let mut output = fs::File::create(&dest)?;
+            let mut limited = entry.take(MAX_GEO_BYTES + 1);
+            let copied_result = std::io::copy(&mut limited, &mut output);
+            if copied_result.is_err() {
+                drop(output);
+                let _ = fs::remove_file(&dest);
+                zip_failed = true;
+                break;
+            }
+            let copied = copied_result.unwrap_or(0);
+            output.flush()?;
+            drop(output);
+            if copied > MAX_GEO_BYTES {
+                return Err(AppError::unprocessable(format!(
+                    "Geo 数据校验失败：{canonical} 超过 100 MB 上限"
+                )));
+            }
+            if copied == 0 {
+                let _ = fs::remove_file(&dest);
+                continue;
+            }
+            extracted.push((canonical, dest));
+        }
+        if zip_failed {
+            ignored_zip = true;
+            for (_, path) in extracted {
+                let _ = fs::remove_file(path);
+            }
+            continue;
+        }
+        for (canonical, dest) in extracted {
+            order.push(canonical);
+            pending.insert(canonical, dest);
+        }
+    }
+    if order.is_empty() {
+        if ignored_zip {
+            return Err(AppError::unprocessable(
+                "Geo 数据校验失败：未找到有效的 GeoSite.dat / Country.mmdb / geoip.dat（已忽略无效或无关压缩包）",
+            ));
+        }
+        return Err(AppError::unprocessable(
+            "Geo 数据校验失败：未识别到 GeoSite.dat / Country.mmdb / geoip.dat",
+        ));
+    }
+
+    let mut validated: Vec<(&'static str, PathBuf, u64, String)> = Vec::new();
+    for &file in &order {
+        let Some(temp) = pending.get(file) else {
+            continue;
+        };
+        validate_geo(file, temp).map_err(|error| AppError::unprocessable(error.message))?;
+        let bytes = fs::metadata(temp)?.len();
+        let digest = file_digest(temp)?;
+        validated.push((file, temp.clone(), bytes, digest));
+    }
+    let latest_digests = probe_latest_geo_digests(&order).await;
+    let mut staged: Vec<StagedGeo> = Vec::new();
+    let mut unchanged: Vec<String> = Vec::new();
+    let mut unchanged_markers: Vec<(&'static str, u64, String)> = Vec::new();
+    for (file, temp, bytes, digest) in validated {
+        let target = file_path(runtime_dir, file);
+        if let Some(latest) = latest_digests
+            .as_ref()
+            .and_then(|digests| digests.get(file))
+        {
+            if !digest.eq_ignore_ascii_case(latest) {
+                let current_is_latest = target.is_file()
+                    && file_digest(&target)
+                        .ok()
+                        .is_some_and(|current| current.eq_ignore_ascii_case(latest));
+                let message = if current_is_latest {
+                    format!(
+                        "Geo 数据校验失败：{file} 上传 SHA-256 与 GitHub 最新不一致，且当前文件已是 GitHub 最新版本，未替换"
+                    )
+                } else {
+                    format!(
+                        "Geo 数据校验失败：{file} 上传 SHA-256 与 GitHub 最新不一致，未替换"
+                    )
+                };
+                return Err(AppError::unprocessable(message));
+            }
+        }
+        if target.is_file() {
+            if let Ok(existing_digest) = file_digest(&target) {
+                if existing_digest.eq_ignore_ascii_case(&digest) {
+                    let existing_bytes = fs::metadata(&target)
+                        .map(|meta| meta.len())
+                        .unwrap_or(bytes);
+                    unchanged_markers.push((file, existing_bytes, existing_digest));
+                    unchanged.push(file.to_string());
+                    continue;
+                }
+            }
+        }
+        staged.push(StagedGeo {
+            file,
+            temp: Some(temp),
+            bytes,
+            digest,
+            _download_marker: None,
+        });
+    }
+
+    let installed: Vec<String> = staged.iter().map(|item| item.file.to_string()).collect();
+    if !staged.is_empty() {
+        commit_staged(runtime_dir, &staged, true)?;
+    }
+    for (file, bytes, digest) in &unchanged_markers {
+        write_ready_marker(runtime_dir, *file, *bytes, digest.as_str())?;
+    }
+    let message = if installed.is_empty() {
+        format!(
+            "上传的 Geo 文件与当前文件完全一致，无需替换：{}",
+            unchanged.join("、")
+        )
+    } else if unchanged.is_empty() {
+        format!("Geo 数据上传完成：{}", installed.join("、"))
+    } else {
+        format!(
+            "Geo 数据上传完成：已替换 {}；{} 与当前文件完全一致，未替换",
+            installed.join("、"),
+            unchanged.join("、")
+        )
+    };
+    Ok(GeoImportResult {
+        installed,
+        unchanged,
+        message,
+    })
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let color = match toast.level {
         ToastLevel::Info => theme.accent,
         ToastLevel::Success => theme.success,
+        ToastLevel::Warning => theme.warn,
         ToastLevel::Error => theme.danger,
     };
     let max_width = area.width.saturating_sub(2);

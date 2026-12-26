@@ -109,6 +109,7 @@ export interface WebInfo {
   port: number
   url: string
   logPath: string
+  launchSource?: string
 }
 
 export interface StorageInfo {

@@ -338,7 +338,12 @@ async fn wait_exit(pid: u32, expected_start: &str, timeout: Duration) -> bool {
     }
 }
 
-pub async fn launch(port: u16, base_args: &[String], log_path: &Path) -> AppResult<LaunchOutcome> {
+pub async fn launch(
+    port: u16,
+    base_args: &[String],
+    log_path: &Path,
+    launch_source: &str,
+) -> AppResult<LaunchOutcome> {
     if let Some(info) = live_info() {
         if info.port != port {
             return Err(AppError::conflict(format!(
@@ -359,6 +364,8 @@ pub async fn launch(port: u16, base_args: &[String], log_path: &Path) -> AppResu
     args.push("__web-serve".to_string());
     args.push("--web-port".to_string());
     args.push(port.to_string());
+    args.push("--launch-source".to_string());
+    args.push(if launch_source == "icon" { "icon" } else { "cli" }.to_string());
     let child = daemon::spawn_detached_args(&args, log_path)?;
     let child_identity = process_start_key(child);
     match wait_ready(&paths::web_path(), child, port).await {

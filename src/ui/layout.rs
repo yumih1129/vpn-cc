@@ -254,7 +254,7 @@ fn view_hint(app: &App) -> &'static str {
 
 fn action_hint(view: View) -> &'static str {
     match view {
-        View::Overview => "r 刷新 s 启动/停止核心",
+        View::Overview => "r 刷新 s 启动/停止核心 c 清理日志",
         View::Nodes => {
             "↑↓ 选择 / 搜索 Enter 切换出口 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速"
         }

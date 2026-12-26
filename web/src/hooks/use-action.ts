@@ -62,3 +62,70 @@ export function useAction(
 
   return { busy, run, setBusy }
 }
+
+export function useConcurrentActions(
+  connected: boolean,
+  refresh?: () => Promise<void>,
+) {
+  const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({})
+  const busyRef = useRef<Set<string>>(new Set())
+  const mountedRef = useRef(true)
+  const connectedRef = useRef(connected)
+  connectedRef.current = connected
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  function isBusy(key: string) {
+    return Boolean(busyKeys[key])
+  }
+
+  async function run<T>(
+    key: string,
+    action: () => Promise<T>,
+    options: { silentSuccess?: boolean } = {},
+  ): Promise<T | undefined> {
+    if (busyRef.current.has(key) || !mountedRef.current) return undefined
+    busyRef.current.add(key)
+    setBusyKeys((current) => ({ ...current, [key]: true }))
+    try {
+      const result = await action()
+      if (!mountedRef.current) return undefined
+      if (!connectedRef.current) {
+        if (!options.silentSuccess) {
+          const data = result as unknown as
+            | { message?: string; messages?: string[]; job?: { message?: string } }
+            | undefined
+          const messages = Array.isArray(data?.messages)
+            ? data.messages.filter(Boolean).join('；')
+            : ''
+          const message = data?.message ?? (messages || data?.job?.message)
+          if (message) toast.success(message)
+        }
+      }
+      if (refresh) void refresh()
+      return result
+    } catch (error) {
+      if (mountedRef.current) {
+        toast.error(errorMessage(error))
+      }
+      return undefined
+    } finally {
+      busyRef.current.delete(key)
+      if (mountedRef.current) {
+        setBusyKeys((current) => {
+          if (!current[key]) return current
+          const next = { ...current }
+          delete next[key]
+          return next
+        })
+      }
+    }
+  }
+
+  return { busyKeys, isBusy, run }
+}

@@ -446,7 +446,7 @@ export function SubscriptionView({
                 onClick={() => refreshSubscription()}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
-                {busy === 'sub-refresh' ? '刷新中…' : '刷新当前'}
+                {busy === 'sub-refresh' ? '刷新中…' : '刷新'}
               </Button>
             </div>
           </div>
@@ -459,7 +459,7 @@ export function SubscriptionView({
                   <TableHead className="w-[148px] text-center">操作</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className="[&_tr:last-child]:border-b!">
+              <TableBody>
                 {subscriptions.length === 0 ? (
                   <TableRow>
                     <TableCell
@@ -490,7 +490,7 @@ export function SubscriptionView({
                     )
                     return (
                       <TableRow key={entry.url} className={cn(isCurrent && 'bg-muted/40')}>
-                        <TableCell className="font-mono text-xs">
+                        <TableCell className="font-mono">
                           <div className="flex min-w-0 items-center gap-2">
                             {currentMarker}
                             {editingRow ? (
@@ -509,7 +509,7 @@ export function SubscriptionView({
                                     cancelEditSubscription()
                                   }
                                 }}
-                                className="h-8 min-w-0 flex-1 font-mono text-xs"
+                                className="h-8 min-w-0 flex-1 font-mono"
                                 disabled={busy !== null}
                               />
                             ) : (
@@ -519,7 +519,7 @@ export function SubscriptionView({
                             )}
                           </div>
                         </TableCell>
-                        <TableCell className="text-center font-mono text-xs text-muted-foreground">
+                        <TableCell className="text-center font-mono text-muted-foreground">
                           {formatUpdatedAt(entry.updatedAt)}
                         </TableCell>
                         <TableCell className="text-center">

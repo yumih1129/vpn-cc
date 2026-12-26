@@ -340,6 +340,8 @@ pub struct LogEntry {
     pub level: String,
     pub message: String,
     pub chain: Option<String>,
+    #[serde(skip_serializing)]
+    pub epoch: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -813,6 +815,216 @@ pub struct CoreOptions {
     pub controller_port: u16,
 }
 
+#[cfg(unix)]
+mod log_file_lock {
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    pub fn try_lock(file: &File) -> io::Result<bool> {
+        let result = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if result == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock
+            || error.kind() == io::ErrorKind::Interrupted
+        {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        let _ = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+    }
+}
+
+#[cfg(windows)]
+mod log_file_lock {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::mem::zeroed;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            file: *mut c_void,
+            flags: u32,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            file: *mut c_void,
+            reserved: u32,
+            bytes_low: u32,
+            bytes_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    pub fn try_lock(file: &File) -> io::Result<bool> {
+        let mut overlapped = unsafe { zeroed::<Overlapped>() };
+        let locked = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as *mut c_void,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+        if locked != 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(32) | Some(33) => Ok(false),
+            _ => Err(error),
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        let mut overlapped = unsafe { zeroed::<Overlapped>() };
+        let _ = unsafe {
+            UnlockFileEx(
+                file.as_raw_handle() as *mut c_void,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut overlapped,
+            )
+        };
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod log_file_lock {
+    use std::fs::File;
+    use std::io;
+
+    pub fn try_lock(_file: &File) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    pub fn unlock(_file: &File) {}
+}
+
+struct LogLockGuard {
+    file: std::fs::File,
+}
+
+impl Drop for LogLockGuard {
+    fn drop(&mut self) {
+        log_file_lock::unlock(&self.file);
+    }
+}
+
+fn acquire_log_lock(runtime_dir: &Path) -> AppResult<LogLockGuard> {
+    if !runtime_dir.is_dir() {
+        std::fs::create_dir_all(runtime_dir)?;
+    }
+    let path = runtime_dir.join("logs.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut delay = Duration::from_millis(1);
+    loop {
+        if log_file_lock::try_lock(&file)? {
+            return Ok(LogLockGuard { file });
+        }
+        if Instant::now() >= deadline {
+            return Err(AppError::conflict("等待运行日志锁超时，请稍后重试"));
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(10));
+    }
+}
+
+fn log_epoch_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("core.log.epoch")
+}
+
+fn read_shared_log_epoch(runtime_dir: &Path) -> u64 {
+    std::fs::read_to_string(log_epoch_path(runtime_dir))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn write_shared_log_epoch(runtime_dir: &Path, epoch: u64) -> AppResult<()> {
+    crate::store::atomic_write_text(&log_epoch_path(runtime_dir), &format!("{epoch}\n"), true)
+}
+
+fn truncate_shared_log_files(runtime_dir: &Path) -> AppResult<()> {
+    let path = runtime_dir.join("core.log");
+    if path.is_file() {
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.set_len(0)?;
+        drop(file);
+        crate::config::mihomo::restrict_file(&path);
+    }
+    let rotated = path.with_extension("log.1");
+    if rotated.is_file() {
+        let _ = std::fs::remove_file(&rotated);
+    }
+    Ok(())
+}
+
+fn parse_log_entries(path: &Path, limit: usize, epoch: u64) -> Vec<LogEntry> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<LogEntry> = content
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let timestamp = parts.next()?.to_string();
+            let level = parts.next()?.to_string();
+            let message = parts.next()?.to_string();
+            Some(LogEntry {
+                timestamp,
+                level,
+                message,
+                chain: None,
+                epoch,
+            })
+        })
+        .collect();
+    entries.reverse();
+    entries.truncate(limit);
+    entries
+}
+
 pub struct MihomoCore {
     store: Arc<Mutex<Store>>,
     inner: Mutex<CoreInner>,
@@ -820,6 +1032,10 @@ pub struct MihomoCore {
     stop_lock: tokio::sync::Mutex<()>,
     transition_lock: tokio::sync::Mutex<()>,
     logs: Mutex<VecDeque<LogEntry>>,
+    pending_logs: Mutex<VecDeque<LogEntry>>,
+    last_tail_logs: Mutex<Vec<LogEntry>>,
+    log_epoch: Mutex<u64>,
+    log_gate: Mutex<()>,
     system_proxy: SystemProxyManager,
     events: broadcast::Sender<CoreEvent>,
     controller_port: u16,
@@ -848,6 +1064,10 @@ impl MihomoCore {
             stop_lock: tokio::sync::Mutex::new(()),
             transition_lock: tokio::sync::Mutex::new(()),
             logs: Mutex::new(VecDeque::new()),
+            pending_logs: Mutex::new(VecDeque::new()),
+            last_tail_logs: Mutex::new(Vec::new()),
+            log_epoch: Mutex::new(0),
+            log_gate: Mutex::new(()),
             system_proxy: SystemProxyManager::new(Platform::current(), paths::backup_path()),
             events,
             controller_port: options.controller_port,
@@ -1070,6 +1290,7 @@ impl MihomoCore {
             level: level.to_string(),
             message: truncate_chars(&redact(message), LOG_MESSAGE_LIMIT),
             chain: None,
+            epoch: 0,
         });
     }
 
@@ -1089,6 +1310,7 @@ impl MihomoCore {
             level: parsed.level,
             message: truncate_chars(&redact(&parsed.message), LOG_MESSAGE_LIMIT),
             chain: parsed.chain.map(|chain| chain.to_string()),
+            epoch: 0,
         });
     }
 
@@ -1183,22 +1405,165 @@ impl MihomoCore {
         }
     }
 
-    fn push_log(&self, entry: LogEntry) {
-        {
+    fn sync_epoch_locked(&self, shared_epoch: u64) -> bool {
+        let changed = {
+            let mut epoch = self
+                .log_epoch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *epoch == shared_epoch {
+                false
+            } else {
+                *epoch = shared_epoch;
+                true
+            }
+        };
+        if changed {
+            let entries = parse_log_entries(&self.logs_file_path(), MAX_LOGS, shared_epoch);
             let mut logs = self
                 .logs
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            logs.push_front(entry.clone());
-            while logs.len() > MAX_LOGS {
-                logs.pop_back();
+            logs.clear();
+            for entry in entries {
+                logs.push_back(entry);
+            }
+            drop(logs);
+            self.last_tail_logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+        changed
+    }
+
+    fn lock_log_gate(&self) -> MutexGuard<'_, ()> {
+        self.log_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn sync_log_epoch(&self) -> u64 {
+        let _gate = self.lock_log_gate();
+        let mut committed = Vec::new();
+        if let Ok(lock) = acquire_log_lock(&self.runtime_dir) {
+            let shared_epoch = read_shared_log_epoch(&self.runtime_dir);
+            self.sync_epoch_locked(shared_epoch);
+            let epoch = self.log_epoch();
+            self.flush_pending_locked(epoch, &mut committed);
+            drop(lock);
+        }
+        for entry in committed {
+            let _ = self.events.send(CoreEvent::Log(entry));
+        }
+        self.log_epoch()
+    }
+
+    pub fn log_epoch(&self) -> u64 {
+        *self
+            .log_epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn push_memory_log(&self, entry: LogEntry) {
+        let mut logs = self
+            .logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        logs.push_front(entry);
+        while logs.len() > MAX_LOGS {
+            logs.pop_back();
+        }
+    }
+
+    fn enqueue_pending_log(&self, entry: LogEntry, reason: &str) {
+        let mut pending = self
+            .pending_logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first = pending.is_empty();
+        pending.push_back(entry);
+        if first {
+            eprintln!("[vpn-cc] 运行日志暂存待重试：{reason}");
+        }
+    }
+
+    fn flush_pending_locked(&self, epoch: u64, committed: &mut Vec<LogEntry>) {
+        loop {
+            let mut entry = {
+                let mut pending = self
+                    .pending_logs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(entry) = pending.pop_front() else {
+                    break;
+                };
+                entry
+            };
+            if entry.epoch < epoch {
+                continue;
+            }
+            entry.epoch = epoch;
+            if self.append_log_file(&entry).is_err() {
+                let mut pending = self
+                    .pending_logs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.push_front(entry);
+                break;
+            }
+            self.push_memory_log(entry.clone());
+            committed.push(entry);
+        }
+    }
+
+    fn push_log(&self, mut entry: LogEntry) {
+        let _gate = self.lock_log_gate();
+        let mut committed = Vec::new();
+        match acquire_log_lock(&self.runtime_dir) {
+            Ok(lock) => {
+                let shared_epoch = read_shared_log_epoch(&self.runtime_dir);
+                self.sync_epoch_locked(shared_epoch);
+                let epoch = self.log_epoch();
+                self.flush_pending_locked(epoch, &mut committed);
+                entry.epoch = epoch;
+                let has_pending = !self
+                    .pending_logs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_empty();
+                if has_pending {
+                    self.enqueue_pending_log(entry, "前置日志写入失败");
+                } else {
+                    match self.append_log_file(&entry) {
+                        Ok(()) => {
+                            self.push_memory_log(entry.clone());
+                            committed.push(entry);
+                        }
+                        Err(error) => {
+                            self.enqueue_pending_log(entry, &error.message);
+                        }
+                    }
+                }
+                drop(lock);
+            }
+            Err(error) => {
+                entry.epoch = read_shared_log_epoch(&self.runtime_dir);
+                self.enqueue_pending_log(entry, &error.message);
             }
         }
-        self.append_log_file(&entry);
-        let _ = self.events.send(CoreEvent::Log(entry));
+        for entry in committed {
+            let _ = self.events.send(CoreEvent::Log(entry));
+        }
     }
 
     pub fn logs(&self) -> Vec<LogEntry> {
+        let _ = self.sync_log_epoch();
+        self.logs_cached()
+    }
+
+    pub fn logs_cached(&self) -> Vec<LogEntry> {
         self.logs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1211,7 +1576,36 @@ impl MihomoCore {
         self.runtime_dir.join("core.log")
     }
 
-    fn append_log_file(&self, entry: &LogEntry) {
+    pub fn clear_logs(&self) -> AppResult<()> {
+        let _gate = self.lock_log_gate();
+        let _guard = acquire_log_lock(&self.runtime_dir)?;
+        let previous_epoch = read_shared_log_epoch(&self.runtime_dir);
+        let next_epoch = previous_epoch.saturating_add(1).max(1);
+        write_shared_log_epoch(&self.runtime_dir, next_epoch)?;
+        if let Err(error) = truncate_shared_log_files(&self.runtime_dir) {
+            let _ = write_shared_log_epoch(&self.runtime_dir, previous_epoch);
+            return Err(error);
+        }
+        self.logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.pending_logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.last_tail_logs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        *self
+            .log_epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next_epoch;
+        Ok(())
+    }
+
+    fn append_log_file(&self, entry: &LogEntry) -> AppResult<()> {
         use std::io::Write;
         let path = self.logs_file_path();
         if let Ok(meta) = std::fs::metadata(&path) {
@@ -1221,43 +1615,37 @@ impl MihomoCore {
                 let _ = std::fs::rename(&path, &rotated);
             }
         }
-        let Ok(mut file) = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)
-        else {
-            return;
-        };
+            .open(&path)?;
         let fresh = file.metadata().map(|meta| meta.len() == 0).unwrap_or(true);
         if fresh {
             crate::config::mihomo::restrict_file(&path);
         }
         let line = format!("{}\t{}\t{}\n", entry.timestamp, entry.level, entry.message);
-        let _ = file.write_all(line.as_bytes());
+        file.write_all(line.as_bytes())?;
+        Ok(())
     }
 
     pub fn tail_log_file(&self, limit: usize) -> Vec<LogEntry> {
-        let Ok(content) = std::fs::read_to_string(self.logs_file_path()) else {
-            return Vec::new();
+        let _gate = self.lock_log_gate();
+        let _lock = match acquire_log_lock(&self.runtime_dir) {
+            Ok(lock) => lock,
+            Err(_) => {
+                let cached = self
+                    .last_tail_logs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                return cached.iter().take(limit).cloned().collect();
+            }
         };
-        let mut entries: Vec<LogEntry> = content
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.splitn(3, '\t');
-                let timestamp = parts.next()?.to_string();
-                let level = parts.next()?.to_string();
-                let message = parts.next()?.to_string();
-                Some(LogEntry {
-                    timestamp,
-                    level,
-                    message,
-                    chain: None,
-                })
-            })
-            .collect();
-        entries.reverse();
-        entries.truncate(limit);
-        entries
+        let epoch = read_shared_log_epoch(&self.runtime_dir);
+        let entries = parse_log_entries(&self.logs_file_path(), MAX_LOGS, epoch);
+        if let Ok(mut cached) = self.last_tail_logs.lock() {
+            *cached = entries.clone();
+        }
+        entries.into_iter().take(limit).collect()
     }
 
     fn write_session(&self, session: &Session) -> AppResult<()> {

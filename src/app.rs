@@ -229,6 +229,7 @@ impl StatusFilter {
 pub enum ToastLevel {
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -325,6 +326,7 @@ pub enum AppCommand {
     StartCore,
     StopCore,
     RefreshAll,
+    ClearLogs,
     SelectNode(String),
     TestNode(String),
     TestAll,
@@ -354,6 +356,13 @@ pub enum AppCommand {
     SetLanShare(bool),
 }
 
+#[derive(Clone, Debug)]
+pub struct UpdateCheckOutcome {
+    pub versions: Vec<(InstallTarget, Option<String>)>,
+    pub failed_local: Vec<String>,
+    pub failed_latest: Vec<String>,
+}
+
 pub struct BackgroundResult {
     pub level: ToastLevel,
     pub message: String,
@@ -364,7 +373,7 @@ pub struct BackgroundResult {
     pub mirror_probe: Option<Vec<crate::install::MirrorProbe>>,
     pub install_done: Option<InstallTarget>,
     pub install_failed: Option<(InstallTarget, String)>,
-    pub update_versions: Option<Vec<(InstallTarget, Option<String>)>>,
+    pub update_versions: Option<UpdateCheckOutcome>,
     pub rules_saved: bool,
 }
 
@@ -405,6 +414,7 @@ pub struct App {
     pub conn_selected: usize,
     pub conn_table: TableState,
     pub logs: VecDeque<LogEntry>,
+    pub log_epoch: u64,
     pub traffic_down: VecDeque<u64>,
     pub traffic_up: VecDeque<u64>,
     pub current_down: u64,
@@ -484,6 +494,7 @@ impl App {
             conn_selected: 0,
             conn_table: TableState::default(),
             logs: VecDeque::new(),
+            log_epoch: 0,
             traffic_down: VecDeque::new(),
             traffic_up: VecDeque::new(),
             current_down: 0,
@@ -549,11 +560,13 @@ impl App {
         self.refresh_local();
         self.invalidate_lan();
         self.sync_texts();
+        self.log_epoch = self.core.sync_log_epoch();
         self.logs = if self.core.external_running() {
             self.core.tail_log_file(MAX_LOG_LINES).into_iter().collect()
         } else {
-            self.core.logs().into_iter().collect()
+            self.core.logs_cached().into_iter().collect()
         };
+        self.log_epoch = self.core.log_epoch();
     }
 
     pub fn refresh_local(&mut self) {
@@ -706,7 +719,12 @@ impl App {
         }
     }
 
-    fn apply_update_versions(&mut self, versions: Vec<(InstallTarget, Option<String>)>) {
+    fn apply_update_versions(&mut self, outcome: UpdateCheckOutcome) {
+        let UpdateCheckOutcome {
+            versions,
+            failed_local,
+            failed_latest,
+        } = outcome;
         self.update_state.clear();
         let mut newer: Vec<String> = Vec::new();
         for (target, version) in versions {
@@ -719,13 +737,34 @@ impl App {
                     continue;
                 }
             };
+            if failed_latest.iter().any(|label| label == kind.label()) {
+                if self.target_installed(target) {
+                    self.update_state.insert(
+                        target,
+                        UpdateState::Unavailable("最新版本探测失败".to_string()),
+                    );
+                }
+                continue;
+            }
             let Some(current) = version else {
+                if failed_local.iter().any(|label| label == kind.label()) {
+                    self.update_state.insert(
+                        target,
+                        UpdateState::Unavailable("本地版本探测失败".to_string()),
+                    );
+                }
                 continue;
             };
-            let latest = crate::install::latest_version(kind);
+            let Some(latest) = crate::install::cached_latest_version(kind) else {
+                self.update_state.insert(
+                    target,
+                    UpdateState::Unavailable("最新版本探测失败".to_string()),
+                );
+                continue;
+            };
             if crate::install::is_newer_version(&latest, &current) {
                 let latest_number = latest.trim_start_matches('v').to_string();
-                newer.push(format!("{} → v{latest_number}", kind.label()));
+                newer.push(format!("{} v{latest_number}", kind.label()));
                 self.update_state.insert(
                     target,
                     UpdateState::Newer {
@@ -738,17 +777,15 @@ impl App {
                     .insert(target, UpdateState::UpToDate(current));
             }
         }
-        if newer.is_empty() {
-            self.push_toast(
-                ToastLevel::Info,
-                "无可更新内容：全部核心均为最新版本".to_string(),
-            );
+        let message = crate::install::check_updates_message(&newer, &failed_local, &failed_latest);
+        let level = if !failed_local.is_empty() || !failed_latest.is_empty() {
+            ToastLevel::Warning
+        } else if newer.is_empty() {
+            ToastLevel::Info
         } else {
-            self.push_toast(
-                ToastLevel::Info,
-                format!("发现可更新：{}；选中后按 u 更新", newer.join("、")),
-            );
-        }
+            ToastLevel::Success
+        };
+        self.push_toast(level, message);
     }
 
     fn target_core_path(&self, kind: CoreKind) -> std::path::PathBuf {
@@ -1089,6 +1126,7 @@ impl App {
                     level: "error".to_string(),
                     message: message.clone(),
                     chain: None,
+                    epoch: self.log_epoch,
                 });
                 while self.logs.len() > MAX_LOG_LINES {
                     self.logs.pop_back();
@@ -1134,6 +1172,13 @@ impl App {
                 self.clamp_selection();
             }
             CoreEvent::Log(entry) => {
+                if entry.epoch > self.log_epoch {
+                    self.log_epoch = entry.epoch;
+                    self.logs.clear();
+                }
+                if entry.epoch < self.log_epoch {
+                    return;
+                }
                 self.logs.push_front(entry);
                 while self.logs.len() > MAX_LOG_LINES {
                     self.logs.pop_back();
@@ -1363,7 +1408,13 @@ impl App {
             _ => {}
         }
         match self.view {
-            View::Overview => Vec::new(),
+            View::Overview => {
+                if matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+                    vec![AppCommand::ClearLogs]
+                } else {
+                    Vec::new()
+                }
+            }
             View::Connections => self.handle_connections_key(key),
             View::Nodes => self.handle_nodes_key(key),
             View::Subscription => self.handle_subscription_key(key),
@@ -2206,8 +2257,8 @@ impl App {
                         ToastLevel::Info,
                         format!("{} 已是最新版本：{version}", target.label()),
                     ),
-                    Some(UpdateState::Unavailable(message)) => {
-                        self.push_toast(ToastLevel::Error, message)
+                    Some(UpdateState::Unavailable(_)) => {
+                        return vec![AppCommand::CheckUpdates];
                     }
                     Some(UpdateState::Checking) => {
                         self.push_toast(ToastLevel::Info, "正在检查最新版本，请稍候…".to_string())
@@ -2484,13 +2535,33 @@ impl App {
 
     pub fn execute(&mut self, command: AppCommand) -> AppResult<CommandOutcome> {
         if crate::storage::restart_required()
-            && !matches!(&command, AppCommand::Quit | AppCommand::RefreshAll)
+            && !matches!(
+                &command,
+                AppCommand::Quit | AppCommand::RefreshAll | AppCommand::ClearLogs
+            )
         {
             self.push_toast(
                 ToastLevel::Error,
                 "存储路径已修改，请重启 vpn-cc 后继续操作".to_string(),
             );
             return Ok(CommandOutcome::Done);
+        }
+        if matches!(&command, AppCommand::ClearLogs) {
+            return match self.core.clear_logs() {
+                Ok(()) => {
+                    self.log_epoch = self.core.log_epoch();
+                    self.logs.clear();
+                    self.push_toast(ToastLevel::Success, "运行日志已清理".to_string());
+                    Ok(CommandOutcome::Done)
+                }
+                Err(error) => {
+                    self.push_toast(
+                        ToastLevel::Error,
+                        format!("清理运行日志失败：{}", error.message),
+                    );
+                    Ok(CommandOutcome::Done)
+                }
+            };
         }
         let _settings_guard = match &command {
             AppCommand::SetCoreKind(_)
@@ -2515,6 +2586,7 @@ impl App {
         let core = self.core.clone();
         match command {
             AppCommand::Quit => return Ok(CommandOutcome::Quit),
+            AppCommand::ClearLogs => return Ok(CommandOutcome::Done),
             AppCommand::StartCore => {
                 if self.core_change_blocked("启动核心") {
                     return Ok(CommandOutcome::Done);
@@ -3076,8 +3148,15 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
 
 pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
     Box::pin(async move {
-        crate::install::refresh_latest_versions().await;
+        let latest_results = crate::install::refresh_latest_versions_detailed().await;
+        let failed_latest: Vec<String> = latest_results
+            .iter()
+            .filter_map(|(kind, result)| {
+                result.is_err().then(|| kind.label().to_string())
+            })
+            .collect();
         let mut versions: Vec<(InstallTarget, Option<String>)> = Vec::new();
+        let mut failed_local: Vec<String> = Vec::new();
         for target in InstallTarget::ALL {
             match target {
                 InstallTarget::Core(kind) => {
@@ -3089,7 +3168,15 @@ pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
                             .find(|path| path.is_file())
                     };
                     let version = match executable {
-                        Some(executable) => crate::core::probe_version(kind, &executable).await,
+                        Some(executable) => {
+                            match crate::core::probe_version(kind, &executable).await {
+                                Some(version) => Some(version),
+                                None => {
+                                    failed_local.push(kind.label().to_string());
+                                    None
+                                }
+                            }
+                        }
                         None => None,
                     };
                     versions.push((target, version));
@@ -3107,7 +3194,11 @@ pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
             mirror_probe: None,
             install_done: None,
             install_failed: None,
-            update_versions: Some(versions),
+            update_versions: Some(UpdateCheckOutcome {
+                versions,
+                failed_local,
+                failed_latest,
+            }),
             rules_saved: false,
         }
     })
