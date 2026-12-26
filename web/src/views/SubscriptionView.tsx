@@ -611,7 +611,7 @@ export function SubscriptionView({
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <Route className="h-4 w-4" /> 路由模式
+            <Route className="h-4 w-4" /> 代理模式
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
@@ -619,12 +619,12 @@ export function SubscriptionView({
             {[
               {
                 value: 'global',
-                label: '全局代理',
-                desc: '全部流量经由所选出口节点转发',
+                label: '全局模式',
+                desc: '忽略分流规则，代理流量全部走所选出口',
               },
               {
                 value: 'rule',
-                label: '规则代理',
+                label: '规则模式',
                 desc: '按分流规则匹配，未命中流量走所选出口',
               },
             ].map((mode) => (

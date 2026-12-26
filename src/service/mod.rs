@@ -2022,7 +2022,7 @@ impl ControlService {
 
     async fn apply_mode(&self, mode: ProxyMode) -> AppResult<Value> {
         self.core.set_mode(mode).await?;
-        let mut message = format!("路由模式已切换为 {}", mode.label());
+        let mut message = format!("代理模式已切换为 {}", mode.label());
         if mode == ProxyMode::Rule {
             if let Some(hint) = geo::install_hint_for(&paths::runtime_dir(), self.core.core_kind())
             {
@@ -2047,7 +2047,7 @@ impl ControlService {
 
     async fn apply_capture_mode(&self, mode: CaptureMode) -> AppResult<Value> {
         self.core.set_capture_mode(mode).await?;
-        let message = format!("接管模式已切换为 {}", mode.label());
+        let message = format!("流量接管已切换为 {}", mode.label());
         self.emit_state();
         self.announce("success", &message);
         Ok(json!({

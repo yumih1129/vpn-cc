@@ -170,8 +170,8 @@ fn renders_two_column_layout_with_all_panels() {
         "订阅管理4",
         "核心管理5",
         "状态",
-        "路由模式：",
-        "全局代理",
+        "代理模式：",
+        "全局模式",
         "运行状态：",
         "未运行",
         "启动/停止核心",
@@ -282,7 +282,7 @@ fn renders_two_column_layout_with_all_panels() {
         if view == View::Subscription {
             for expected in [
                 "订阅地址",
-                "路由模式",
+                "代理模式",
                 "分流规则",
                 "刷新周期",
                 "15分钟",
@@ -1073,7 +1073,7 @@ fn subscription_rules_block_pads_both_sides() {
         "分流规则内容行右侧应留 1 个空格"
     );
     let hint_y = (y + 1..32u16)
-        .find(|y| compact(&row_text(&terminal, *y)).contains("分流规则仅在规则代理下生效"))
+        .find(|y| compact(&row_text(&terminal, *y)).contains("分流规则仅在规则模式下生效"))
         .expect("未找到分流规则提示行");
     assert_eq!(
         buffer[(left + 1, hint_y)].symbol(),
@@ -1685,18 +1685,18 @@ fn subscription_mode_block_lists_options_vertically() {
     let terminal = render_sized(&mut app, 100, 32);
     let compact_text = compact(&buffer_text(&terminal));
     assert!(
-        compact_text.contains("●全局代理全部流量经由所选出口节点转发"),
-        "全局代理选项应与含义之间只空 1 列、无冒号：{compact_text}"
+        compact_text.contains("●全局模式忽略分流规则，代理流量全部走所选出口"),
+        "全局模式选项应与含义之间只空 1 列、无冒号：{compact_text}"
     );
     assert!(
-        compact_text.contains("○规则代理按分流规则匹配，未命中流量走所选出口"),
-        "规则代理选项应与含义之间只空 1 列、无冒号：{compact_text}"
+        compact_text.contains("○规则模式按分流规则匹配，未命中流量走所选出口"),
+        "规则模式选项应与含义之间只空 1 列、无冒号：{compact_text}"
     );
     assert!(
         !compact_text.contains("规则分流"),
-        "路由模式名称应统一为「规则代理」"
+        "代理模式名称应统一为「规则模式」"
     );
-    for colon in ["全局代理：", "规则代理："] {
+    for colon in ["全局模式：", "规则模式："] {
         assert!(
             !compact_text.contains(colon),
             "选项与含义之间不应再有冒号：{colon}"
@@ -1709,12 +1709,12 @@ fn subscription_mode_block_lists_options_vertically() {
         1,
         "两个模式选项应垂直相邻排列"
     );
-    let (_, global_y) = locate(&terminal, "全局代理").expect("未找到全局代理选项");
-    let (_, rule_y) = locate(&terminal, "规则代理").expect("未找到规则代理选项");
-    assert!(global_y < rule_y, "全局代理应在上、规则代理在下");
+    let (_, global_y) = locate(&terminal, "全局模式").expect("未找到全局模式选项");
+    let (_, rule_y) = locate(&terminal, "规则模式").expect("未找到规则模式选项");
+    assert!(global_y < rule_y, "全局模式应在上、规则模式在下");
     assert_eq!(
         selected_y, global_y,
-        "默认路由模式为全局代理，选中标记应落在全局代理行"
+        "默认代理模式为全局模式，选中标记应落在全局模式行"
     );
     let buffer = terminal.backend().buffer();
     assert_eq!(
@@ -1727,7 +1727,7 @@ fn subscription_mode_block_lists_options_vertically() {
         app.theme.ink,
         "选中标签文字应反色"
     );
-    let (meaning_x, meaning_y) = locate(&terminal, "全部流量经由").expect("未找到含义文本");
+    let (meaning_x, meaning_y) = locate(&terminal, "忽略分流规则").expect("未找到含义文本");
     assert_eq!(
         buffer[(meaning_x, meaning_y)].bg,
         app.theme.surface,
@@ -1817,8 +1817,8 @@ fn subscription_mode_block_small_terminal_and_meaning_color() {
     let terminal = render_sized(&mut app, 72, 22);
     let compact_text = compact(&buffer_text(&terminal));
     for expected in [
-        "●全局代理全部",
-        "○规则代理按",
+        "●全局模式忽略",
+        "○规则模式按",
         "当前订阅：尚未配置订阅",
         "暂无订阅，按a添加订阅",
     ] {
@@ -1827,7 +1827,7 @@ fn subscription_mode_block_small_terminal_and_meaning_color() {
             "72x22 下订阅管理缺少：{expected}\n{compact_text}"
         );
     }
-    let (meaning_x, meaning_y) = locate(&terminal, "全部流量经由").expect("未找到含义文本");
+    let (meaning_x, meaning_y) = locate(&terminal, "忽略分流规则").expect("未找到含义文本");
     assert_eq!(
         terminal.backend().buffer()[(meaning_x, meaning_y)].fg,
         app.theme.muted,
@@ -1836,7 +1836,7 @@ fn subscription_mode_block_small_terminal_and_meaning_color() {
 
     app.subscription_focus = SubscriptionField::Mode;
     let terminal = render_sized(&mut app, 72, 22);
-    let (meaning_x, meaning_y) = locate(&terminal, "全部流量经由").expect("未找到含义文本");
+    let (meaning_x, meaning_y) = locate(&terminal, "忽略分流规则").expect("未找到含义文本");
     assert_eq!(
         terminal.backend().buffer()[(meaning_x, meaning_y)].fg,
         app.theme.muted,
@@ -2211,7 +2211,7 @@ fn arrow_keys_cycle_refresh_minutes_directionally() {
 
     app.subscription_focus = SubscriptionField::Mode;
     let mode_left = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
-    assert!(mode_left.is_empty(), "全局代理已是第一项，左键不应再切换");
+    assert!(mode_left.is_empty(), "全局模式已是第一项，左键不应再切换");
     let mode_right = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
     assert_eq!(
         mode_right,
@@ -2222,12 +2222,12 @@ fn arrow_keys_cycle_refresh_minutes_directionally() {
         let mut store = app.store.lock().expect("锁定设置");
         store
             .set_proxy_mode(ProxyMode::Rule)
-            .expect("切换到规则代理");
+            .expect("切换到规则模式");
     }
     let mode_right = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
     assert!(
         mode_right.is_empty(),
-        "规则代理已是最后一项，右键不应再切换"
+        "规则模式已是最后一项，右键不应再切换"
     );
     let mode_left = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
     assert_eq!(
@@ -2309,7 +2309,7 @@ fn platform_block_shows_detected_info_and_cycles_two_fields() {
     assert_eq!(
         app.core_focus,
         vpn_cc::app::CoreField::Cdn,
-        "五次下移（核心类型 → 核心目录 → 监听端口 → 接管模式 → 存储位置 → CDN 加速）应聚焦到 CDN 加速面板"
+        "五次下移（核心类型 → 核心目录 → 监听端口 → 流量接管 → 存储位置 → CDN 加速）应聚焦到 CDN 加速面板"
     );
     for _ in 0..app.cdn_row_count() {
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));

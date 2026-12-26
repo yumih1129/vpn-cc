@@ -105,7 +105,7 @@ export function AppSidebar({
       <SidebarFooter>
         <div className="rounded-xl border border-sidebar-border/70 bg-sidebar-accent/30 p-3.5 text-sm">
           <div className="flex items-center justify-between gap-3">
-            <span className="text-muted-foreground">接管模式</span>
+            <span className="text-muted-foreground">流量接管</span>
             <Badge
               variant="outline"
               className={cn(
@@ -119,7 +119,7 @@ export function AppSidebar({
             </Badge>
           </div>
           <div className="mt-2 flex items-center justify-between gap-3">
-            <span className="text-muted-foreground">路由模式</span>
+            <span className="text-muted-foreground">代理模式</span>
             <Badge
               variant="outline"
               className={cn(

@@ -406,7 +406,7 @@ fn capture_block(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
     let focused = app.core_focus == CoreField::Capture;
     let block = Block::bordered()
-        .title(" 接管模式 ")
+        .title(" 流量接管 ")
         .border_style(block_style(focused, app))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
@@ -420,8 +420,8 @@ fn capture_block(frame: &mut Frame, area: Rect, app: &App) {
     };
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(inner);
     let options = [
-        (CaptureMode::SystemProxy, "仅对主动读取并遵循系统代理设置的应用生效"),
-        (CaptureMode::Tun, "通过虚拟网络接口并按系统路由接管设备流量"),
+        (CaptureMode::SystemProxy, "仅对遵循系统代理设置的应用生效"),
+        (CaptureMode::Tun, "通过虚拟网卡按系统路由接管设备流量"),
     ];
     for (index, (value, meaning)) in options.into_iter().enumerate() {
         let row = rows[index];

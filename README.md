@@ -32,7 +32,7 @@
 - **多核心支持**：支持 mihomo（默认）、xray、sing-box，可在界面与 CLI 中下载、校验、更新和切换。
 - **全局 / 规则分流**：内置 20 条默认规则，支持编辑、保存与重置，并按核心类型适配规则能力。
 - **流量与连接监控**：展示上下行速率、累计流量、活动连接与进程；mihomo / sing-box 支持实时连接，Xray 支持近期访问记录与 Stats 统计。
-- **系统代理与 TUN**：系统代理自动接管并在停止或退出时还原；支持 TUN 隧道模式，macOS 图标版首次启用时按需授权安装 root Helper。
+- **系统代理与 TUN**：系统代理自动接管并在停止或退出时还原；支持 TUN 模式，macOS 图标版首次启用时按需授权安装 root Helper。
 - **局域共享与后台守护**：支持局域网共享与防火墙状态展示；`start --daemon` 提供后台守护，Web / TUI 可续接核心会话。
 - **统一配置与存储迁移**：Web、TUI、CLI 共用 `data/settings.json`；程序、配置、核心、数据四个目录可通过 `.vpn-cc-storage` 调整并迁移。
 
@@ -46,7 +46,7 @@
 | :---: | :---: |
 | **运行总览** · 核心状态、流量趋势、订阅信息与运行日志 | **代理节点** · 搜索、筛选、排序、测速与切换出口 |
 | <img src="assets/screenshots/03.连接监控_Web.png" alt="Web 连接监控" width="100%"> | <img src="assets/screenshots/04.订阅管理_Web.png" alt="Web 订阅管理" width="100%"> |
-| **连接监控** · 活动连接、代理链路与流量统计 | **订阅管理** · 订阅地址、路由模式、默认规则与节点测速 |
+| **连接监控** · 活动连接、代理链路与流量统计 | **订阅管理** · 订阅地址、代理模式、默认规则与节点测速 |
 
 <p align="center">
   <img src="assets/screenshots/05.核心管理_Web.png" alt="Web 核心管理" width="86%">
@@ -59,7 +59,7 @@
 | :---: | :---: |
 | **运行总览** · 总量、速率、核心信息、日志与 Geo 准备提示 | **代理节点** · 搜索、筛选、排序、测速与切换出口 |
 | <img src="assets/screenshots/03.连接监控.png" alt="TUI 连接监控" width="100%"> | <img src="assets/screenshots/04.订阅管理.png" alt="TUI 订阅管理" width="100%"> |
-| **连接监控** · 目标、进程、代理链路与流量 | **订阅管理** · 订阅地址、路由模式、规则与测速刷新周期 |
+| **连接监控** · 目标、进程、代理链路与流量 | **订阅管理** · 订阅地址、代理模式、规则与测速刷新周期 |
 
 <p align="center">
   <img src="assets/screenshots/05.核心管理.png" alt="TUI 核心管理" width="86%">
@@ -171,7 +171,7 @@ Web 页面包含五个视图：
 - **运行总览**：流量总量、活动连接、可用节点、速率、核心与订阅信息、运行日志（支持清理日志）；Geo 异常时右下角显示状态提示。
 - **代理节点**：搜索、协议 / 状态筛选、排序、测速与切换出口。
 - **连接监控**：活动连接、目标、进程、网络、代理链路、单连接流量与开始时间；Xray 显示近期访问记录。
-- **订阅管理**：订阅导入 / 刷新、路由模式切换、20 条分流规则编辑 / 重置、测速周期（15 / 30 / 60 分钟）设置。
+- **订阅管理**：订阅导入 / 刷新、代理模式切换、20 条分流规则编辑 / 重置、测速周期（15 / 30 / 60 分钟）设置。
 - **核心管理**：核心类型、版本、文件状态、端口与进程；系统平台；四个存储位置；CDN 模式与镜像；核心 / Geo 多选并发下载；局域共享与防火墙状态。
 
 ## TUI 终端界面
@@ -195,7 +195,7 @@ Web 页面包含五个视图：
 | 运行总览 | `r` 刷新、`s` 启停核心、`c` 清理运行日志 |
 | 代理节点 | `/` 搜索、`Enter` 切换出口、`t` 测速、`a` 全部测速、`p` 协议、`o` 排序、`f` 状态、`c` 清除筛选 |
 | 连接监控 | `r` 刷新、`s` 启停核心 |
-| 订阅管理 | `←→` / `Enter` 切换路由模式与测速周期；`Enter` 编辑订阅地址或规则；`Ctrl+S` 保存规则；`r` 重新拉取订阅；`x` 重置默认规则 |
+| 订阅管理 | `←→` / `Enter` 切换代理模式与测速周期；`Enter` 编辑订阅地址或规则；`Ctrl+S` 保存规则；`r` 重新拉取订阅；`x` 重置默认规则 |
 | 核心管理 | `←→` 切换核心类型；`Enter` 编辑目录 / 端口；`s` 启停核心；「存储位置」上下选择、`Enter` 编辑 / 保存、`Esc` 取消；「CDN 加速」`a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」`Enter` 下载未就绪项、`u` 检查版本并更新、`Esc` 取消选中项下载；「局域共享」`←→` / `Enter` 切换、`r` 刷新 |
 
 窗口最小 72×22，过小时提示放大；每个视图底部显示当前按键提示。
@@ -305,7 +305,7 @@ vpn-cc storage open                        # 打开可执行文件所在目录
 
 ### 分流规则
 
-- 全局模式：全部流量经所选出口转发；规则模式：按规则匹配，未命中由 `MATCH` 兜底。
+- 全局模式：忽略分流规则，代理流量全部走所选出口；规则模式：按规则匹配，未命中由 `MATCH` 兜底。
 - 内置 20 条默认规则，支持界面与 CLI 编辑、保存、重置；最多 128 条，单条最多 256 字符。
 - mihomo 支持全部规则类型；xray 支持 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`IP-CIDR6`、`GEOSITE`、`GEOIP`、`DST-PORT`、`NETWORK`、`MATCH`；sing-box 额外支持 `PROCESS-NAME`。不支持的类型忽略并提示。
 - `no-resolve` 在 mihomo 按规则生效；sing-box 通过顺序 `resolve` 兼容；xray 启动时告警并按 `IPIfNonMatch` 全局解析语义运行。
@@ -382,7 +382,7 @@ bash scripts/linux/package-icon.sh      # Linux  → dist/vpn-cc-linux-icon/、.
 scripts\windows\package-icon.cmd        # Windows cmd 转发入口
 ```
 
-- 图标资源位于 `src/assets/icons/`；Windows 通过 `src/assets/icons/windows/build.rs` 仅在 `VPN_CC_EMBED_ICON=1` 时写入 PE 资源；macOS `.app` 含 `AppIcon.icns` 与 `Info.plist`，以 `LSUIElement` 运行、不在 Dock 显示图标，首次切换隧道模式时按需授权安装 root Helper；Linux 生成含 `.desktop`、`hicolor` 图标与 `install.sh` 的目录。
+- 图标资源位于 `src/assets/icons/`；Windows 通过 `src/assets/icons/windows/build.rs` 仅在 `VPN_CC_EMBED_ICON=1` 时写入 PE 资源；macOS `.app` 含 `AppIcon.icns` 与 `Info.plist`，以 `LSUIElement` 运行、不在 Dock 显示图标，首次切换 TUN 模式时按需授权安装 root Helper；Linux 生成含 `.desktop`、`hicolor` 图标与 `install.sh` 的目录。
 - macOS Helper 安装位置：`/Library/PrivilegedHelperTools/com.relayscope.vpn-cc.tun-helper` 与 `/Library/LaunchDaemons/com.relayscope.vpn-cc.tun-helper.plist`，通过 `/var/run/com.relayscope.vpn-cc.tun-helper.sock` 按需触发，空闲不保留进程。
 - Linux 图标包执行 `bash install.sh` 安装到当前用户目录（`~/.local/share/vpn-cc`、`~/.local/share/applications`、`~/.local/share/icons/hicolor`、`~/.local/bin/vpn-cc`）。
 
@@ -423,7 +423,7 @@ bash scripts/linux/clean.sh [--deps] [--no-stop]
 - **默认入口**：`vpn-cc` 仅启动 Web 后台服务，不自动启动核心；`vpn-cc tui` 打开终端界面，或在 Web 顶部执行「启动」。
 - **端口**：默认监听端口 `7890`、Web 端口 `7891`、控制端口 `9090`；监听端口不可与 Web / 控制端口相同。
 - **Windows**：`cli install` 后需重开终端；移动或删除可执行文件后需重新注册。
-- **macOS**：提示损坏或被隔离时执行 `xattr -d com.apple.quarantine <路径>`；`.app` 首次隧道模式会弹出管理员授权，取消保持原模式。
+- **macOS**：提示损坏或被隔离时执行 `xattr -d com.apple.quarantine <路径>`；`.app` 首次切换 TUN 模式会弹出管理员授权，取消保持原模式。
 - **Linux**：系统代理自动接管依赖 GNOME `gsettings`；其他桌面环境可手动将系统代理指向本地端口。
 - **排查**：核心缺失执行 `vpn-cc core install`；订阅失败执行 `vpn-cc subscription import <地址>`；令牌失效或获取地址执行 `vpn-cc web status`。
 

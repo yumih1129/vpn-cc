@@ -62,7 +62,7 @@ const VIEW_GROUPS: Array<{ label: string; items: ViewItem[] }> = [
   {
     label: '配置',
     items: [
-      { key: 'subscription', label: '订阅管理', description: '订阅、路由模式、分流规则', icon: RadioTower },
+      { key: 'subscription', label: '订阅管理', description: '订阅、代理模式、分流规则', icon: RadioTower },
       { key: 'core', label: '核心管理', description: '核心、Geo 数据与 CDN 镜像', icon: Cpu },
     ],
   },
@@ -841,11 +841,11 @@ export default function App() {
         captureMode={data.config.captureMode}
         captureModeLabel={
           data.config.captureModeLabel ||
-          (data.config.captureMode === 'tun' ? '隧道模式' : '系统代理')
+          (data.config.captureMode === 'tun' ? 'TUN 模式' : '系统代理')
         }
         proxyModeLabel={
           data.config.proxyModeLabel ||
-          (core.proxyMode === 'rule' ? '规则代理' : '全局代理')
+          (core.proxyMode === 'rule' ? '规则模式' : '全局模式')
         }
       />
       <SidebarInset className="h-svh overflow-hidden">

@@ -287,7 +287,7 @@ fn mode_block(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
     let focused = app.subscription_focus == SubscriptionField::Mode;
     let block = Block::bordered()
-        .title(" 路由模式 ")
+        .title(" 代理模式 ")
         .border_style(block_style(focused, app))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
@@ -301,7 +301,7 @@ fn mode_block(frame: &mut Frame, area: Rect, app: &App) {
     };
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(inner);
     let options = [
-        (ProxyMode::Global, "全部流量经由所选出口节点转发"),
+        (ProxyMode::Global, "忽略分流规则，代理流量全部走所选出口"),
         (ProxyMode::Rule, "按分流规则匹配，未命中流量走所选出口"),
     ];
     for (index, (value, meaning)) in options.into_iter().enumerate() {
@@ -425,7 +425,7 @@ fn rules_block(frame: &mut Frame, area: Rect, app: &mut App) {
     } else if focused {
         "Enter 编辑规则 x 重置默认规则"
     } else {
-        "分流规则仅在规则代理下生效"
+        "分流规则仅在规则模式下生效"
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(if focused {

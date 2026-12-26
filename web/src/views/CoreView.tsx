@@ -894,7 +894,7 @@ export function CoreView({
       <Card className="gap-0">
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Network className="h-4 w-4" /> 接管模式
+            <Network className="h-4 w-4" /> 流量接管
           </CardTitle>
         </CardHeader>
         <CardContent className="grid gap-3 sm:grid-cols-2">
@@ -903,12 +903,12 @@ export function CoreView({
               {
                 value: 'system-proxy',
                 label: '系统代理',
-                description: '仅对主动读取并遵循系统代理设置的应用生效',
+                description: '仅对遵循系统代理设置的应用生效',
               },
               {
                 value: 'tun',
-                label: '隧道模式',
-                description: '通过虚拟网络接口并按系统路由接管设备流量',
+                label: 'TUN 模式',
+                description: '通过虚拟网卡按系统路由接管设备流量',
               },
             ] as const
           ).map((mode) => {

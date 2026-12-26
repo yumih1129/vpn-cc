@@ -329,7 +329,7 @@ fn singbox_rule_mode_generates_local_rule_sets_from_verified_geo() {
         &[singbox_proxy("A")],
         &singbox_options(ProxyMode::Rule, Vec::new()),
     )
-    .expect("生成 sing-box 规则代理配置");
+    .expect("生成 sing-box 规则模式配置");
     let route = &config["route"];
     let rule_sets = route["rule_set"].as_array().expect("rule_set 列表");
     let tags: Vec<&str> = rule_sets
@@ -486,7 +486,7 @@ fn singbox_global_mode_has_no_rules() {
         &[singbox_proxy("A")],
         &singbox_options(ProxyMode::Global, Vec::new()),
     )
-    .expect("生成 sing-box 全局代理配置");
+    .expect("生成 sing-box 全局模式配置");
     assert!(config["route"]["rules"]
         .as_array()
         .expect("规则列表")
@@ -527,7 +527,7 @@ fn xray_rule_mode_translates_geosite_and_geoip() {
         &[singbox_proxy("A")],
         &xray_options(ProxyMode::Rule, Vec::new()),
     )
-    .expect("生成 xray 规则代理配置");
+    .expect("生成 xray 规则模式配置");
     let rules = config["routing"]["rules"].as_array().expect("规则列表");
     for name in [
         "geosite:private",
@@ -602,7 +602,7 @@ fn xray_global_mode_routes_all_traffic_to_node() {
         &[singbox_proxy("A")],
         &xray_options(ProxyMode::Global, Vec::new()),
     )
-    .expect("生成 xray 全局代理配置");
+    .expect("生成 xray 全局模式配置");
     let rules = config["routing"]["rules"].as_array().expect("规则列表");
     assert_eq!(rules.len(), 2);
     assert_eq!(rules[0]["outboundTag"], "api");

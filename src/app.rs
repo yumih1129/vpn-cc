@@ -3431,9 +3431,9 @@ fn background_set_mode(
             Ok(mode) => {
                 let message = match rule_mode_geo_hint(&core) {
                     Some(hint) if mode == ProxyMode::Rule => {
-                        format!("路由模式已切换为 {}；{hint}", mode.label())
+                        format!("代理模式已切换为 {}；{hint}", mode.label())
                     }
-                    _ => format!("路由模式已切换为 {}", mode.label()),
+                    _ => format!("代理模式已切换为 {}", mode.label()),
                 };
                 background_result_saved(ToastLevel::Success, message, true)
             }
@@ -3453,7 +3453,7 @@ fn background_set_capture_mode(
         match core.set_capture_mode(mode).await {
             Ok(mode) => background_result_saved(
                 ToastLevel::Success,
-                format!("接管模式已切换为 {}", mode.label()),
+                format!("流量接管已切换为 {}", mode.label()),
                 true,
             ),
             Err(error) => background_result(ToastLevel::Error, error.message, false),
@@ -3755,7 +3755,7 @@ async fn apply_subscription(
     );
     if geo_missing {
         message.push_str(
-            "；Geo 数据不可用，已在后台开始下载（规则代理下载完成后按当前状态尝试重启核心）",
+            "；Geo 数据不可用，已在后台开始下载（规则模式下载完成后按当前状态尝试重启核心）",
         );
     }
     let (_, mut result) = match restart_error {

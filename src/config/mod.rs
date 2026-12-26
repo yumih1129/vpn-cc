@@ -109,7 +109,7 @@ impl CaptureMode {
             "system-proxy" | "system_proxy" | "system" | "proxy" => Ok(Self::SystemProxy),
             "tun" | "tunnel" => Ok(Self::Tun),
             _ => Err(AppError::bad_request(
-                "接管模式仅支持：system-proxy / tun",
+                "流量接管仅支持：system-proxy / tun",
             )),
         }
     }
@@ -124,14 +124,14 @@ impl CaptureMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::SystemProxy => "系统代理",
-            Self::Tun => "隧道模式",
+            Self::Tun => "TUN 模式",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::SystemProxy => "仅对主动读取并遵循系统代理设置的应用生效",
-            Self::Tun => "通过虚拟网络接口并按系统路由接管设备流量",
+            Self::SystemProxy => "仅对遵循系统代理设置的应用生效",
+            Self::Tun => "通过虚拟网卡按系统路由接管设备流量",
         }
     }
 }
@@ -149,7 +149,7 @@ impl ProxyMode {
         match value.trim().to_lowercase().as_str() {
             "global" => Ok(Self::Global),
             "rule" => Ok(Self::Rule),
-            _ => Err(AppError::bad_request("路由模式仅支持：global / rule")),
+            _ => Err(AppError::bad_request("代理模式仅支持：global / rule")),
         }
     }
 
@@ -162,8 +162,8 @@ impl ProxyMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Global => "全局代理",
-            Self::Rule => "规则代理",
+            Self::Global => "全局模式",
+            Self::Rule => "规则模式",
         }
     }
 }

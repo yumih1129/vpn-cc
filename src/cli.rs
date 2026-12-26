@@ -153,14 +153,14 @@ pub enum LogsCommand {
 pub enum ConfigCommand {
     /// 查看配置摘要（核心、端口、模式、测速刷新周期、CDN 模式与镜像）
     Show,
-    /// 查看或设置路由模式：global / rule
+    /// 查看或设置代理模式：global / rule
     Mode {
-        /// 路由模式；省略时为查看
+        /// 代理模式；省略时为查看
         value: Option<String>,
     },
-    /// 查看或设置接管模式：system-proxy / tun
+    /// 查看或设置流量接管：system-proxy / tun
     Capture {
-        /// 接管模式（system-proxy / tun）；省略时为查看
+        /// 流量接管（system-proxy / tun）；省略时为查看
         value: Option<String>,
     },
     /// 查看或设置监听端口：1–65535
@@ -1786,8 +1786,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 expected.display(),
                 file_status.label()
             );
-            println!("路由模式：{}", status.proxy_mode.label());
-            println!("接管模式：{}", status.capture_mode.label());
+            println!("代理模式：{}", status.proxy_mode.label());
+            println!("流量接管：{}", status.capture_mode.label());
             let geo_labels = [
                 (geo::GEOSITE_FILE, "GeoSite.dat"),
                 (geo::MMDB_FILE, "Country.mmdb"),
@@ -1948,12 +1948,12 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     summary["proxy"]["address"].as_str().unwrap_or("—")
                 );
                 println!(
-                    "路由模式：{}（{}）",
+                    "代理模式：{}（{}）",
                     summary["proxy"]["modeLabel"].as_str().unwrap_or("—"),
                     summary["proxy"]["mode"].as_str().unwrap_or("—")
                 );
                 println!(
-                    "接管模式：{}（{}）",
+                    "流量接管：{}（{}）",
                     summary["proxy"]["captureModeLabel"].as_str().unwrap_or("—"),
                     summary["proxy"]["captureMode"].as_str().unwrap_or("—")
                 );
@@ -1988,7 +1988,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "label": mode.label(),
                         }));
                     } else {
-                        println!("路由模式：{}（{}）", mode.label(), mode.as_str());
+                        println!("代理模式：{}（{}）", mode.label(), mode.as_str());
                     }
                     Ok(())
                 }
@@ -2009,7 +2009,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "label": parsed.label(),
                         }));
                     } else {
-                        println!("路由模式已切换为 {}", parsed.label());
+                        println!("代理模式已切换为 {}", parsed.label());
                     }
                     Ok(())
                 }
@@ -2026,7 +2026,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "label": mode.label(),
                         }));
                     } else {
-                        println!("接管模式：{}（{}）", mode.label(), mode.as_str());
+                        println!("流量接管：{}（{}）", mode.label(), mode.as_str());
                     }
                     Ok(())
                 }
@@ -2040,7 +2040,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             "label": parsed.label(),
                         }));
                     } else {
-                        println!("接管模式已切换为 {}", parsed.label());
+                        println!("流量接管已切换为 {}", parsed.label());
                     }
                     Ok(())
                 }

@@ -2267,7 +2267,7 @@ impl MihomoCore {
         let tun = capture_mode == CaptureMode::Tun;
         if tun && !has_tun_privilege() {
             return Err(AppError::conflict(
-                "隧道模式需要管理员权限（Windows）或以 root 运行（macOS / Linux）",
+                "TUN 模式需要管理员权限（Windows）或以 root 运行（macOS / Linux）",
             ));
         }
         if tun || tun_state_exists() {
@@ -2301,7 +2301,7 @@ impl MihomoCore {
             && !crate::install::xray_wintun_path(&executable).is_file()
         {
             return Err(AppError::conflict(format!(
-                "Xray 隧道模式缺少 {}，请执行 vpn-cc core install xray --force 重新安装",
+                "Xray TUN 模式缺少 {}，请执行 vpn-cc core install xray --force 重新安装",
                 crate::install::XRAY_WINTUN_DLL
             )));
         }
@@ -2688,7 +2688,7 @@ impl MihomoCore {
             if self.system_proxy.status().enabled {
                 let _ = self.system_proxy.disable().await;
             }
-            self.add_log("隧道模式已启用：由核心通过 TUN 接管设备流量", "info");
+            self.add_log("TUN 模式已启用：由核心通过 TUN 接管设备流量", "info");
         } else {
             match self.system_proxy.enable(mixed_port, xray_socks_port).await {
                 Ok(()) => match xray_socks_port {
@@ -3441,10 +3441,10 @@ impl MihomoCore {
         }
         if was_tun {
             if cleaned {
-                self.add_log("隧道模式已停止，TUN 接管已释放，网络已恢复", "info");
+                self.add_log("TUN 模式已停止，TUN 接管已释放，网络已恢复", "info");
             } else {
                 self.add_log(
-                    "隧道模式已停止，但 TUN 残留清理未确认成功，已保留清理标记，请检查系统网络适配器",
+                    "TUN 模式已停止，但 TUN 残留清理未确认成功，已保留清理标记，请检查系统网络适配器",
                     "warn",
                 );
             }
@@ -3481,7 +3481,7 @@ impl MihomoCore {
             }
         };
         if changed {
-            self.add_log("隧道模式配置已还原为系统代理", "info");
+            self.add_log("TUN 模式配置已还原为系统代理", "info");
         }
         Ok(())
     }
@@ -4217,7 +4217,7 @@ impl MihomoCore {
             let mut store = lock_store(&self.store);
             store.set_proxy_mode(mode)?;
         }
-        self.add_log(&format!("路由模式已切换为 {}", mode.label()), "info");
+        self.add_log(&format!("代理模式已切换为 {}", mode.label()), "info");
         if let Err(error) = self.restart().await {
             return Err(AppError::conflict(format!(
                 "设置已保存，但核心重启失败：{}",
@@ -4246,7 +4246,7 @@ impl MihomoCore {
             let mut store = lock_store(&self.store);
             store.set_capture_mode(mode)?;
         }
-        self.add_log(&format!("接管模式已切换为 {}", mode.label()), "info");
+        self.add_log(&format!("流量接管已切换为 {}", mode.label()), "info");
         if was_running {
             let result = if helper_bundle && mode == CaptureMode::Tun {
                 crate::helper::start_tun_daemon()
@@ -4256,7 +4256,7 @@ impl MihomoCore {
             if let Err(error) = result {
                 self.emit_status();
                 return Err(AppError::conflict(format!(
-                    "接管模式已保存，但重启核心失败：{}",
+                    "流量接管已保存，但重启核心失败：{}",
                     error.message
                 )));
             }

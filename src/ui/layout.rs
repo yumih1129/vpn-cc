@@ -192,7 +192,7 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
     };
     let lines = vec![
         Line::from(vec![
-            Span::styled(" 接管模式：", Style::default().fg(theme.muted)),
+            Span::styled(" 流量接管：", Style::default().fg(theme.muted)),
             Span::styled(
                 capture_mode.label(),
                 Style::default()
@@ -201,7 +201,7 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]),
         Line::from(vec![
-            Span::styled(" 路由模式：", Style::default().fg(theme.muted)),
+            Span::styled(" 代理模式：", Style::default().fg(theme.muted)),
             Span::styled(
                 status.proxy_mode.label(),
                 Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
@@ -242,7 +242,7 @@ fn view_hint(app: &App) -> &'static str {
                 return "↑↓ 选择 Enter 下载 u 检查/更新 Esc 取消下载"
             }
             crate::app::CoreField::Lan => return "←→/Enter 切换局域共享 r 刷新状态",
-            crate::app::CoreField::Capture => return "←→/Enter 切换接管模式",
+            crate::app::CoreField::Capture => return "←→/Enter 切换流量接管",
             crate::app::CoreField::Storage => {
                 return "↑↓ 选择存储项 Enter 编辑/保存 Esc 取消";
             }

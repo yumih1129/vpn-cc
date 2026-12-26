@@ -242,13 +242,13 @@ done
             }
             let message = stderr.trim();
             return Err(AppError::conflict(if message.is_empty() {
-                "安装隧道模式特权服务失败".to_string()
+                "安装 TUN 模式特权服务失败".to_string()
             } else {
-                format!("安装隧道模式特权服务失败：{message}")
+                format!("安装 TUN 模式特权服务失败：{message}")
             }));
         }
         if !helper_installed(Path::new(layout_text), owner_uid, exe) {
-            return Err(AppError::internal("隧道模式特权服务安装后校验失败"));
+            return Err(AppError::internal("TUN 模式特权服务安装后校验失败"));
         }
         Ok(())
     }
@@ -258,7 +258,7 @@ done
             .map_err(|error| AppError::internal(format!("无法解析当前可执行文件：{error}")))?;
         let exe = crate::paths::canonical_path(&exe);
         if !is_bundle_executable(&exe) {
-            return Err(AppError::conflict("隧道模式管理员服务仅支持 macOS .app 运行"));
+            return Err(AppError::conflict("TUN 模式管理员服务仅支持 macOS .app 运行"));
         }
         let Some(layout_root) = exe.parent() else {
             return Err(AppError::internal("无法解析 .app 可执行文件目录"));
@@ -293,7 +293,7 @@ done
             }
         }
         Err(AppError::internal(format!(
-            "无法连接隧道模式特权服务：{}",
+            "无法连接 TUN 模式特权服务：{}",
             last_error
                 .map(|error| error.to_string())
                 .unwrap_or_else(|| "未知错误".to_string())
@@ -325,7 +325,7 @@ done
         let message = value
             .get("message")
             .and_then(|item| item.as_str())
-            .unwrap_or("隧道模式特权服务启动失败");
+            .unwrap_or("TUN 模式特权服务启动失败");
         Err(AppError::conflict(message.to_string()))
     }
 
@@ -536,17 +536,17 @@ pub fn can_use_tun_helper() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn ensure_tun_helper() -> AppResult<()> {
-    Err(AppError::conflict("隧道模式管理员服务仅支持 macOS"))
+    Err(AppError::conflict("TUN 模式管理员服务仅支持 macOS"))
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn ensure_tun_helper_once() -> AppResult<()> {
-    Err(AppError::conflict("隧道模式管理员服务仅支持 macOS"))
+    Err(AppError::conflict("TUN 模式管理员服务仅支持 macOS"))
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn start_tun_daemon() -> AppResult<()> {
-    Err(AppError::conflict("隧道模式管理员服务仅支持 macOS"))
+    Err(AppError::conflict("TUN 模式管理员服务仅支持 macOS"))
 }
 
 #[cfg(not(target_os = "macos"))]
