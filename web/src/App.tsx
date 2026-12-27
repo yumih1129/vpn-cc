@@ -128,6 +128,7 @@ export default function App() {
   const [exitNotice, setExitNotice] = useState<string | null>(null)
   const [exitCountdown, setExitCountdown] = useState(3)
   const [exitCloseBlocked, setExitCloseBlocked] = useState(false)
+  const [exitTimedOut, setExitTimedOut] = useState(false)
   const [commandCopied, setCommandCopied] = useState(false)
   const [dirtyViews, setDirtyViews] = useState<Set<ViewKey>>(() => new Set())
   const [pendingView, setPendingView] = useState<ViewKey | null>(null)
@@ -307,6 +308,7 @@ export default function App() {
       setExiting(false)
       setConfirmExit(false)
       setExitCloseBlocked(false)
+      setExitTimedOut(false)
       setExitCountdown(3)
       setCommandCopied(false)
       setExitNotice(message)
@@ -331,8 +333,19 @@ export default function App() {
       const abort = new AbortController()
       exitWaitAbort.current = abort
       let needConfirm = confirmExit
+      const startedAt = Date.now()
       const waitForStopped = async () => {
         while (!abort.signal.aborted) {
+          if (Date.now() - startedAt >= 30_000) {
+            abort.abort()
+            if (exitWaitAbort.current === abort) exitWaitAbort.current = null
+            setExiting(false)
+            setExitCloseBlocked(false)
+            setExitTimedOut(true)
+            setExitCountdown(0)
+            setExitNotice('等待 Web 服务退出超时，请检查终端或日志，必要时执行 vpn-cc web stop')
+            return
+          }
           if (needConfirm) {
             const confirmed = await Promise.race([
               api.confirmExitWeb().then(
@@ -376,7 +389,7 @@ export default function App() {
   )
 
   useEffect(() => {
-    if (!exitNotice) return
+    if (!exitNotice || exitTimedOut) return
     let remaining = 3
     let timer = 0
     const tick = () => {
@@ -396,7 +409,7 @@ export default function App() {
     setExitCloseBlocked(false)
     timer = window.setTimeout(tick, 1000)
     return () => window.clearTimeout(timer)
-  }, [exitNotice])
+  }, [exitNotice, exitTimedOut])
 
   const refresh = useCallback(async () => {
     const refreshId = ++refreshSequence.current
@@ -633,9 +646,10 @@ export default function App() {
   )
   const CurrentViewIcon = currentView.icon
 
-  const exitProgress = exitCloseBlocked
-    ? 0
-    : Math.max(0, Math.min(100, ((3 - exitCountdown) / 3) * 100))
+  const exitProgress =
+    exitCloseBlocked || exitTimedOut
+      ? 0
+      : Math.max(0, Math.min(100, ((3 - exitCountdown) / 3) * 100))
 
   const copyStartCommand = async () => {
     const command = 'vpn-cc web'
@@ -669,25 +683,37 @@ export default function App() {
           <div className="flex flex-col items-center text-center">
             <div
               className={
-                exitCloseBlocked
+                exitCloseBlocked || exitTimedOut
                   ? 'flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/10 text-amber-600 ring-1 ring-amber-500/20 dark:text-amber-400'
                   : 'flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/10 text-emerald-600 ring-1 ring-emerald-500/15 dark:text-emerald-400'
               }
             >
-              {exitCloseBlocked ? (
+              {exitCloseBlocked || exitTimedOut ? (
                 <CircleAlert className="h-5 w-5" />
               ) : (
                 <LogOut className="h-5 w-5" />
               )}
             </div>
             <h1 className="mt-4 text-[22px] font-semibold tracking-tight">
-              Web 控制台已退出
+              {exitTimedOut ? 'Web 服务退出超时' : 'Web 控制台已退出'}
             </h1>
             <p className="mt-1.5 text-sm text-muted-foreground">{exitNotice}</p>
           </div>
 
           <div className="mt-7">
-            {exitCloseBlocked ? (
+            {exitTimedOut ? (
+              <div className="flex items-start gap-2.5 text-sm">
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <div>
+                  <p className="font-medium text-amber-700 dark:text-amber-300">
+                    Web 服务未在预期时间内退出
+                  </p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    请检查终端或日志，必要时执行 vpn-cc web stop 后刷新页面
+                  </p>
+                </div>
+              </div>
+            ) : exitCloseBlocked ? (
               <div className="flex items-start gap-2.5 text-sm">
                 <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
                 <div>

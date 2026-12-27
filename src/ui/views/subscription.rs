@@ -8,6 +8,7 @@ use crate::app::{App, SubscriptionField};
 use crate::config::ProxyMode;
 use crate::editor;
 use crate::store::lock_store;
+use crate::subscription::userinfo;
 use crate::ui::cursor;
 use crate::ui::layout::display_width;
 use crate::ui::widgets::{tail_fit, truncate_width};
@@ -22,19 +23,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let body_width = area.width.saturating_sub(3) as usize;
     let show_header = body_width >= 60;
     let want = 4u16 + u16::from(show_header) + row_count.max(1) as u16;
-    let avail = area.height.saturating_sub(4 + 3 + 4);
+    let avail = area.height.saturating_sub(4 + 3 + 3 + 3);
     let subscription_height = want.min(avail).max(5);
     let chunks = Layout::vertical([
         Constraint::Length(subscription_height),
         Constraint::Length(4),
-        Constraint::Min(4),
+        Constraint::Min(3),
+        Constraint::Length(3),
         Constraint::Length(3),
     ])
     .split(area);
     subscription_block(frame, chunks[0], app);
     mode_block(frame, chunks[1], app);
     rules_block(frame, chunks[2], app);
-    refresh_block(frame, chunks[3], app);
+    delay_test_block(frame, chunks[3], app);
+    subscription_refresh_block(frame, chunks[4], app);
 }
 
 fn format_updated_at(value: Option<&str>) -> String {
@@ -138,18 +141,43 @@ fn subscription_block(frame: &mut Frame, area: Rect, app: &App) {
     let body_width = inner.width.saturating_sub(1);
     let width = body_width as usize;
     let show_header = width >= 60;
+    let show_traffic = width >= 68;
     let time_width = 16usize;
+    let traffic_width = 10usize;
+    let expire_width = 10usize;
     let gap = if show_header { 2 } else { 1 };
     let leading = 1usize;
-    let addr_width = width.saturating_sub(leading + gap + time_width);
+    let addr_width = if show_traffic {
+        width.saturating_sub(
+            leading + gap * 3 + traffic_width + expire_width + time_width,
+        )
+    } else {
+        width.saturating_sub(leading + gap + time_width)
+    };
     let header_y = inner.y + 2;
     if show_header && inner.height > 2 {
-        let header = Line::from(vec![
+        let mut header_spans = vec![
             Span::raw(" ".repeat(leading)),
             Span::styled(pad("订阅地址", addr_width), Style::default().fg(theme.muted)),
             Span::raw(" ".repeat(gap)),
-            Span::styled(pad("更新时间", time_width), Style::default().fg(theme.muted)),
-        ]);
+        ];
+        if show_traffic {
+            header_spans.push(Span::styled(
+                pad("剩余流量", traffic_width),
+                Style::default().fg(theme.muted),
+            ));
+            header_spans.push(Span::raw(" ".repeat(gap)));
+            header_spans.push(Span::styled(
+                pad("到期时间", expire_width),
+                Style::default().fg(theme.muted),
+            ));
+            header_spans.push(Span::raw(" ".repeat(gap)));
+        }
+        header_spans.push(Span::styled(
+            pad("更新时间", time_width),
+            Style::default().fg(theme.muted),
+        ));
+        let header = Line::from(header_spans);
         frame.render_widget(
             Paragraph::new(header),
             Rect {
@@ -221,6 +249,33 @@ fn subscription_block(frame: &mut Frame, area: Rect, app: &App) {
                 name_style,
             ),
         ];
+        if show_traffic {
+            let remaining = userinfo::format_remaining(entry.traffic.as_ref());
+            let expire = userinfo::format_expire(entry.traffic.as_ref());
+            let remaining_style = if remaining == "—" {
+                Style::default().fg(theme.muted)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let expire_style = if expire == "—" {
+                Style::default().fg(theme.muted)
+            } else if entry
+                .traffic
+                .as_ref()
+                .is_some_and(|traffic| traffic.is_expired())
+            {
+                Style::default().fg(theme.warn)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(
+                pad(&remaining, traffic_width),
+                remaining_style,
+            ));
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(pad(&expire, expire_width), expire_style));
+        }
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(pad(&updated, time_width), time_style));
         let line = Line::from(spans);
@@ -437,11 +492,11 @@ fn rules_block(frame: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
-fn refresh_block(frame: &mut Frame, area: Rect, app: &App) {
+fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
-    let focused = app.subscription_focus == SubscriptionField::Refresh;
+    let focused = app.subscription_focus == SubscriptionField::DelayTest;
     let block = Block::bordered()
-        .title(" 测速刷新周期 ")
+        .title(" 延迟检测 ")
         .border_style(block_style(focused, app))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
@@ -466,17 +521,82 @@ fn refresh_block(frame: &mut Frame, area: Rect, app: &App) {
         if index > 0 {
             spans.push(Span::raw("  "));
         }
-        spans.push(if current == value {
-            Span::styled(
-                format!(" ● {label} "),
+        spans.push(chip_span(theme, current == value, label));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), row);
+}
+
+fn chip_span(
+    theme: crate::ui::theme::Theme,
+    selected: bool,
+    content: &str,
+) -> Span<'static> {
+    if selected {
+        Span::styled(
+            format!(" ● {content} "),
+            Style::default()
+                .fg(theme.ink)
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            format!(" ○ {content} "),
+            Style::default().fg(theme.muted),
+        )
+    }
+}
+
+fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme;
+    let focused = app.subscription_focus == SubscriptionField::SubscriptionRefresh;
+    let block = Block::bordered()
+        .title(" 定时刷新 ")
+        .border_style(block_style(focused, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+    let current = {
+        let store = lock_store(&app.store);
+        store.settings().subscription_refresh_hours
+    };
+    let compact = inner.width < 47;
+    let row = Rect { height: 1, ..inner };
+    let mut spans: Vec<Span> = vec![Span::raw(" ")];
+    for (index, (value, label)) in [
+        (0u32, "关闭"),
+        (6, "6 小时"),
+        (12, "12 小时"),
+        (24, "24 小时"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index > 0 {
+            spans.push(Span::raw(if compact { " " } else { "  " }));
+        }
+        let selected = current == value;
+        if compact {
+            let text = if selected {
+                format!(" ●{label} ")
+            } else {
+                format!(" ○{label} ")
+            };
+            let style = if selected {
                 Style::default()
                     .fg(theme.ink)
                     .bg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            )
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            spans.push(Span::styled(text, style));
         } else {
-            Span::styled(format!(" ○ {label} "), Style::default().fg(theme.muted))
-        });
+            spans.push(chip_span(theme, selected, label));
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), row);
 }

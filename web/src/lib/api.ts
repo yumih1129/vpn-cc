@@ -101,8 +101,10 @@ export type UploadFileItem = { file: File; name: string }
 export type UploadResponse = {
   ok: boolean
   message?: string
+  level?: string
   installed?: string[]
   unchanged?: string[]
+  warnings?: string[]
   version?: string
 }
 

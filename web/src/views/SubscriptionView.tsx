@@ -17,6 +17,8 @@ import {
   X,
 } from 'lucide-react'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { TableEmptyState } from '@/components/table-empty-state'
+import { SubscriptionEmptyIllustration } from '@/components/table-empty-illustrations'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -37,7 +39,9 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { useAction } from '@/hooks/use-action'
 import { api } from '@/lib/api'
+import { formatBytes } from '@/lib/format'
 import { toast } from '@/lib/toast'
+import type { SubscriptionTraffic } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
 type SubscriptionViewProps = ViewProps & {
@@ -47,8 +51,19 @@ type SubscriptionViewProps = ViewProps & {
   onStopCore: () => void
 }
 
-type SubscriptionField = 'subscription' | 'mode' | 'rules' | 'refresh'
-const FIELD_ORDER: SubscriptionField[] = ['subscription', 'mode', 'rules', 'refresh']
+type SubscriptionField =
+  | 'subscription'
+  | 'mode'
+  | 'rules'
+  | 'delay-test'
+  | 'subscription-refresh'
+const FIELD_ORDER: SubscriptionField[] = [
+  'subscription',
+  'mode',
+  'rules',
+  'delay-test',
+  'subscription-refresh',
+]
 
 function formatUpdatedAt(value?: string | null) {
   if (!value) return '—'
@@ -60,8 +75,47 @@ function formatUpdatedAt(value?: string | null) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-function refreshLabel(minutes: number) {
+function delayTestLabel(minutes: number) {
   return minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`
+}
+
+function subscriptionRefreshHoursLabel(hours: number) {
+  return hours <= 0 ? '关闭' : `${hours} 小时`
+}
+
+function usedBytes(traffic?: SubscriptionTraffic | null) {
+  if (!traffic) return 0
+  return (traffic.upload ?? 0) + (traffic.download ?? 0)
+}
+
+function formatRemainingTraffic(traffic?: SubscriptionTraffic | null) {
+  if (!traffic) return '—'
+  if (!traffic.total || traffic.total <= 0) return '不限'
+  return formatBytes(Math.max(traffic.total - usedBytes(traffic), 0))
+}
+
+function trafficExpired(traffic?: SubscriptionTraffic | null) {
+  return Boolean(traffic?.expire && traffic.expire * 1000 <= Date.now())
+}
+
+function formatExpireTime(traffic?: SubscriptionTraffic | null) {
+  if (!traffic) return '—'
+  if (!traffic.expire) return '永不过期'
+  const date = new Date(traffic.expire * 1000)
+  if (Number.isNaN(date.getTime())) return '—'
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+function trafficTitle(traffic?: SubscriptionTraffic | null) {
+  if (!traffic) return '服务端未下发流量信息'
+  const used = formatBytes(usedBytes(traffic))
+  const total = !traffic.total || traffic.total <= 0 ? '不限' : formatBytes(traffic.total)
+  const expire = traffic.expire
+    ? formatExpireTime(traffic) + (trafficExpired(traffic) ? '（已过期）' : '')
+    : '永不过期'
+  const fetchedAt = traffic.fetchedAt ? `，获取于 ${formatUpdatedAt(traffic.fetchedAt)}` : ''
+  return `已用 ${used} / 总量 ${total}，到期 ${expire}${fetchedAt}`
 }
 
 interface ChoiceCardProps {
@@ -187,13 +241,24 @@ export function SubscriptionView({
     applyMode(next)
   }
 
-  const cycleRefreshMinutes = (delta: 1 | -1) => {
+  const cycleDelayTestMinutes = (delta: 1 | -1) => {
     const options = config.refreshMinuteOptions
     if (options.length === 0 || busy !== null) return
     const current = Math.max(0, options.indexOf(config.refreshMinutes))
     const next = options[(current + delta + options.length) % options.length]
     if (next === config.refreshMinutes) return
-    void run('refresh-minutes', () => api.patchConfig({ refreshMinutes: next }))
+    void run('delay-test-minutes', () => api.patchConfig({ refreshMinutes: next }))
+  }
+
+  const cycleSubscriptionRefreshHours = (delta: 1 | -1) => {
+    const options = config.subscriptionRefreshHourOptions
+    if (options.length === 0 || busy !== null) return
+    const current = Math.max(0, options.indexOf(config.subscriptionRefreshHours))
+    const next = options[(current + delta + options.length) % options.length]
+    if (next === config.subscriptionRefreshHours) return
+    void run('subscription-refresh-hours', () =>
+      api.patchConfig({ subscriptionRefreshHours: next }),
+    )
   }
 
   const refreshSubscription = (target?: string) => {
@@ -331,9 +396,12 @@ export function SubscriptionView({
         if (activeField === 'mode') {
           event.preventDefault()
           cycleMode(delta)
-        } else if (activeField === 'refresh') {
+        } else if (activeField === 'delay-test') {
           event.preventDefault()
-          cycleRefreshMinutes(delta)
+          cycleDelayTestMinutes(delta)
+        } else if (activeField === 'subscription-refresh') {
+          event.preventDefault()
+          cycleSubscriptionRefreshHours(delta)
         }
         return
       }
@@ -346,8 +414,10 @@ export function SubscriptionView({
           cycleMode(1)
         } else if (activeField === 'rules') {
           rulesRef.current?.focus()
+        } else if (activeField === 'delay-test') {
+          cycleDelayTestMinutes(1)
         } else {
-          cycleRefreshMinutes(1)
+          cycleSubscriptionRefreshHours(1)
         }
         return
       }
@@ -377,6 +447,8 @@ export function SubscriptionView({
     config.proxyMode,
     config.refreshMinuteOptions,
     config.refreshMinutes,
+    config.subscriptionRefreshHourOptions,
+    config.subscriptionRefreshHours,
     config.subscriptionUrl,
     confirmDelete,
     confirmReset,
@@ -455,6 +527,8 @@ export function SubscriptionView({
               <TableHeader className="bg-muted">
                 <TableRow>
                   <TableHead>订阅地址</TableHead>
+                  <TableHead className="w-[120px] text-center">剩余流量</TableHead>
+                  <TableHead className="w-[120px] text-center">到期时间</TableHead>
                   <TableHead className="w-[150px] text-center">更新时间</TableHead>
                   <TableHead className="w-[148px] text-center">操作</TableHead>
                 </TableRow>
@@ -462,11 +536,12 @@ export function SubscriptionView({
               <TableBody>
                 {subscriptions.length === 0 ? (
                   <TableRow>
-                    <TableCell
-                      colSpan={3}
-                      className="h-20 text-center text-muted-foreground"
-                    >
-                      暂无订阅，填写订阅地址后点击「添加」
+                    <TableCell colSpan={5} className="h-[320px] p-0">
+                      <TableEmptyState
+                        illustration={<SubscriptionEmptyIllustration />}
+                        title="暂无订阅"
+                        description="填写订阅地址后点击「添加」"
+                      />
                     </TableCell>
                   </TableRow>
                 ) : (
@@ -488,8 +563,14 @@ export function SubscriptionView({
                         )}
                       </span>
                     )
+                    const remaining = formatRemainingTraffic(entry.traffic)
+                    const expire = formatExpireTime(entry.traffic)
+                    const expired = trafficExpired(entry.traffic)
                     return (
-                      <TableRow key={entry.url} className={cn(isCurrent && 'bg-muted/40')}>
+                      <TableRow
+                        key={entry.id || entry.url}
+                        className={cn(isCurrent && 'bg-muted/40')}
+                      >
                         <TableCell className="font-mono">
                           <div className="flex min-w-0 items-center gap-2">
                             {currentMarker}
@@ -518,6 +599,21 @@ export function SubscriptionView({
                               </span>
                             )}
                           </div>
+                        </TableCell>
+                        <TableCell
+                          className="text-center font-mono text-muted-foreground"
+                          title={trafficTitle(entry.traffic)}
+                        >
+                          {remaining}
+                        </TableCell>
+                        <TableCell
+                          className={cn(
+                            'text-center font-mono',
+                            expired ? 'text-destructive' : 'text-muted-foreground',
+                          )}
+                          title={trafficTitle(entry.traffic)}
+                        >
+                          {expire}
                         </TableCell>
                         <TableCell className="text-center font-mono text-muted-foreground">
                           {formatUpdatedAt(entry.updatedAt)}
@@ -699,12 +795,12 @@ export function SubscriptionView({
         variant="outline"
         className={cn(
           'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
-          activeField === 'refresh' && 'border-primary/50 ring-2 ring-primary/20',
+          activeField === 'delay-test' && 'border-primary/50 ring-2 ring-primary/20',
         )}
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <Timer className="h-4 w-4" /> 节点测速
+            <Timer className="h-4 w-4" /> 延迟检测
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
@@ -712,14 +808,48 @@ export function SubscriptionView({
             {config.refreshMinuteOptions.map((minutes) => (
               <ChoiceCard
                 key={minutes}
-                title={refreshLabel(minutes)}
+                title={delayTestLabel(minutes)}
                 selected={config.refreshMinutes === minutes}
                 disabled={busy !== null}
                 onClick={() => {
                   setActiveField(null)
                   if (config.refreshMinutes === minutes) return
-                  void run('refresh-minutes', () =>
+                  void run('delay-test-minutes', () =>
                     api.patchConfig({ refreshMinutes: minutes }),
+                  )
+                }}
+              />
+            ))}
+          </div>
+        </ItemContent>
+      </Item>
+
+      <Item
+        variant="outline"
+        className={cn(
+          'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
+          activeField === 'subscription-refresh' &&
+            'border-primary/50 ring-2 ring-primary/20',
+        )}
+      >
+        <ItemHeader className="basis-auto">
+          <ItemTitle className="flex items-center gap-2 text-base">
+            <RefreshCw className="h-4 w-4" /> 定时刷新
+          </ItemTitle>
+        </ItemHeader>
+        <ItemContent>
+          <div className="grid gap-3 sm:grid-cols-4">
+            {config.subscriptionRefreshHourOptions.map((hours) => (
+              <ChoiceCard
+                key={hours}
+                title={subscriptionRefreshHoursLabel(hours)}
+                selected={config.subscriptionRefreshHours === hours}
+                disabled={busy !== null}
+                onClick={() => {
+                  setActiveField(null)
+                  if (config.subscriptionRefreshHours === hours) return
+                  void run('subscription-refresh-hours', () =>
+                    api.patchConfig({ subscriptionRefreshHours: hours }),
                   )
                 }}
               />

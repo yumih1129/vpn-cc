@@ -84,9 +84,19 @@ export interface SkippedNode {
   reason: string
 }
 
+export interface SubscriptionTraffic {
+  upload: number
+  download: number
+  total: number
+  expire: number | null
+  fetchedAt: string | null
+}
+
 export interface SubscriptionEntry {
+  id: string
   url: string
   updatedAt: string | null
+  traffic?: SubscriptionTraffic | null
 }
 
 export interface SubscriptionInfo {
@@ -156,6 +166,8 @@ export interface ConfigSnapshot {
   captureModeLabel: string
   refreshMinutes: number
   refreshMinuteOptions: number[]
+  subscriptionRefreshHours: number
+  subscriptionRefreshHourOptions: number[]
   xrayConnMinutes: number
   coreType: string
   coreTypeLabel: string

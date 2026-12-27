@@ -18,6 +18,11 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { TableEmptyState } from '@/components/table-empty-state'
+import {
+  ConnectionsEmptyIllustration,
+  ConnectionsHistoryEmptyIllustration,
+  CoreStoppedIllustration,
+} from '@/components/table-empty-illustrations'
 import { formatBytes, formatClock } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
@@ -225,6 +230,15 @@ export function ConnectionsView({
                   <TableRow>
                     <TableCell colSpan={7} className="h-[320px] p-0">
                       <TableEmptyState
+                        illustration={
+                          history ? (
+                            <ConnectionsHistoryEmptyIllustration />
+                          ) : status.core.running ? (
+                            <ConnectionsEmptyIllustration />
+                          ) : (
+                            <CoreStoppedIllustration />
+                          )
+                        }
                         title={
                           history
                             ? '暂无访问日志'
@@ -234,9 +248,9 @@ export function ConnectionsView({
                         }
                         description={
                           history
-                            ? '当前没有 Xray 访问日志记录'
+                            ? '有新的访问记录后将在此显示'
                             : status.core.running
-                              ? '当前没有活动连接'
+                              ? '有新的连接后将在此显示'
                               : '启动核心后显示活动连接'
                         }
                       />

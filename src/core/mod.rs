@@ -23,11 +23,13 @@ use crate::config::mihomo::{write_mihomo_config, ConfigOptions};
 use crate::config::singbox::{write_singbox_config, SingBoxOptions};
 use crate::config::xray::{write_xray_config, XrayOptions, XraySchema};
 use crate::config::{
-    is_geoip_rule, is_geosite_rule, public_proxy, CaptureMode, NodeTags, ProxyMode, PublicNode,
+    is_geoip_rule, is_geosite_rule, public_proxy, CaptureMode, NodeTags, Proxy, ProxyMode,
+    PublicNode,
 };
 use crate::error::{AppError, AppResult};
 use crate::paths;
 use crate::redact::{redact, truncate_chars};
+use crate::runtime_lock::{acquire_runtime_file_lock, RuntimeFileLockGuard};
 use crate::store::{lock_store, now_iso, Store};
 use crate::system_proxy::{
     process_is_running, process_matches, process_name, terminate_process_if_matches, Platform,
@@ -468,6 +470,7 @@ struct CoreInner {
     version: String,
     last_error: String,
     delays: HashMap<String, (Option<u32>, bool)>,
+    delay_tested_at: HashMap<String, DelayRecord>,
     kill_tx: Option<oneshot::Sender<()>>,
     traffic_cancel: Option<watch::Sender<bool>>,
     traffic_task: Option<tokio::task::JoinHandle<()>>,
@@ -784,6 +787,7 @@ impl Default for CoreInner {
             version: String::new(),
             last_error: String::new(),
             delays: HashMap::new(),
+            delay_tested_at: HashMap::new(),
             kill_tx: None,
             traffic_cancel: None,
             traffic_task: None,
@@ -815,159 +819,128 @@ pub struct CoreOptions {
     pub controller_port: u16,
 }
 
-#[cfg(unix)]
-mod log_file_lock {
-    use std::fs::File;
-    use std::io;
-    use std::os::unix::io::AsRawFd;
+fn acquire_log_lock(runtime_dir: &Path) -> AppResult<RuntimeFileLockGuard> {
+    acquire_runtime_file_lock(
+        &runtime_dir.join("logs.lock"),
+        "等待运行日志锁超时，请稍后重试",
+    )
+}
 
-    const LOCK_EX: i32 = 2;
-    const LOCK_NB: i32 = 4;
-    const LOCK_UN: i32 = 8;
+fn acquire_delay_state_lock(runtime_dir: &Path) -> AppResult<RuntimeFileLockGuard> {
+    acquire_runtime_file_lock(
+        &runtime_dir.join("node-delay-state.lock"),
+        "等待节点延迟状态锁超时，请稍后重试",
+    )
+}
 
-    extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
+fn delay_state_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("node-delay-state.json")
+}
 
-    pub fn try_lock(file: &File) -> io::Result<bool> {
-        let result = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if result == 0 {
-            return Ok(true);
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DelayRecord {
+    tested_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredDelayRecord {
+    Legacy(i64),
+    Record(DelayRecord),
+}
+
+impl From<StoredDelayRecord> for DelayRecord {
+    fn from(value: StoredDelayRecord) -> Self {
+        match value {
+            StoredDelayRecord::Legacy(tested_at) => Self {
+                tested_at,
+                fingerprint: None,
+            },
+            StoredDelayRecord::Record(record) => record,
         }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::WouldBlock
-            || error.kind() == io::ErrorKind::Interrupted
-        {
-            Ok(false)
-        } else {
-            Err(error)
-        }
-    }
-
-    pub fn unlock(file: &File) {
-        let _ = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
     }
 }
 
-#[cfg(windows)]
-mod log_file_lock {
-    use std::ffi::c_void;
-    use std::fs::File;
-    use std::io;
-    use std::mem::zeroed;
-    use std::os::windows::io::AsRawHandle;
+fn parse_delay_state(text: &str) -> HashMap<String, DelayRecord> {
+    serde_json::from_str::<HashMap<String, StoredDelayRecord>>(text)
+        .map(|records| {
+            records
+                .into_iter()
+                .map(|(name, record)| (name, record.into()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
-    #[repr(C)]
-    struct Overlapped {
-        internal: usize,
-        internal_high: usize,
-        offset: u32,
-        offset_high: u32,
-        h_event: *mut c_void,
+fn read_delay_state(runtime_dir: &Path) -> HashMap<String, DelayRecord> {
+    std::fs::read_to_string(delay_state_path(runtime_dir))
+        .ok()
+        .map(|text| parse_delay_state(&text))
+        .unwrap_or_default()
+}
+
+fn proxy_fingerprint(proxy: &Proxy) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut hasher = Sha256::new();
+    if let Ok(bytes) = serde_json::to_vec(proxy) {
+        hasher.update(bytes);
     }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LockFileEx(
-            file: *mut c_void,
-            flags: u32,
-            reserved: u32,
-            bytes_low: u32,
-            bytes_high: u32,
-            overlapped: *mut Overlapped,
-        ) -> i32;
-        fn UnlockFileEx(
-            file: *mut c_void,
-            reserved: u32,
-            bytes_low: u32,
-            bytes_high: u32,
-            overlapped: *mut Overlapped,
-        ) -> i32;
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
     }
+    out
+}
 
-    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
-    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+fn merge_delay_record(
+    entries: &mut HashMap<String, DelayRecord>,
+    name: String,
+    record: DelayRecord,
+) {
+    match entries.get_mut(&name) {
+        Some(existing) => {
+            if record.tested_at > existing.tested_at {
+                existing.tested_at = record.tested_at;
+            }
+            if record.fingerprint.is_some() {
+                existing.fingerprint = record.fingerprint;
+            }
+        }
+        None => {
+            entries.insert(name, record);
+        }
+    }
+}
 
-    pub fn try_lock(file: &File) -> io::Result<bool> {
-        let mut overlapped = unsafe { zeroed::<Overlapped>() };
-        let locked = unsafe {
-            LockFileEx(
-                file.as_raw_handle() as *mut c_void,
-                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                0,
-                u32::MAX,
-                u32::MAX,
-                &mut overlapped,
-            )
+fn prune_delay_entries(
+    entries: &mut HashMap<String, DelayRecord>,
+    current: &HashMap<String, String>,
+) -> bool {
+    let mut changed = false;
+    entries.retain(|name, record| {
+        let Some(fingerprint) = current.get(name) else {
+            changed = true;
+            return false;
         };
-        if locked != 0 {
-            return Ok(true);
+        match record.fingerprint.as_deref() {
+            None => {
+                record.fingerprint = Some(fingerprint.clone());
+                changed = true;
+                true
+            }
+            Some(existing) if existing != fingerprint => {
+                changed = true;
+                false
+            }
+            Some(_) => true,
         }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(32) | Some(33) => Ok(false),
-            _ => Err(error),
-        }
-    }
-
-    pub fn unlock(file: &File) {
-        let mut overlapped = unsafe { zeroed::<Overlapped>() };
-        let _ = unsafe {
-            UnlockFileEx(
-                file.as_raw_handle() as *mut c_void,
-                0,
-                u32::MAX,
-                u32::MAX,
-                &mut overlapped,
-            )
-        };
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-mod log_file_lock {
-    use std::fs::File;
-    use std::io;
-
-    pub fn try_lock(_file: &File) -> io::Result<bool> {
-        Ok(true)
-    }
-
-    pub fn unlock(_file: &File) {}
-}
-
-struct LogLockGuard {
-    file: std::fs::File,
-}
-
-impl Drop for LogLockGuard {
-    fn drop(&mut self) {
-        log_file_lock::unlock(&self.file);
-    }
-}
-
-fn acquire_log_lock(runtime_dir: &Path) -> AppResult<LogLockGuard> {
-    if !runtime_dir.is_dir() {
-        std::fs::create_dir_all(runtime_dir)?;
-    }
-    let path = runtime_dir.join("logs.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&path)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut delay = Duration::from_millis(1);
-    loop {
-        if log_file_lock::try_lock(&file)? {
-            return Ok(LogLockGuard { file });
-        }
-        if Instant::now() >= deadline {
-            return Err(AppError::conflict("等待运行日志锁超时，请稍后重试"));
-        }
-        std::thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_millis(10));
-    }
+    });
+    changed
 }
 
 fn log_epoch_path(runtime_dir: &Path) -> PathBuf {
@@ -3474,8 +3447,22 @@ impl MihomoCore {
         let changed = {
             let mut store = lock_store(&self.store);
             if store.settings().capture_mode == CaptureMode::Tun {
-                store.set_capture_mode(CaptureMode::SystemProxy)?;
-                true
+                match store.set_capture_mode(CaptureMode::SystemProxy) {
+                    Ok(()) => true,
+                    Err(error) if error.code == 409 => {
+                        store.reload().map_err(|reload_error| {
+                            AppError::internal(format!(
+                                "TUN 模式配置还原冲突：{}；重新读取设置失败：{}",
+                                error.message, reload_error.message
+                            ))
+                        })?;
+                        if store.settings().capture_mode != CaptureMode::SystemProxy {
+                            return Err(error);
+                        }
+                        false
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 false
             }
@@ -4512,7 +4499,9 @@ impl MihomoCore {
 
     pub async fn test_node(&self, name: &str) -> AppResult<TestResult> {
         self.ensure_running().await?;
-        self.test_node_ready(name).await
+        let result = self.test_node_ready(name).await?;
+        self.persist_delay_results(std::slice::from_ref(&result));
+        Ok(result)
     }
 
     async fn test_node_ready(&self, name: &str) -> AppResult<TestResult> {
@@ -4528,6 +4517,7 @@ impl MihomoCore {
         let runtime_name = tags
             .tag(name)
             .ok_or_else(|| AppError::not_found("节点不存在或已被订阅更新移除"))?;
+        let fingerprint = self.current_proxy_fingerprint(name);
         let controller = self.controller()?;
         let encoded: String =
             url::form_urlencoded::byte_serialize(runtime_name.as_bytes()).collect();
@@ -4540,9 +4530,21 @@ impl MihomoCore {
                     .get("delay")
                     .and_then(|item| item.as_u64())
                     .unwrap_or(0) as u32;
-                self.lock()
-                    .delays
-                    .insert(name.to_string(), (Some(delay), true));
+                {
+                    let mut inner = self.lock();
+                    inner
+                        .delays
+                        .insert(name.to_string(), (Some(delay), true));
+                    if let Some(fingerprint) = fingerprint {
+                        inner.delay_tested_at.insert(
+                            name.to_string(),
+                            DelayRecord {
+                                tested_at: chrono::Local::now().timestamp(),
+                                fingerprint: Some(fingerprint),
+                            },
+                        );
+                    }
+                }
                 Ok(TestResult {
                     name: name.to_string(),
                     delay: Some(delay),
@@ -4567,6 +4569,38 @@ impl MihomoCore {
                 .map(|proxy| proxy.name.clone())
                 .collect()
         };
+        self.test_names(names).await
+    }
+
+    pub async fn test_due_all(self: &Arc<Self>, interval_secs: i64) -> AppResult<Vec<TestResult>> {
+        self.ensure_running().await?;
+        let all_names: Vec<String> = {
+            let store = lock_store(&self.store);
+            store
+                .settings()
+                .proxies
+                .iter()
+                .map(|proxy| proxy.name.clone())
+                .collect()
+        };
+        let tested_at = self.load_delay_tested_at();
+        let now = chrono::Local::now().timestamp();
+        let interval_secs = interval_secs.max(1);
+        let names: Vec<String> = all_names
+            .into_iter()
+            .filter(|name| {
+                tested_at
+                    .get(name)
+                    .is_none_or(|at| now.saturating_sub(*at) >= interval_secs)
+            })
+            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.test_names(names).await
+    }
+
+    async fn test_names(self: &Arc<Self>, names: Vec<String>) -> AppResult<Vec<TestResult>> {
         let results: Vec<TestResult> = if self.core_kind() == CoreKind::Xray {
             self.probe_xray_nodes(&names).await?
         } else {
@@ -4586,13 +4620,149 @@ impl MihomoCore {
             .buffer_unordered(TEST_CONCURRENCY);
             stream.collect().await
         };
+        self.persist_delay_results(&results);
         let nodes = self.list_nodes().await;
         let _ = self.events.send(CoreEvent::Nodes(nodes));
         Ok(results)
     }
 
+    fn current_proxy_fingerprints(&self) -> HashMap<String, String> {
+        let store = lock_store(&self.store);
+        store
+            .settings()
+            .proxies
+            .iter()
+            .map(|proxy| (proxy.name.clone(), proxy_fingerprint(proxy)))
+            .collect()
+    }
+
+    fn current_proxy_fingerprint(&self, name: &str) -> Option<String> {
+        let store = lock_store(&self.store);
+        store
+            .settings()
+            .proxies
+            .iter()
+            .find(|proxy| proxy.name == name)
+            .map(proxy_fingerprint)
+    }
+
+    fn load_delay_tested_at(&self) -> HashMap<String, i64> {
+        let current = self.current_proxy_fingerprints();
+        let _guard = match acquire_delay_state_lock(&self.runtime_dir) {
+            Ok(guard) => guard,
+            Err(_) => {
+                let mut inner = self.lock();
+                prune_delay_entries(&mut inner.delay_tested_at, &current);
+                return inner
+                    .delay_tested_at
+                    .iter()
+                    .map(|(name, record)| (name.clone(), record.tested_at))
+                    .collect();
+            }
+        };
+        let mut persisted = read_delay_state(&self.runtime_dir);
+        if prune_delay_entries(&mut persisted, &current) {
+            let path = delay_state_path(&self.runtime_dir);
+            if persisted.is_empty() {
+                let _ = std::fs::remove_file(path);
+            } else {
+                let _ = crate::store::atomic_write_json_compact(&path, &persisted);
+            }
+        }
+        let mut inner = self.lock();
+        prune_delay_entries(&mut inner.delay_tested_at, &current);
+        for (name, record) in persisted {
+            merge_delay_record(&mut inner.delay_tested_at, name, record);
+        }
+        inner
+            .delay_tested_at
+            .iter()
+            .map(|(name, record)| (name.clone(), record.tested_at))
+            .collect()
+    }
+
+    fn persist_delay_results(&self, results: &[TestResult]) {
+        let current = self.current_proxy_fingerprints();
+        let now = chrono::Local::now().timestamp();
+        let updates: HashMap<String, i64> = results
+            .iter()
+            .filter(|result| {
+                result.alive && result.delay.is_some() && current.contains_key(&result.name)
+            })
+            .map(|result| (result.name.clone(), now))
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        let result = (|| -> AppResult<()> {
+            let _guard = acquire_delay_state_lock(&self.runtime_dir)?;
+            let mut persisted = read_delay_state(&self.runtime_dir);
+            prune_delay_entries(&mut persisted, &current);
+            {
+                let inner = self.lock();
+                for (name, record) in &inner.delay_tested_at {
+                    let Some(fingerprint) = current.get(name) else {
+                        continue;
+                    };
+                    if record
+                        .fingerprint
+                        .as_deref()
+                        .is_some_and(|existing| existing != fingerprint)
+                    {
+                        continue;
+                    }
+                    let mut record = record.clone();
+                    record.fingerprint = Some(fingerprint.clone());
+                    merge_delay_record(&mut persisted, name.clone(), record);
+                }
+            }
+            for (name, tested_at) in &updates {
+                let Some(fingerprint) = current.get(name) else {
+                    continue;
+                };
+                match persisted.get_mut(name) {
+                    Some(entry) => {
+                        if *tested_at > entry.tested_at {
+                            entry.tested_at = *tested_at;
+                        }
+                        entry.fingerprint = Some(fingerprint.clone());
+                    }
+                    None => {
+                        persisted.insert(
+                            name.clone(),
+                            DelayRecord {
+                                tested_at: *tested_at,
+                                fingerprint: Some(fingerprint.clone()),
+                            },
+                        );
+                    }
+                }
+            }
+            crate::store::atomic_write_json_compact(&delay_state_path(&self.runtime_dir), &persisted)?;
+            let mut inner = self.lock();
+            prune_delay_entries(&mut inner.delay_tested_at, &current);
+            for (name, record) in persisted {
+                merge_delay_record(&mut inner.delay_tested_at, name, record);
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.add_log(
+                &format!("保存节点延迟时间失败：{}", error.message),
+                "warn",
+            );
+        }
+    }
+
     pub fn clear_delays(&self) {
-        self.lock().delays.clear();
+        {
+            let mut inner = self.lock();
+            inner.delays.clear();
+            inner.delay_tested_at.clear();
+        }
+        if let Ok(_guard) = acquire_delay_state_lock(&self.runtime_dir) {
+            let _ = std::fs::remove_file(delay_state_path(&self.runtime_dir));
+        }
     }
 
     async fn probe_xray_nodes(&self, names: &[String]) -> AppResult<Vec<TestResult>> {
@@ -4643,9 +4813,21 @@ impl MihomoCore {
                 }
             };
             for (proxy, delay) in batch.iter().zip(values) {
-                self.lock()
-                    .delays
-                    .insert(proxy.name.clone(), (delay, delay.is_some()));
+                {
+                    let mut inner = self.lock();
+                    if delay.is_some() {
+                        inner.delay_tested_at.insert(
+                            proxy.name.clone(),
+                            DelayRecord {
+                                tested_at: chrono::Local::now().timestamp(),
+                                fingerprint: Some(proxy_fingerprint(proxy)),
+                            },
+                        );
+                    }
+                    inner
+                        .delays
+                        .insert(proxy.name.clone(), (delay, delay.is_some()));
+                }
                 results.push(TestResult {
                     name: proxy.name.clone(),
                     delay,
@@ -5503,6 +5685,98 @@ mod tests {
             },
         );
         (core, dir)
+    }
+
+    #[test]
+    fn reset_tun_capture_mode_accepts_external_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-core-tun-reset-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let store = Arc::new(Mutex::new(
+            Store::in_directory(&dir).expect("加载设置"),
+        ));
+        lock_store(&store)
+            .set_capture_mode(CaptureMode::Tun)
+            .expect("写入 TUN 模式");
+        let mut external = Store::in_directory(&dir).expect("外部加载设置");
+        external
+            .set_capture_mode(CaptureMode::SystemProxy)
+            .expect("外部还原为系统代理");
+        let core = MihomoCore::new(
+            store,
+            CoreOptions {
+                core_path: None,
+                controller_port: 19090,
+            },
+        );
+        core.reset_tun_capture_mode().expect("外部已还原时不应冲突");
+        assert_eq!(
+            Store::in_directory(&dir)
+                .expect("重新加载设置")
+                .settings()
+                .capture_mode,
+            CaptureMode::SystemProxy
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delay_state_prunes_removed_and_changed_nodes() {
+        let mut entries = HashMap::from([
+            (
+                "A".to_string(),
+                DelayRecord {
+                    tested_at: 1,
+                    fingerprint: Some("old".to_string()),
+                },
+            ),
+            (
+                "B".to_string(),
+                DelayRecord {
+                    tested_at: 2,
+                    fingerprint: Some("fp-b".to_string()),
+                },
+            ),
+            (
+                "C".to_string(),
+                DelayRecord {
+                    tested_at: 3,
+                    fingerprint: None,
+                },
+            ),
+        ]);
+        let current = HashMap::from([
+            ("A".to_string(), "new".to_string()),
+            ("C".to_string(), "fp-c".to_string()),
+        ]);
+        assert!(prune_delay_entries(&mut entries, &current));
+        assert!(!entries.contains_key("A"));
+        assert!(!entries.contains_key("B"));
+        assert_eq!(
+            entries.get("C").and_then(|record| record.fingerprint.as_deref()),
+            Some("fp-c")
+        );
+        assert!(!prune_delay_entries(&mut entries, &current));
+    }
+
+    #[test]
+    fn delay_state_accepts_legacy_and_fingerprinted_records() {
+        let parsed =
+            parse_delay_state(r#"{"A":123,"B":{"testedAt":456,"fingerprint":"fp"}}"#);
+        assert_eq!(parsed.get("A").map(|record| record.tested_at), Some(123));
+        assert!(parsed
+            .get("A")
+            .is_some_and(|record| record.fingerprint.is_none()));
+        assert_eq!(parsed.get("B").map(|record| record.tested_at), Some(456));
+        assert_eq!(
+            parsed
+                .get("B")
+                .and_then(|record| record.fingerprint.as_deref()),
+            Some("fp")
+        );
     }
 
     #[test]

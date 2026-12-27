@@ -271,9 +271,20 @@ export function CoreView({
       return false
     }
     setUploadTarget(null)
-    void run(key, () =>
-      target.kind === 'geo' ? api.uploadGeo(items) : api.uploadCore(target.key, items),
-    )
+    void run(
+      key,
+      () => (target.kind === 'geo' ? api.uploadGeo(items) : api.uploadCore(target.key, items)),
+      { silentSuccess: true },
+    ).then((result) => {
+      if (!result || connected) return
+      const message = result.message
+      if (!message) return
+      if (result.level === 'warning' || (result.warnings?.length ?? 0) > 0) {
+        toast.warning(message)
+      } else {
+        toast.success(message)
+      }
+    })
     return true
   }
 

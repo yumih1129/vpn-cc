@@ -16,6 +16,7 @@ use crate::system_proxy::{
 const READY_TIMEOUT: Duration = Duration::from_secs(15);
 const READY_POLL: Duration = Duration::from_millis(120);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const PORT_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const ENDPOINT_TIMEOUT: Duration = Duration::from_millis(400);
 
@@ -169,6 +170,39 @@ pub fn read_info(path: &Path) -> Option<WebInfo> {
     serde_json::from_str(&content).ok()
 }
 
+fn read_info_for_stop(path: &Path) -> AppResult<Option<WebInfo>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(serde_json::from_str::<WebInfo>(&content).ok()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Err(
+            AppError::conflict(format!(
+                "无法读取 Web 服务信息文件 {}（可能由管理员/root 权限启动），请使用相同管理员权限执行 vpn-cc web stop",
+                path.display()
+            )),
+        ),
+        Err(error) => Err(AppError::internal(format!("读取 Web 服务信息失败：{error}"))),
+    }
+}
+
+fn lock_read_permission_denied(path: &Path) -> bool {
+    matches!(
+        fs::read_to_string(path),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+pub fn permission_conflict() -> Option<AppError> {
+    for path in [paths::web_path(), paths::web_lock_path()] {
+        if lock_read_permission_denied(&path) {
+            return Some(AppError::conflict(format!(
+                "无法读取 Web 服务状态文件 {}（可能由管理员/root 启动），请使用相同管理员权限管理 vpn-cc",
+                path.display()
+            )));
+        }
+    }
+    None
+}
+
 fn info_is_live(info: &WebInfo) -> bool {
     info_is_live_at(info, &paths::web_lock_path(), true)
 }
@@ -241,6 +275,68 @@ fn clear_info_if_matches(path: &Path, expected: &WebInfo) {
     let _ = crate::store::remove_file_if_matches(path, &content);
 }
 
+fn clear_lock_for_pid(lock_path: &Path, pid: u32) {
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return;
+    };
+    let Some(owner) = parse_lock_owner(&raw) else {
+        return;
+    };
+    if owner.pid != pid || lock_owner_is_live(&owner) {
+        return;
+    }
+    let _ = crate::store::remove_file_if_matches(lock_path, &raw);
+}
+
+fn clear_stale_lock(lock_path: &Path) {
+    let Ok(raw) = fs::read_to_string(lock_path) else {
+        return;
+    };
+    let Some(owner) = parse_lock_owner(&raw) else {
+        return;
+    };
+    if lock_owner_is_live(&owner) {
+        return;
+    }
+    let _ = crate::store::remove_file_if_matches(lock_path, &raw);
+}
+
+fn web_port_accepting(port: u16) -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpStream::connect_timeout(&address, Duration::from_millis(150)) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => false,
+        Err(_) => crate::core::proc::listening(&[port]).contains(&port),
+    }
+}
+
+pub fn web_port_available(port: u16) -> bool {
+    if web_port_accepting(port) {
+        return false;
+    }
+    #[cfg(not(windows))]
+    {
+        TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        !crate::core::proc::listening(&[port]).contains(&port)
+    }
+}
+
+pub async fn wait_web_port_released(port: u16, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if web_port_available(port) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 pub fn generate_token() -> AppResult<String> {
     let mut bytes = [0u8; 16];
     getrandom::getrandom(&mut bytes)
@@ -299,7 +395,7 @@ fn ensure_web_port_available(port: u16) -> AppResult<()> {
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(AppError::conflict(
-            format!("Web 端口 {port} 已被占用；可关闭占用程序或使用 --web-port 指定其他端口"),
+            format!("Web 端口 {port} 已被占用；可关闭占用程序或使用 --web-port 指定其他端口；如由管理员/root 启动 vpn-cc，请使用相同权限执行 vpn-cc web stop"),
         )),
         Err(error) => Err(AppError::internal(format!(
             "Web 端口 {port} 启动失败：{error}"
@@ -344,6 +440,9 @@ pub async fn launch(
     log_path: &Path,
     launch_source: &str,
 ) -> AppResult<LaunchOutcome> {
+    if let Some(error) = permission_conflict() {
+        return Err(error);
+    }
     if let Some(info) = live_info() {
         if info.port != port {
             return Err(AppError::conflict(format!(
@@ -400,6 +499,7 @@ pub async fn launch(
                         clear_info_if_matches(&paths::web_path(), &info);
                     }
                 }
+                clear_lock_for_pid(&paths::web_lock_path(), child);
             }
             if let Some(info) = live_info() {
                 if info.port == port {
@@ -446,16 +546,30 @@ async fn stop_with_paths(
     lock_path: &Path,
     request_path: &Path,
 ) -> AppResult<Option<u32>> {
-    let Some(info) = read_info(info_path) else {
+    let Some(info) = read_info_for_stop(info_path)? else {
+        if lock_read_permission_denied(lock_path) {
+            return Err(AppError::conflict(format!(
+                "无法读取 Web 服务锁文件 {}（可能由管理员/root 权限启动），请使用相同管理员权限执行 vpn-cc web stop",
+                lock_path.display()
+            )));
+        }
         if lock_has_live_holder(lock_path) {
             return Err(unverified_stop_conflict(None, lock_path));
         }
         clear_info_at(info_path, 0);
+        clear_stale_lock(lock_path);
         return Ok(None);
     };
+    if lock_read_permission_denied(lock_path) {
+        return Err(AppError::conflict(format!(
+            "无法读取 Web 服务锁文件 {}（可能由管理员/root 权限启动），请使用相同管理员权限执行 vpn-cc web stop",
+            lock_path.display()
+        )));
+    }
     if !info_identity_live_at(&info, lock_path, true) {
         if info_is_stale_at(&info, lock_path) {
             clear_info_at(info_path, 0);
+            clear_lock_for_pid(lock_path, info.pid);
             if let Some(request) = daemon::read_request(request_path) {
                 if request.owner_pid == info.pid
                     && request.owner_process_start.as_deref().unwrap_or("")
@@ -526,6 +640,13 @@ async fn stop_with_paths(
     daemon::clear_request_if_matches(request_path, &request);
     if stopped {
         clear_info_if_matches(info_path, &info);
+        clear_lock_for_pid(lock_path, info.pid);
+        if info.port != 0 && !wait_web_port_released(info.port, PORT_RELEASE_TIMEOUT).await {
+            return Err(AppError::conflict(format!(
+                "Web 服务（PID {}）已停止，但端口 {} 仍被占用，请检查占用进程",
+                info.pid, info.port
+            )));
+        }
         Ok(Some(info.pid))
     } else {
         Err(AppError::conflict(format!(
@@ -920,6 +1041,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waits_for_web_port_release() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("绑定测试端口");
+        let port = listener.local_addr().unwrap().port();
+        assert!(!web_port_available(port));
+        assert!(!wait_web_port_released(port, Duration::from_millis(80)).await);
+        drop(listener);
+        assert!(wait_web_port_released(port, Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
     async fn wait_exit_rejects_reused_pid_identity() {
         let pid = std::process::id();
         assert!(wait_exit(pid, "previous-instance", Duration::ZERO).await);
@@ -981,6 +1112,13 @@ mod tests {
         info.pid = 999_999;
         info.process_start = "dead".to_string();
         write_info(&info_path, &info);
+        write_lock(
+            &lock_path,
+            &WebLockOwner {
+                pid: info.pid,
+                process_start: Some("dead".to_string()),
+            },
+        );
         assert_eq!(
             stop_with_paths(&info_path, &lock_path, &request_path)
                 .await
@@ -988,5 +1126,6 @@ mod tests {
             None
         );
         assert!(!info_path.exists());
+        assert!(!lock_path.exists());
     }
 }

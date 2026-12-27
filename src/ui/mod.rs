@@ -13,8 +13,9 @@ use tokio::sync::mpsc;
 
 use crate::app::{
     background_bootstrap, background_check_updates, background_detect_platform, background_geo,
-    background_probe_mirrors, background_probe_version, App, BackgroundFuture, BackgroundResult,
-    CommandOutcome, InstallProgress, InstallTarget, ToastLevel, View,
+    background_probe_mirrors, background_probe_version, background_refresh_subscription, App,
+    BackgroundFuture, BackgroundResult, CommandOutcome, InstallProgress, InstallTarget,
+    ToastLevel, View,
 };
 use crate::config::PublicNode;
 use crate::core::{geo, Connections, CoreEvent, CoreState, MihomoCore};
@@ -284,6 +285,7 @@ fn spawn_install(
             message: format!("{} 已有下载任务进行中", target.label()),
             refresh: true,
             settings_saved: false,
+            subscription_refresh_failed: false,
             install_failed: Some((target, "已有下载任务进行中".to_string())),
             core_version: None,
             platform_info: None,
@@ -433,6 +435,7 @@ fn spawn_install(
                 message,
                 refresh: true,
                 settings_saved: false,
+                subscription_refresh_failed: false,
                 install_failed,
                 core_version: None,
                 platform_info: None,
@@ -449,6 +452,7 @@ fn spawn_node_test(
     core: Arc<MihomoCore>,
     sender: &mpsc::UnboundedSender<UiEvent>,
     busy: &Arc<AtomicBool>,
+    interval_secs: i64,
 ) -> bool {
     if busy.swap(true, Ordering::SeqCst) {
         return false;
@@ -457,7 +461,7 @@ fn spawn_node_test(
     let sender = sender.clone();
     let busy = busy.clone();
     tokio::spawn(async move {
-        let _ = core.test_all().await;
+        let _ = core.test_due_all(interval_secs).await;
         let nodes = core.list_nodes().await;
         busy.store(false, Ordering::SeqCst);
         let _ = sender.send(UiEvent::Nodes(nodes));
@@ -488,6 +492,7 @@ fn control_result(
         message,
         refresh,
         settings_saved,
+        subscription_refresh_failed: false,
         core_version: None,
         platform_info: None,
         mirror_probe: None,
@@ -626,7 +631,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         );
     }
     spawn_command(
-        background_bootstrap(core.clone(), store),
+        background_bootstrap(core.clone(), store.clone()),
         app.background_generation(),
         &sender,
     );
@@ -636,8 +641,12 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     fast_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_view = app.view;
     let mut last_running = false;
+    let mut last_refresh_minutes: Option<u32> = None;
     let mut node_test_pending = false;
     let mut node_test_at: Option<tokio::time::Instant> = None;
+    let subscription_scheduler = Arc::new(Mutex::new(
+        crate::service::scheduler::SubscriptionRefreshScheduler::new(),
+    ));
     let mut nodes_refresh_pending = false;
     let mut lan_pending = false;
     let mut external_logs_tick = 0u32;
@@ -806,24 +815,87 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 }
             }
             let running = app.status.state == CoreState::Running;
+            let owns_core = app.core.owns_core_process();
+            let refresh_minutes = app.refresh_minutes().max(1);
+            let minutes_changed =
+                last_refresh_minutes.is_some_and(|last| last != refresh_minutes);
+            last_refresh_minutes = Some(refresh_minutes);
             if running && !last_running {
                 node_test_pending = true;
                 node_test_at = None;
-            }
-            last_running = running;
-            if !running {
+            } else if !running {
                 node_test_pending = false;
                 node_test_at = None;
+            } else if minutes_changed {
+                node_test_at = Some(
+                    tokio::time::Instant::now()
+                        + Duration::from_secs(u64::from(refresh_minutes) * 60),
+                );
             }
-            if running {
+            last_running = running;
+            if running && owns_core {
                 let due = node_test_pending
                     || node_test_at.is_some_and(|at| tokio::time::Instant::now() >= at);
-                if due && spawn_node_test(app.core.clone(), &sender, &node_test_busy) {
+                if due
+                    && spawn_node_test(
+                        app.core.clone(),
+                        &sender,
+                        &node_test_busy,
+                        i64::from(refresh_minutes) * 60,
+                    )
+                {
                     node_test_pending = false;
                     node_test_at = Some(
                         tokio::time::Instant::now()
-                            + Duration::from_secs(app.refresh_minutes() as u64 * 60),
+                            + Duration::from_secs(u64::from(refresh_minutes) * 60),
                     );
+                }
+            } else if running && !owns_core {
+                node_test_pending = false;
+                node_test_at = None;
+            }
+            if running && owns_core {
+                let due = {
+                    let mut state = subscription_scheduler
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    state.due(&app.store)
+                };
+                if due {
+                    let url = {
+                        let store = lock_store(&app.store);
+                        store.settings().subscription_url.clone()
+                    };
+                    let future = background_refresh_subscription(
+                        app.core.clone(),
+                        app.store.clone(),
+                        url,
+                        app.action_lock.clone(),
+                    );
+                    let scheduler = subscription_scheduler.clone();
+                    let store = app.store.clone();
+                    let core_state = app.core.clone();
+                    let sender = sender.clone();
+                    let generation = app.background_generation();
+                    tokio::spawn(async move {
+                        let result = future.await;
+                        {
+                            let mut state = scheduler
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner());
+                            if result.subscription_refresh_failed {
+                                if let Err(message) = state.failure(
+                                    &store,
+                                    crate::service::scheduler::can_retry(&core_state),
+                                ) {
+                                    eprintln!("[vpn-cc] 保存下次刷新时间失败：{message}");
+                                }
+                            } else {
+                                state.success();
+                            }
+                        }
+                        let _ = sender.send(UiEvent::Background(generation, result));
+                    });
                 }
             }
             if dirty && last_draw.elapsed() >= MIN_FRAME_INTERVAL {

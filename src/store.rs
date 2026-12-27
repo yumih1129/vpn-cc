@@ -11,6 +11,8 @@ use crate::config::{
 };
 use crate::core::CoreKind;
 use crate::error::{AppError, AppResult};
+use crate::subscription::id::next_subscription_id;
+use crate::subscription::userinfo::SubscriptionTraffic;
 use crate::subscription::SubResult;
 
 pub fn now_iso() -> String {
@@ -19,8 +21,31 @@ pub fn now_iso() -> String {
         .to_string()
 }
 
+pub fn iso_after_secs(seconds: i64) -> String {
+    (chrono::Local::now() + chrono::Duration::seconds(seconds))
+        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+        .to_string()
+}
+
+pub fn next_refresh_at_for_hours(hours: u32) -> Option<String> {
+    (hours > 0).then(|| iso_after_secs(i64::from(hours) * 3600))
+}
+
+pub fn subscription_config_fingerprint(settings: &Settings) -> serde_json::Value {
+    serde_json::to_value((
+        &settings.proxies,
+        &settings.profile_yaml,
+        &settings.rules,
+        settings.rules_override,
+        &settings.selected_node,
+    ))
+    .unwrap_or(serde_json::Value::Null)
+}
+
 pub const REFRESH_MINUTE_OPTIONS: [u32; 3] = [15, 30, 60];
 pub const DEFAULT_REFRESH_MINUTES: u32 = 30;
+pub const SUBSCRIPTION_REFRESH_HOUR_OPTIONS: [u32; 4] = [0, 6, 12, 24];
+pub const DEFAULT_SUBSCRIPTION_REFRESH_HOURS: u32 = 0;
 pub const DEFAULT_XRAY_CONN_MINUTES: u32 = 5;
 pub const MAX_XRAY_CONN_MINUTES: u32 = 60;
 pub const MAX_SUBSCRIPTIONS: usize = 50;
@@ -34,12 +59,57 @@ pub fn refresh_period_label(minutes: u32) -> String {
     }
 }
 
+pub fn subscription_refresh_hours_label(hours: u32) -> String {
+    if hours == 0 {
+        "关闭".to_string()
+    } else {
+        format!("{hours} 小时")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionEntry {
+    #[serde(default)]
+    pub id: String,
     pub url: String,
     #[serde(default)]
     pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<SubscriptionTraffic>,
+}
+
+fn current_subscription_updated_at(settings: &Settings) -> Option<&str> {
+    settings
+        .subscriptions
+        .iter()
+        .find(|entry| entry.url == settings.subscription_url)
+        .and_then(|entry| entry.updated_at.as_deref())
+}
+
+fn new_unique_subscription_id(existing: &[SubscriptionEntry]) -> String {
+    loop {
+        let candidate = next_subscription_id();
+        if !existing
+            .iter()
+            .any(|entry| !entry.id.is_empty() && entry.id == candidate)
+        {
+            return candidate;
+        }
+    }
+}
+
+fn normalize_traffic(traffic: Option<SubscriptionTraffic>) -> Option<SubscriptionTraffic> {
+    let mut traffic = traffic?;
+    if traffic.expire == Some(0) {
+        traffic.expire = None;
+    }
+    let fetched_at = traffic.fetched_at.take().and_then(|value| {
+        let trimmed = value.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+    traffic.fetched_at = fetched_at;
+    Some(traffic)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -67,6 +137,7 @@ pub struct Settings {
     pub skipped: Vec<SkippedNode>,
     pub core_type: CoreKind,
     pub refresh_minutes: u32,
+    pub subscription_refresh_hours: u32,
     pub xray_conn_minutes: u32,
     pub mirrors: Vec<String>,
     pub mirror_mode: crate::install::MirrorMode,
@@ -94,6 +165,7 @@ impl Default for Settings {
             skipped: Vec::new(),
             core_type: CoreKind::default(),
             refresh_minutes: DEFAULT_REFRESH_MINUTES,
+            subscription_refresh_hours: DEFAULT_SUBSCRIPTION_REFRESH_HOURS,
             xray_conn_minutes: DEFAULT_XRAY_CONN_MINUTES,
             mirrors: crate::install::default_mirrors(),
             mirror_mode: crate::install::MirrorMode::default(),
@@ -111,6 +183,43 @@ pub struct SubscriptionSummary {
     pub subscriptions: Vec<SubscriptionEntry>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StoreFileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl StoreFileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+const FULL_DIGEST_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(0);
+#[cfg(not(test))]
+const FULL_DIGEST_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Store {
     settings: Settings,
     file_path: PathBuf,
@@ -120,6 +229,9 @@ pub struct Store {
     backup_protected: std::sync::atomic::AtomicBool,
     future_version: std::sync::atomic::AtomicBool,
     missing_reads: std::sync::atomic::AtomicU32,
+    file_stamp: Mutex<Option<StoreFileStamp>>,
+    last_digest_check: Mutex<Option<std::time::Instant>>,
+    loaded: bool,
 }
 
 fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -150,6 +262,12 @@ pub fn resolve_subscription_index(entries: &[SubscriptionEntry], target: &str) -
         if number >= 1 && number <= entries.len() {
             return Some(number - 1);
         }
+    }
+    if let Some(index) = entries
+        .iter()
+        .position(|entry| !entry.id.is_empty() && entry.id.as_str() == target)
+    {
+        return Some(index);
     }
     let needle = target.trim_end_matches('/').to_ascii_lowercase();
     entries.iter().position(|entry| {
@@ -195,6 +313,9 @@ impl Store {
             backup_protected: std::sync::atomic::AtomicBool::new(false),
             future_version: std::sync::atomic::AtomicBool::new(false),
             missing_reads: std::sync::atomic::AtomicU32::new(0),
+            file_stamp: Mutex::new(None),
+            last_digest_check: Mutex::new(None),
+            loaded: false,
         };
         if file_path != legacy_path
             && !legacy_path.as_os_str().is_empty()
@@ -226,6 +347,7 @@ impl Store {
     }
 
     fn normalize_settings(mut settings: Settings) -> (Settings, bool, Option<String>) {
+        let mut migrated = false;
         if settings.rules.is_empty() {
             if let Some(profile) = settings.profile_yaml.as_deref() {
                 let extracted = crate::config::profile::extract_rules(profile);
@@ -245,26 +367,52 @@ impl Store {
         if !REFRESH_MINUTE_OPTIONS.contains(&settings.refresh_minutes) {
             settings.refresh_minutes = DEFAULT_REFRESH_MINUTES;
         }
+        if !SUBSCRIPTION_REFRESH_HOUR_OPTIONS.contains(&settings.subscription_refresh_hours) {
+            settings.subscription_refresh_hours = DEFAULT_SUBSCRIPTION_REFRESH_HOURS;
+            migrated = true;
+        }
         if settings.xray_conn_minutes == 0 || settings.xray_conn_minutes > MAX_XRAY_CONN_MINUTES {
             settings.xray_conn_minutes = DEFAULT_XRAY_CONN_MINUTES;
         }
-        let mut migrated = false;
         let raw_subscriptions = std::mem::take(&mut settings.subscriptions);
         let mut subscriptions: Vec<SubscriptionEntry> = Vec::new();
+        let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for entry in raw_subscriptions {
-            let url = entry.url.trim().to_string();
+            let SubscriptionEntry {
+                id: raw_id,
+                url: raw_url,
+                updated_at,
+                traffic,
+            } = entry;
+            let url = raw_url.trim().to_string();
             if url.is_empty() || subscriptions.iter().any(|item| item.url == url) {
                 migrated = true;
                 continue;
             }
-            if url != entry.url {
+            if url != raw_url {
                 migrated = true;
             }
-            let updated_at = entry.updated_at.and_then(|value| {
+            let mut id = raw_id.trim().to_string();
+            if id.is_empty() || !used_ids.insert(id.clone()) {
+                id = new_unique_subscription_id(&subscriptions);
+                used_ids.insert(id.clone());
+                migrated = true;
+            }
+            let original_traffic = traffic.clone();
+            let normalized_traffic = normalize_traffic(traffic);
+            if normalized_traffic != original_traffic {
+                migrated = true;
+            }
+            let updated_at = updated_at.and_then(|value| {
                 let trimmed = value.trim().to_string();
                 (!trimmed.is_empty()).then_some(trimmed)
             });
-            subscriptions.push(SubscriptionEntry { url, updated_at });
+            subscriptions.push(SubscriptionEntry {
+                id,
+                url,
+                updated_at,
+                traffic: normalized_traffic,
+            });
         }
         let current_url = settings.subscription_url.trim().to_string();
         if current_url != settings.subscription_url {
@@ -288,11 +436,14 @@ impl Store {
                 migrated = true;
             }
         } else {
+            let id = new_unique_subscription_id(&subscriptions);
             subscriptions.insert(
                 0,
                 SubscriptionEntry {
+                    id,
                     url: settings.subscription_url.clone(),
                     updated_at: settings.updated_at.clone(),
+                    traffic: None,
                 },
             );
             migrated = true;
@@ -395,9 +546,13 @@ impl Store {
             return Ok(());
         }
         let backup_path = backup_path_for(&self.file_path);
-        let recovered = fs::read_to_string(&backup_path)
-            .ok()
-            .and_then(|body| serde_json::from_str::<Settings>(&body).ok());
+        let backup_body = fs::read_to_string(&backup_path).ok();
+        let recovered = backup_body
+            .as_deref()
+            .and_then(|body| serde_json::from_str::<Settings>(body).ok());
+        let recovered_legacy = backup_body
+            .as_deref()
+            .and_then(crate::subscription::schedule::legacy_next_refresh_at);
         let mut future = false;
         self.warning = Some(match recovered {
             Some(parsed) => {
@@ -433,19 +588,133 @@ impl Store {
             .store(future, std::sync::atomic::Ordering::SeqCst);
         if !future {
             let _ = self.save();
+            let _ = self.reconcile_subscription_schedule(recovered_legacy.as_deref(), false);
+        }
+        Ok(())
+    }
+
+    fn current_file_stamp(&self) -> Option<StoreFileStamp> {
+        fs::metadata(&self.file_path)
+            .ok()
+            .map(|meta| StoreFileStamp::from_metadata(&meta))
+    }
+
+    fn record_file_stamp(&self, stamp: Option<StoreFileStamp>) {
+        if let Ok(mut guard) = self.file_stamp.lock() {
+            *guard = stamp;
+        }
+        if let Ok(mut guard) = self.last_digest_check.lock() {
+            *guard = Some(std::time::Instant::now());
+        }
+    }
+
+    fn refresh_file_stamp(&self) {
+        let stamp = self.current_file_stamp();
+        self.record_file_stamp(stamp);
+    }
+
+    fn file_stamp_recently_checked(&self, stamp: StoreFileStamp) -> bool {
+        let cached = self
+            .file_stamp
+            .lock()
+            .ok()
+            .and_then(|guard| *guard);
+        if cached != Some(stamp) {
+            return false;
+        }
+        self.last_digest_check
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .is_some_and(|at| at.elapsed() < FULL_DIGEST_CHECK_INTERVAL)
+    }
+
+    fn note_missing_reload(&self) -> bool {
+        let missing = self
+            .missing_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if self
+            .existed_on_disk
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && missing >= 2
+        {
+            self.backup_protected
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.existed_on_disk
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && missing >= 2
+    }
+
+    fn apply_loaded_content(&mut self, content: String) -> AppResult<()> {
+        let legacy_next_refresh =
+            crate::subscription::schedule::legacy_next_refresh_at(&content);
+        let parsed: Settings = match serde_json::from_str(&content) {
+            Ok(parsed) => parsed,
+            Err(_) => return self.recover_corrupt(&content),
+        };
+        let (settings, mut migrated, future_warning) = Self::normalize_settings(parsed);
+        if legacy_next_refresh.is_some() {
+            migrated = true;
+        }
+        let previous = self.settings.clone();
+        let was_loaded = self.loaded;
+        let schedule_changed = was_loaded
+            && (previous.subscription_refresh_hours != settings.subscription_refresh_hours
+                || previous.subscription_url != settings.subscription_url
+                || current_subscription_updated_at(&previous)
+                    != current_subscription_updated_at(&settings));
+        self.missing_reads
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let future = future_warning.is_some();
+        if let Some(warning) = future_warning {
+            self.warning = Some(warning);
+        }
+        self.settings = settings;
+        self.existed_on_disk
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.backup_protected
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.future_version
+            .store(future, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut digest) = self.saved_digest.lock() {
+            *digest = Some(digest_bytes(content.as_bytes()));
+        }
+        if migrated && !future {
+            self.save()?;
+        }
+        if !future {
+            self.reconcile_subscription_schedule(
+                legacy_next_refresh.as_deref(),
+                schedule_changed,
+            )?;
         }
         Ok(())
     }
 
     fn read(&mut self) -> AppResult<()> {
+        let result = self.read_inner();
+        if result.is_ok() {
+            self.loaded = true;
+            self.refresh_file_stamp();
+        }
+        result
+    }
+
+    fn read_inner(&mut self) -> AppResult<()> {
         let content = match Self::read_text_with_retry(&self.file_path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let backup_path = backup_path_for(&self.file_path);
-                if let Some(parsed) = fs::read_to_string(&backup_path)
-                    .ok()
-                    .and_then(|body| serde_json::from_str::<Settings>(&body).ok())
+                let backup_body = fs::read_to_string(&backup_path).ok();
+                if let Some(parsed) = backup_body
+                    .as_deref()
+                    .and_then(|body| serde_json::from_str::<Settings>(body).ok())
                 {
+                    let legacy_next_refresh = backup_body
+                        .as_deref()
+                        .and_then(crate::subscription::schedule::legacy_next_refresh_at);
                     let (settings, _migrated, future_warning) = Self::normalize_settings(parsed);
                     let future = future_warning.is_some();
                     self.settings = settings;
@@ -466,6 +735,10 @@ impl Store {
                         .store(future, std::sync::atomic::Ordering::SeqCst);
                     if !future {
                         let _ = self.save();
+                        let _ = self.reconcile_subscription_schedule(
+                            legacy_next_refresh.as_deref(),
+                            false,
+                        );
                     }
                     return Ok(());
                 }
@@ -479,48 +752,61 @@ impl Store {
                     .store(false, std::sync::atomic::Ordering::SeqCst);
                 self.future_version
                     .store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.reconcile_subscription_schedule(None, false);
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
         };
-        let parsed: Settings = match serde_json::from_str(&content) {
-            Ok(parsed) => parsed,
-            Err(_) => return self.recover_corrupt(&content),
-        };
-        let (settings, migrated, future_warning) = Self::normalize_settings(parsed);
-        self.missing_reads
-            .store(0, std::sync::atomic::Ordering::SeqCst);
-        let future = future_warning.is_some();
-        if let Some(warning) = future_warning {
-            self.warning = Some(warning);
-        }
-        self.settings = settings;
-        self.existed_on_disk
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.backup_protected
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        self.future_version
-            .store(future, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut digest) = self.saved_digest.lock() {
-            *digest = Some(digest_bytes(content.as_bytes()));
-        }
-        if migrated && !future {
-            self.save()?;
-        }
-        Ok(())
+        self.apply_loaded_content(content)
     }
 
     pub fn reload(&mut self) -> AppResult<()> {
         self.read()
     }
 
-    pub fn settings_digest(&self) -> Option<[u8; 32]> {
-        use sha2::{Digest, Sha256};
-
-        let body = json_body(&self.settings).ok()?;
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&Sha256::digest(body.as_bytes()));
-        Some(digest)
+    pub fn reload_if_changed(&mut self) -> AppResult<(bool, Option<String>)> {
+        let metadata = match fs::metadata(&self.file_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !self.needs_reload() {
+                    return Ok((false, None));
+                }
+                self.reload()?;
+                return Ok((true, self.take_warning()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let stamp = StoreFileStamp::from_metadata(&metadata);
+        if self.file_stamp_recently_checked(stamp) {
+            self.missing_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            return Ok((false, None));
+        }
+        let content = match Self::read_text_with_retry(&self.file_path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !self.needs_reload() {
+                    return Ok((false, None));
+                }
+                self.reload()?;
+                return Ok((true, self.take_warning()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let new_digest = digest_bytes(content.as_bytes());
+        let saved = *self
+            .saved_digest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if saved == Some(new_digest) {
+            self.missing_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.record_file_stamp(Some(stamp));
+            return Ok((false, None));
+        }
+        self.apply_loaded_content(content)?;
+        self.refresh_file_stamp();
+        Ok((true, self.take_warning()))
     }
 
     pub fn settings(&self) -> &Settings {
@@ -529,15 +815,81 @@ impl Store {
 
     pub fn replace_settings(&mut self, settings: Settings) -> AppResult<()> {
         let previous = self.settings.clone();
+        let schedule_changed = previous.subscription_refresh_hours
+            != settings.subscription_refresh_hours
+            || previous.subscription_url != settings.subscription_url
+            || current_subscription_updated_at(&previous)
+                != current_subscription_updated_at(&settings);
         self.settings = settings;
-        self.persist(previous)
+        self.persist(previous.clone())?;
+        if let Err(error) = self.reconcile_subscription_schedule(None, schedule_changed) {
+            self.rollback_settings(previous);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn file_path(&self) -> &Path {
         &self.file_path
     }
 
+    fn write_subscription_schedule(&self, stamp: Option<String>) -> AppResult<()> {
+        let active = self.settings.subscription_refresh_hours > 0
+            && !self.settings.subscription_url.trim().is_empty();
+        let next = if active { stamp } else { None };
+        crate::subscription::schedule::write_next_refresh_at(&self.file_path, next)
+    }
+
+    fn reconcile_subscription_schedule(
+        &self,
+        legacy: Option<&str>,
+        force: bool,
+    ) -> AppResult<()> {
+        if self
+            .future_version
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        let current_url = self.settings.subscription_url.trim();
+        let hours = if current_url.is_empty() {
+            0
+        } else {
+            self.settings.subscription_refresh_hours
+        };
+        let updated_at = current_subscription_updated_at(&self.settings);
+        crate::subscription::schedule::reconcile(
+            &self.file_path,
+            hours,
+            updated_at,
+            legacy,
+            force,
+        )
+    }
+
+    pub fn subscription_next_refresh_at(&self) -> Option<String> {
+        if self.settings.subscription_refresh_hours == 0
+            || self.settings.subscription_url.trim().is_empty()
+        {
+            return None;
+        }
+        crate::subscription::schedule::read_next_refresh_at(&self.file_path)
+    }
+
     pub fn needs_reload(&self) -> bool {
+        let metadata = match fs::metadata(&self.file_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.note_missing_reload();
+            }
+            Err(_) => return false,
+        };
+        let stamp = StoreFileStamp::from_metadata(&metadata);
+        if self.file_stamp_recently_checked(stamp) {
+            self.missing_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            return false;
+        }
         match fs::read(&self.file_path) {
             Ok(bytes) => {
                 self.missing_reads
@@ -546,29 +898,19 @@ impl Store {
                     .saved_digest
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match saved {
+                let changed = match saved {
                     Some(saved) => digest_bytes(&bytes) != saved,
                     None => !self
                         .existed_on_disk
                         .load(std::sync::atomic::Ordering::SeqCst),
+                };
+                if !changed {
+                    self.record_file_stamp(Some(stamp));
                 }
+                changed
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let missing = self
-                    .missing_reads
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    + 1;
-                if self
-                    .existed_on_disk
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    && missing >= 2
-                {
-                    self.backup_protected
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                }
-                self.existed_on_disk
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    && missing >= 2
+                self.note_missing_reload()
             }
             Err(_) => false,
         }
@@ -611,30 +953,45 @@ impl Store {
                 "设置文件已被其他进程创建或修改，请先刷新后重试",
             ));
         }
-        if existed && self.file_path.is_file() {
-            let disk = fs::read(&self.file_path).unwrap_or_default();
-            let disk_digest = digest_bytes(&disk);
-            let base = self
+        let disk = if existed && self.file_path.is_file() {
+            let bytes = fs::read(&self.file_path).unwrap_or_default();
+            let digest = digest_bytes(&bytes);
+            let base = *self
                 .saved_digest
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(base) = *base {
-                if base != disk_digest {
+            if let Some(base) = base {
+                if base != digest {
                     return Err(AppError::conflict(
                         "设置文件已被其他进程修改，请先刷新后重试",
                     ));
                 }
             }
-            drop(base);
+            Some((bytes, digest))
+        } else {
+            None
+        };
+        let body = json_body(&self.settings)?;
+        let body_digest = digest_bytes(body.as_bytes());
+        if let Some((_, disk_digest)) = disk.as_ref() {
+            if *disk_digest == body_digest {
+                self.missing_reads
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut digest) = self.saved_digest.lock() {
+                    *digest = Some(body_digest);
+                }
+                self.refresh_file_stamp();
+                return Ok(());
+            }
+        }
+        if let Some((disk, _)) = disk.as_ref() {
             if !self
                 .backup_protected
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
-                let backup_body = fs::read(&self.file_path)?;
-                atomic_write_bytes(&backup_path_for(&self.file_path), &backup_body, true)?;
+                write_backup_file(&self.file_path, &backup_path_for(&self.file_path), disk)?;
             }
         }
-        let body = json_body(&self.settings)?;
         atomic_write_text(&self.file_path, &body, true)?;
         self.existed_on_disk
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -643,8 +1000,9 @@ impl Store {
         self.backup_protected
             .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut digest) = self.saved_digest.lock() {
-            *digest = Some(digest_bytes(body.as_bytes()));
+            *digest = Some(body_digest);
         }
+        self.refresh_file_stamp();
         Ok(())
     }
 
@@ -660,6 +1018,29 @@ impl Store {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.settings = previous;
+                Err(error)
+            }
+        }
+    }
+
+    fn rollback_settings(&mut self, previous: Settings) {
+        let current = self.settings.clone();
+        self.settings = previous;
+        if self.save().is_err() {
+            self.settings = current;
+        }
+    }
+
+    fn persist_with_schedule(
+        &mut self,
+        previous: Settings,
+        next_schedule: Option<String>,
+    ) -> AppResult<()> {
+        self.persist(previous.clone())?;
+        match self.write_subscription_schedule(next_schedule) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.rollback_settings(previous);
                 Err(error)
             }
         }
@@ -705,6 +1086,28 @@ impl Store {
         self.apply_subscription(url, None, result)
     }
 
+    pub fn refresh_subscription_if_current(
+        &mut self,
+        url: &str,
+        result: &SubResult,
+    ) -> AppResult<bool> {
+        if self.settings.subscription_url.trim() != url.trim() {
+            return Ok(false);
+        }
+        match self.set_subscription(url, result) {
+            Ok(()) => Ok(true),
+            Err(error) if error.code == 409 => {
+                self.reload()?;
+                if self.settings.subscription_url.trim() != url.trim() {
+                    return Ok(false);
+                }
+                self.set_subscription(url, result)?;
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn replace_subscription(
         &mut self,
         old_url: &str,
@@ -739,12 +1142,20 @@ impl Store {
                     .subscriptions
                     .iter()
                     .position(|entry| entry.url == old_url);
+                let preserved_id = old_index
+                    .and_then(|index| candidate.subscriptions.get(index))
+                    .map(|entry| entry.id.clone())
+                    .filter(|id| !id.is_empty());
                 candidate
                     .subscriptions
                     .retain(|entry| entry.url != old_url && entry.url != url);
+                let id = preserved_id
+                    .unwrap_or_else(|| new_unique_subscription_id(&candidate.subscriptions));
                 let entry = SubscriptionEntry {
+                    id,
                     url: url.clone(),
                     updated_at: Some(stamp),
+                    traffic: result.traffic.clone(),
                 };
                 if let Some(index) = old_index {
                     let index = index.min(candidate.subscriptions.len());
@@ -758,10 +1169,19 @@ impl Store {
                 .find(|entry| entry.url == url)
             {
                 entry.updated_at = Some(stamp);
+                if entry.id.is_empty() {
+                    entry.id = next_subscription_id();
+                }
+                if let Some(traffic) = &result.traffic {
+                    entry.traffic = Some(traffic.clone());
+                }
             } else {
+                let id = new_unique_subscription_id(&candidate.subscriptions);
                 candidate.subscriptions.push(SubscriptionEntry {
+                    id,
                     url: url.clone(),
                     updated_at: Some(stamp),
+                    traffic: result.traffic.clone(),
                 });
             }
         } else if let Some(entry) = candidate
@@ -770,6 +1190,12 @@ impl Store {
             .find(|entry| entry.url == url)
         {
             entry.updated_at = Some(stamp);
+            if entry.id.is_empty() {
+                entry.id = next_subscription_id();
+            }
+            if let Some(traffic) = &result.traffic {
+                entry.traffic = Some(traffic.clone());
+            }
         } else {
             if candidate.subscriptions.len() >= MAX_SUBSCRIPTIONS {
                 return Err(AppError::conflict(format!(
@@ -777,9 +1203,12 @@ impl Store {
                     MAX_SUBSCRIPTIONS
                 )));
             }
+            let id = new_unique_subscription_id(&candidate.subscriptions);
             candidate.subscriptions.push(SubscriptionEntry {
+                id,
                 url: url.clone(),
                 updated_at: Some(stamp),
+                traffic: result.traffic.clone(),
             });
         }
         candidate.proxies = result.proxies.clone();
@@ -816,7 +1245,9 @@ impl Store {
                 })?;
         }
         self.settings = candidate;
-        self.persist(previous)
+        let next_schedule =
+            next_refresh_at_for_hours(self.settings.subscription_refresh_hours);
+        self.persist_with_schedule(previous, next_schedule)
     }
 
     pub fn add_subscription(&mut self, raw: &str) -> AppResult<SubscriptionEntry> {
@@ -836,15 +1267,16 @@ impl Store {
             )));
         }
         let previous = self.settings.clone();
-        self.settings.subscriptions.push(SubscriptionEntry {
-            url: url.clone(),
-            updated_at: None,
-        });
-        self.persist(previous)?;
-        Ok(SubscriptionEntry {
+        let id = new_unique_subscription_id(&self.settings.subscriptions);
+        let entry = SubscriptionEntry {
+            id,
             url,
             updated_at: None,
-        })
+            traffic: None,
+        };
+        self.settings.subscriptions.push(entry.clone());
+        self.persist(previous)?;
+        Ok(entry)
     }
 
     pub fn edit_subscription_entry(
@@ -872,7 +1304,7 @@ impl Store {
         }
         let is_current = self.settings.subscription_url == old_url;
         let previous = self.settings.clone();
-        {
+        let id = {
             let Some(entry) = self
                 .settings
                 .subscriptions
@@ -881,17 +1313,26 @@ impl Store {
             else {
                 return Err(AppError::conflict(format!("未找到订阅：{old_url}")));
             };
+            if entry.id.is_empty() {
+                entry.id = next_subscription_id();
+            }
             entry.url = new_url.clone();
             entry.updated_at = None;
-        }
+            entry.traffic = None;
+            entry.id.clone()
+        };
         if is_current {
             self.settings.subscription_url = new_url.clone();
             self.settings.updated_at = None;
+            self.persist_with_schedule(previous, None)?;
+        } else {
+            self.persist(previous)?;
         }
-        self.persist(previous)?;
         Ok(SubscriptionEntry {
+            id,
             url: new_url,
             updated_at: None,
+            traffic: None,
         })
     }
 
@@ -906,15 +1347,23 @@ impl Store {
         };
         let previous = self.settings.clone();
         let removed = self.settings.subscriptions.remove(index);
-        if self.settings.subscription_url == removed.url {
+        let removed_current = self.settings.subscription_url == removed.url;
+        if removed_current {
             self.settings.subscription_url.clear();
             self.settings.updated_at = None;
+            self.persist_with_schedule(previous, None)?;
+        } else {
+            self.persist(previous)?;
         }
-        self.persist(previous)?;
         Ok(removed)
     }
 
-    pub fn set_subscription_updated_at(&mut self, url: &str, stamp: &str) -> AppResult<()> {
+    pub fn set_subscription_updated_at(
+        &mut self,
+        url: &str,
+        stamp: &str,
+        traffic: Option<&SubscriptionTraffic>,
+    ) -> AppResult<()> {
         if !self
             .settings
             .subscriptions
@@ -931,9 +1380,47 @@ impl Store {
             .find(|entry| entry.url == url)
         {
             entry.updated_at = Some(stamp.to_string());
+            if let Some(traffic) = traffic {
+                entry.traffic = Some(traffic.clone());
+            }
         }
-        if self.settings.subscription_url == url {
+        let is_current = self.settings.subscription_url == url;
+        if is_current {
             self.settings.updated_at = Some(stamp.to_string());
+            let next_schedule =
+                next_refresh_at_for_hours(self.settings.subscription_refresh_hours);
+            self.persist_with_schedule(previous, next_schedule)?;
+        } else {
+            self.persist(previous)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_subscription_next_refresh_at(&mut self, stamp: Option<String>) -> AppResult<()> {
+        self.write_subscription_schedule(stamp)
+    }
+
+    pub fn set_subscription_traffic(
+        &mut self,
+        url: &str,
+        traffic: &SubscriptionTraffic,
+    ) -> AppResult<()> {
+        if !self
+            .settings
+            .subscriptions
+            .iter()
+            .any(|entry| entry.url == url)
+        {
+            return Err(AppError::conflict(format!("未找到订阅：{url}")));
+        }
+        let previous = self.settings.clone();
+        if let Some(entry) = self
+            .settings
+            .subscriptions
+            .iter_mut()
+            .find(|entry| entry.url == url)
+        {
+            entry.traffic = Some(traffic.clone());
         }
         self.persist(previous)
     }
@@ -951,7 +1438,8 @@ impl Store {
         self.settings
             .subscriptions
             .retain(|entry| entry.url != url);
-        if self.settings.subscription_url == url {
+        let was_current = self.settings.subscription_url == url;
+        if was_current {
             self.settings.subscription_url.clear();
         }
         self.settings.updated_at = None;
@@ -961,7 +1449,12 @@ impl Store {
         self.settings.profile_yaml = None;
         self.settings.rules_override = false;
         self.settings.rules = default_rules();
-        self.persist(previous)
+        if was_current {
+            self.persist_with_schedule(previous, None)?;
+        } else {
+            self.persist(previous)?;
+        }
+        Ok(())
     }
 
     pub fn set_selected_node(&mut self, name: &str) -> AppResult<()> {
@@ -1097,12 +1590,32 @@ impl Store {
     pub fn set_refresh_minutes(&mut self, minutes: u32) -> AppResult<()> {
         if !REFRESH_MINUTE_OPTIONS.contains(&minutes) {
             return Err(AppError::conflict(
-                "刷新周期仅支持 15 / 30 / 60 分钟".to_string(),
+                "延迟检测周期仅支持 15 / 30 / 60 分钟".to_string(),
             ));
         }
         let previous = self.settings.clone();
         self.settings.refresh_minutes = minutes;
         self.persist(previous)
+    }
+
+    pub fn set_subscription_refresh_hours(&mut self, hours: u32) -> AppResult<()> {
+        if !SUBSCRIPTION_REFRESH_HOUR_OPTIONS.contains(&hours) {
+            return Err(AppError::conflict(
+                "定时刷新仅支持 关闭 / 6 / 12 / 24 小时".to_string(),
+            ));
+        }
+        let previous = self.settings.clone();
+        let changed = self.settings.subscription_refresh_hours != hours;
+        let current_next = self.subscription_next_refresh_at();
+        let next = if hours == 0 {
+            None
+        } else if changed || current_next.is_none() {
+            next_refresh_at_for_hours(hours)
+        } else {
+            current_next
+        };
+        self.settings.subscription_refresh_hours = hours;
+        self.persist_with_schedule(previous, next)
     }
 
     pub fn set_xray_conn_minutes(&mut self, minutes: u32) -> AppResult<()> {
@@ -1225,7 +1738,30 @@ pub fn replace_file(temporary: &Path, target: &Path) -> AppResult<()> {
     }
 }
 
+fn write_backup_file(source: &Path, backup: &Path, disk_bytes: &[u8]) -> AppResult<()> {
+    let temporary = temp_path_for(backup);
+    if fs::hard_link(source, &temporary).is_ok() {
+        if let Err(error) = replace_file(&temporary, backup) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
+        return Ok(());
+    }
+    let _ = fs::remove_file(&temporary);
+    atomic_write_bytes_with_options(backup, disk_bytes, true, true, false)
+}
+
 pub fn atomic_write_bytes(file_path: &Path, body: &[u8], private: bool) -> AppResult<()> {
+    atomic_write_bytes_with_options(file_path, body, private, true, true)
+}
+
+pub fn atomic_write_bytes_with_options(
+    file_path: &Path,
+    body: &[u8],
+    private: bool,
+    sync_file: bool,
+    sync_parent_dir: bool,
+) -> AppResult<()> {
     use std::io::Write;
     if let Some(parent) = file_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1249,7 +1785,9 @@ pub fn atomic_write_bytes(file_path: &Path, body: &[u8], private: bool) -> AppRe
             .truncate(true)
             .open(&temporary)?;
         file.write_all(body)?;
-        file.sync_all()?;
+        if sync_file {
+            file.sync_all()?;
+        }
     }
     if private && !restrict_file(&temporary) {
         let _ = fs::remove_file(&temporary);
@@ -1258,11 +1796,15 @@ pub fn atomic_write_bytes(file_path: &Path, body: &[u8], private: bool) -> AppRe
     replace_file(&temporary, file_path)?;
     crate::paths::apply_helper_owner(file_path);
     #[cfg(unix)]
-    if let Some(parent) = file_path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
-            let _ = dir.sync_all();
+    if sync_parent_dir {
+        if let Some(parent) = file_path.parent() {
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
         }
     }
+    #[cfg(not(unix))]
+    let _ = sync_parent_dir;
     Ok(())
 }
 
@@ -2027,6 +2569,12 @@ pub fn atomic_write_json<T: Serialize>(file_path: &Path, value: &T) -> AppResult
     atomic_write_text(file_path, &body, true)
 }
 
+pub fn atomic_write_json_compact<T: Serialize>(file_path: &Path, value: &T) -> AppResult<()> {
+    let mut body = serde_json::to_string(value)?;
+    body.push('\n');
+    atomic_write_text(file_path, &body, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2354,6 +2902,7 @@ mod tests {
             source_type: "json".to_string(),
             profile_yaml: None,
             profile_rules: Vec::new(),
+            traffic: None,
         };
         let error = store
             .set_subscription("https://new.example/sub", &result)

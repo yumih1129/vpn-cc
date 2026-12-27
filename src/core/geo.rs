@@ -812,6 +812,13 @@ fn release_asset_digest(value: &serde_json::Value, file: &str) -> Option<String>
         .and_then(valid_digest)
 }
 
+fn geo_digest_env_key(file: &str) -> String {
+    format!(
+        "VPN_CC_GEO_SHA256_{}",
+        file.to_ascii_uppercase().replace(['.', '-'], "_")
+    )
+}
+
 struct GeoRelease {
     base: String,
     digests: HashMap<String, String>,
@@ -821,10 +828,7 @@ async fn load_geo_release(client: &reqwest::Client, files: &[&str]) -> AppResult
     let mut digests = HashMap::new();
     let mut missing = Vec::new();
     for file in files {
-        let env_key = format!(
-            "VPN_CC_GEO_SHA256_{}",
-            file.to_ascii_uppercase().replace(['.', '-'], "_")
-        );
+        let env_key = geo_digest_env_key(file);
         match std::env::var(&env_key) {
             Ok(raw) => {
                 let Some(digest) = valid_digest(&raw) else {
@@ -854,10 +858,7 @@ async fn load_geo_release(client: &reqwest::Client, files: &[&str]) -> AppResult
             }
         }
         for file in missing {
-            let env_key = format!(
-                "VPN_CC_GEO_SHA256_{}",
-                file.to_ascii_uppercase().replace(['.', '-'], "_")
-            );
+            let env_key = geo_digest_env_key(file);
             let digest = release_asset_digest(&value, file).ok_or_else(|| {
                 AppError::bad_gateway(format!(
                     "官方发布中缺少 {file} 的 SHA-256 摘要；可配置 {env_key} 固定可信摘要"
@@ -1057,6 +1058,36 @@ async fn wait_prepare_cancel(generation: u64) {
     }
 }
 
+pub fn cleanup_stale_temp_files(runtime_dir: &Path) {
+    cleanup_stale_geo_upload_dirs(runtime_dir);
+    let Ok(entries) = fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_download_temp = ["geosite.dat.", "country.mmdb.", "geoip.dat."]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            && lower.ends_with(".download");
+        if !is_download_temp || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > Duration::from_secs(60 * 60));
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn cleanup_geo_download_temps(runtime_dir: &Path) {
     let Ok(entries) = fs::read_dir(runtime_dir) else {
         return;
@@ -1204,25 +1235,17 @@ async fn stage_geo_with_log(
 }
 
 async fn prepare(runtime_dir: &Path, kind: CoreKind, core: &MihomoCore) -> AppResult<()> {
-    let client = build_client()?;
     let files = files_for(kind);
-    let release = load_geo_release(&client, files).await?;
-    let mut pending: Vec<&'static str> = Vec::new();
-    for file in files {
-        if file_ready(runtime_dir, file) && ready_matches_release(runtime_dir, file, &release) {
-            continue;
-        }
-        if file_ready(runtime_dir, file) {
-            core.add_log(
-                &format!("{file} 与本次 Geo 发布摘要不一致，将重新下载以保持数据同源"),
-                "warn",
-            );
-        }
-        pending.push(*file);
-    }
+    let pending: Vec<&'static str> = files
+        .iter()
+        .copied()
+        .filter(|file| !file_ready(runtime_dir, *file))
+        .collect();
     if pending.is_empty() {
         return Ok(());
     }
+    let client = build_client()?;
+    let release = load_geo_release(&client, &pending).await?;
     let mut staged: Vec<StagedGeo> = Vec::with_capacity(pending.len());
     for file in pending {
         match stage_geo_with_log(&client, file, runtime_dir, &release, core).await {
@@ -1399,10 +1422,10 @@ pub async fn prepare_xray_assets(runtime_dir: &Path, core: &MihomoCore) -> AppRe
     if !geosite_ready || !geoip_ready {
         let release = load_geo_release(&client, &[GEOSITE_FILE, GEOIP_FILE]).await?;
         let mut pending: Vec<&'static str> = Vec::new();
-        if !geosite_ready || !ready_matches_release(runtime_dir, GEOSITE_FILE, &release) {
+        if !geosite_ready {
             pending.push(GEOSITE_FILE);
         }
-        if !geoip_ready || !ready_matches_release(runtime_dir, GEOIP_FILE, &release) {
+        if !geoip_ready {
             pending.push(GEOIP_FILE);
         }
         let mut staged: Vec<StagedGeo> = Vec::with_capacity(pending.len());
@@ -1501,6 +1524,7 @@ fn copy_asset(source: &Path, target: &Path) -> AppResult<()> {
 pub struct GeoImportResult {
     pub installed: Vec<String>,
     pub unchanged: Vec<String>,
+    pub warnings: Vec<String>,
     pub message: String,
 }
 
@@ -1593,6 +1617,30 @@ async fn probe_latest_geo_digests(files: &[&'static str]) -> Option<HashMap<Stri
     } else {
         Some(digests)
     }
+}
+
+async fn probe_upload_reference_digests(
+    files: &[&'static str],
+) -> HashMap<String, (String, Option<String>)> {
+    let mut references = HashMap::new();
+    let mut remote: Vec<&'static str> = Vec::new();
+    for &file in files {
+        let env_key = geo_digest_env_key(file);
+        match std::env::var(&env_key).ok().and_then(|raw| valid_digest(&raw)) {
+            Some(digest) => {
+                references.insert(file.to_string(), (digest, Some(env_key)));
+            }
+            None => remote.push(file),
+        }
+    }
+    if !remote.is_empty() {
+        if let Some(latest) = probe_latest_geo_digests(&remote).await {
+            for (file, digest) in latest {
+                references.insert(file, (digest, None));
+            }
+        }
+    }
+    references
 }
 
 pub async fn import_local(
@@ -1755,31 +1803,24 @@ async fn import_local_inner(
         let digest = file_digest(temp)?;
         validated.push((file, temp.clone(), bytes, digest));
     }
-    let latest_digests = probe_latest_geo_digests(&order).await;
+    let references = probe_upload_reference_digests(&order).await;
     let mut staged: Vec<StagedGeo> = Vec::new();
     let mut unchanged: Vec<String> = Vec::new();
     let mut unchanged_markers: Vec<(&'static str, u64, String)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     for (file, temp, bytes, digest) in validated {
         let target = file_path(runtime_dir, file);
-        if let Some(latest) = latest_digests
-            .as_ref()
-            .and_then(|digests| digests.get(file))
-        {
-            if !digest.eq_ignore_ascii_case(latest) {
-                let current_is_latest = target.is_file()
-                    && file_digest(&target)
-                        .ok()
-                        .is_some_and(|current| current.eq_ignore_ascii_case(latest));
-                let message = if current_is_latest {
-                    format!(
-                        "Geo 数据校验失败：{file} 上传 SHA-256 与 GitHub 最新不一致，且当前文件已是 GitHub 最新版本，未替换"
-                    )
-                } else {
-                    format!(
-                        "Geo 数据校验失败：{file} 上传 SHA-256 与 GitHub 最新不一致，未替换"
-                    )
+        if let Some((expected, env_key)) = references.get(file) {
+            if !digest.eq_ignore_ascii_case(expected) {
+                let warning = match env_key {
+                    Some(env_key) => format!(
+                        "{file} 与固定摘要 {env_key} 不一致（SHA-256 不同），已按上传文件安装"
+                    ),
+                    None => format!(
+                        "{file} 不是 GitHub 最新版本（SHA-256 不一致），已按上传文件安装"
+                    ),
                 };
-                return Err(AppError::unprocessable(message));
+                warnings.push(warning);
             }
         }
         if target.is_file() {
@@ -1810,7 +1851,7 @@ async fn import_local_inner(
     for (file, bytes, digest) in &unchanged_markers {
         write_ready_marker(runtime_dir, *file, *bytes, digest.as_str())?;
     }
-    let message = if installed.is_empty() {
+    let base_message = if installed.is_empty() {
         format!(
             "上传的 Geo 文件与当前文件完全一致，无需替换：{}",
             unchanged.join("、")
@@ -1824,9 +1865,15 @@ async fn import_local_inner(
             unchanged.join("、")
         )
     };
+    let message = if warnings.is_empty() {
+        base_message
+    } else {
+        format!("{base_message}；警告：{}", warnings.join("；"))
+    };
     Ok(GeoImportResult {
         installed,
         unchanged,
+        warnings,
         message,
     })
 }

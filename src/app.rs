@@ -96,15 +96,17 @@ pub enum SubscriptionField {
     Subscription,
     Mode,
     Rules,
-    Refresh,
+    DelayTest,
+    SubscriptionRefresh,
 }
 
 impl SubscriptionField {
-    pub const ALL: [SubscriptionField; 4] = [
+    pub const ALL: [SubscriptionField; 5] = [
         SubscriptionField::Subscription,
         SubscriptionField::Mode,
         SubscriptionField::Rules,
-        SubscriptionField::Refresh,
+        SubscriptionField::DelayTest,
+        SubscriptionField::SubscriptionRefresh,
     ];
 
     pub fn index(self) -> usize {
@@ -349,6 +351,7 @@ pub enum AppCommand {
         value: String,
     },
     SetRefreshMinutes(u32),
+    SetSubscriptionRefreshHours(u32),
     SetProxyPort(u16),
     InstallCore(InstallTarget),
     CheckUpdates,
@@ -368,6 +371,7 @@ pub struct BackgroundResult {
     pub message: String,
     pub refresh: bool,
     pub settings_saved: bool,
+    pub subscription_refresh_failed: bool,
     pub core_version: Option<String>,
     pub platform_info: Option<PlatformInfo>,
     pub mirror_probe: Option<Vec<crate::install::MirrorProbe>>,
@@ -457,7 +461,6 @@ pub struct App {
     pub lan_snapshot: crate::lan::LanSnapshot,
     lan_checked_at: Option<std::time::Instant>,
     lan_stale: bool,
-    store_stamp: Option<[u8; 32]>,
     core_stamp: Option<CoreFileStamp>,
     core_probe_at: Option<std::time::Instant>,
     background_generation: u64,
@@ -537,7 +540,6 @@ impl App {
             lan_snapshot: crate::lan::LanSnapshot::default(),
             lan_checked_at: None,
             lan_stale: true,
-            store_stamp: None,
             core_stamp: None,
             core_probe_at: None,
             background_generation: 0,
@@ -550,7 +552,6 @@ impl App {
             config_mihomo_path_explicit: false,
             stop_daemon_hosted: false,
         };
-        app.store_stamp = app.store_file_stamp();
         app.reload_core_stamp();
         app.init_config_env_state();
         app
@@ -677,7 +678,6 @@ impl App {
     }
 
     pub fn apply_background(&mut self, mut result: BackgroundResult) {
-        let settings_saved = result.settings_saved;
         if !result.message.is_empty() {
             let message = std::mem::take(&mut result.message);
             self.push_toast(result.level, message);
@@ -714,9 +714,6 @@ impl App {
         }
         self.refresh_local();
         self.sync_texts();
-        if settings_saved {
-            self.sync_store_stamp();
-        }
     }
 
     fn apply_update_versions(&mut self, outcome: UpdateCheckOutcome) {
@@ -858,16 +855,6 @@ impl App {
         self.clamp_selection();
     }
 
-    fn store_file_stamp(&self) -> Option<[u8; 32]> {
-        use sha2::{Digest, Sha256};
-
-        let path = lock_store(&self.store).file_path().to_path_buf();
-        let content = std::fs::read(&path).ok()?;
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&Sha256::digest(&content));
-        Some(digest)
-    }
-
     fn core_file_stamp(path: &std::path::Path) -> Option<CoreFileStamp> {
         let metadata = std::fs::metadata(path).ok()?;
         #[cfg(unix)]
@@ -989,10 +976,6 @@ impl App {
         self.apply_config_env_values(core_dir, mihomo_path)
     }
 
-    fn sync_store_stamp(&mut self) {
-        self.store_stamp = lock_store(&self.store).settings_digest();
-    }
-
     fn reset_core_runtime_state(&mut self) {
         self.core_version.clear();
         self.core_version_pending = true;
@@ -1034,26 +1017,20 @@ impl App {
             return false;
         }
         let mut changed = false;
-        let stamp = self.store_file_stamp();
-        let missing_confirmed =
-            stamp.is_none() && self.store_stamp.is_some() && lock_store(&self.store).needs_reload();
-        if stamp != self.store_stamp && (stamp.is_some() || missing_confirmed) {
-            let before_kind = self.core.core_kind();
-            let (result, warning) = {
-                let mut store = lock_store(&self.store);
-                let result = store.reload();
-                let warning = store.take_warning();
-                (result, warning)
-            };
-            let corrupted = warning
-                .as_deref()
-                .is_some_and(|text| text.contains("已损坏"));
-            match result {
-                Ok(()) if corrupted => {
-                    self.store_stamp = self.store_file_stamp();
-                    self.sync_texts();
-                    self.refresh_local();
-                    self.invalidate_lan();
+        let before_kind = self.core.core_kind();
+        let result = {
+            let mut store = lock_store(&self.store);
+            store.reload_if_changed()
+        };
+        match result {
+            Ok((true, warning)) => {
+                let corrupted = warning
+                    .as_deref()
+                    .is_some_and(|text| text.contains("已损坏"));
+                self.sync_texts();
+                self.refresh_local();
+                self.invalidate_lan();
+                if corrupted {
                     self.reset_core_runtime_state();
                     self.core_stamp = None;
                     self.core_probe_at = None;
@@ -1061,26 +1038,21 @@ impl App {
                         ToastLevel::Error,
                         format!("设置自动重载失败：{}", warning.unwrap_or_default()),
                     );
-                }
-                Ok(()) => {
-                    self.store_stamp = self.store_file_stamp();
-                    let core_kind_changed = self.core.core_kind() != before_kind;
-                    self.sync_texts();
-                    self.refresh_local();
-                    self.invalidate_lan();
-                    if core_kind_changed {
+                } else {
+                    if self.core.core_kind() != before_kind {
                         self.reset_core_runtime_state();
                         self.core_stamp = None;
                         self.core_probe_at = None;
                     }
                     changed = true;
                 }
-                Err(error) => {
-                    self.push_toast(
-                        ToastLevel::Error,
-                        format!("设置自动重载失败：{}", error.message),
-                    );
-                }
+            }
+            Ok((false, _)) => {}
+            Err(error) => {
+                self.push_toast(
+                    ToastLevel::Error,
+                    format!("设置自动重载失败：{}", error.message),
+                );
             }
         }
         if self.apply_config_env_changes() {
@@ -1329,6 +1301,31 @@ impl App {
         options[(index + options.len() - 1) % options.len()]
     }
 
+    pub fn subscription_refresh_hours(&self) -> u32 {
+        let store = lock_store(&self.store);
+        store.settings().subscription_refresh_hours
+    }
+
+    fn next_subscription_refresh_hours(&self) -> u32 {
+        let current = self.subscription_refresh_hours();
+        let options = crate::store::SUBSCRIPTION_REFRESH_HOUR_OPTIONS;
+        let index = options
+            .iter()
+            .position(|value| *value == current)
+            .unwrap_or(0);
+        options[(index + 1) % options.len()]
+    }
+
+    fn prev_subscription_refresh_hours(&self) -> u32 {
+        let current = self.subscription_refresh_hours();
+        let options = crate::store::SUBSCRIPTION_REFRESH_HOUR_OPTIONS;
+        let index = options
+            .iter()
+            .position(|value| *value == current)
+            .unwrap_or(0);
+        options[(index + options.len() - 1) % options.len()]
+    }
+
     fn toggle_core_commands(&mut self) -> Vec<AppCommand> {
         self.status = self.core.status();
         match self.status.state {
@@ -1496,7 +1493,6 @@ impl App {
                         Ok(()) => {
                             self.subscription_editing = false;
                             self.subscription_edit_index = None;
-                            self.sync_store_stamp();
                             self.push_toast(
                                 ToastLevel::Success,
                                 format!("已修改订阅地址：{url}"),
@@ -1522,7 +1518,6 @@ impl App {
                         self.subscription_editing = false;
                         self.subscription_edit_index = None;
                         self.subscription_selected = index;
-                        self.sync_store_stamp();
                         if was_empty {
                             self.subscription_input = url.clone();
                             return vec![AppCommand::ImportSubscription(url)];
@@ -1758,8 +1753,13 @@ impl App {
                         return vec![AppCommand::SetMode(mode)];
                     }
                 }
-                SubscriptionField::Refresh => {
+                SubscriptionField::DelayTest => {
                     return vec![AppCommand::SetRefreshMinutes(self.prev_refresh_minutes())];
+                }
+                SubscriptionField::SubscriptionRefresh => {
+                    return vec![AppCommand::SetSubscriptionRefreshHours(
+                        self.prev_subscription_refresh_hours(),
+                    )];
                 }
                 _ => {}
             },
@@ -1769,8 +1769,13 @@ impl App {
                         return vec![AppCommand::SetMode(mode)];
                     }
                 }
-                SubscriptionField::Refresh => {
+                SubscriptionField::DelayTest => {
                     return vec![AppCommand::SetRefreshMinutes(self.next_refresh_minutes())];
+                }
+                SubscriptionField::SubscriptionRefresh => {
+                    return vec![AppCommand::SetSubscriptionRefreshHours(
+                        self.next_subscription_refresh_hours(),
+                    )];
                 }
                 _ => {}
             },
@@ -1788,8 +1793,13 @@ impl App {
                     );
                 }
                 SubscriptionField::Mode => return vec![AppCommand::SetMode(self.other_mode())],
-                SubscriptionField::Refresh => {
+                SubscriptionField::DelayTest => {
                     return vec![AppCommand::SetRefreshMinutes(self.next_refresh_minutes())];
+                }
+                SubscriptionField::SubscriptionRefresh => {
+                    return vec![AppCommand::SetSubscriptionRefreshHours(
+                        self.next_subscription_refresh_hours(),
+                    )];
                 }
                 SubscriptionField::Rules => {
                     self.rules_text = self.saved_rules_text();
@@ -1837,7 +1847,6 @@ impl App {
                     };
                     match result {
                         Ok(()) => {
-                            self.sync_store_stamp();
                             self.clamp_subscription_selection(entries.len().saturating_sub(1));
                             self.push_toast(
                                 ToastLevel::Success,
@@ -2121,7 +2130,6 @@ impl App {
                     };
                     match result {
                         Ok(()) => {
-                            self.sync_store_stamp();
                             self.mirror_probe.remove(&removed);
                             let rows = self.cdn_row_count();
                             self.cdn_selected = index.min(rows.saturating_sub(1));
@@ -2329,7 +2337,6 @@ impl App {
         };
         match result {
             Ok(()) => {
-                self.sync_store_stamp();
                 self.push_toast(
                     ToastLevel::Success,
                     format!("CDN 模式已切换为 {}", next.label()),
@@ -2359,7 +2366,6 @@ impl App {
                 };
                 match result {
                     Ok(saved) => {
-                        self.sync_store_stamp();
                         let normalized = crate::install::normalize_mirror_prefix(&edit.input)
                             .unwrap_or_default();
                         let saved_index = saved
@@ -2569,6 +2575,7 @@ impl App {
             | AppCommand::SetCoreDir(_)
             | AppCommand::SetStorageField { .. }
             | AppCommand::SetRefreshMinutes(_)
+            | AppCommand::SetSubscriptionRefreshHours(_)
             | AppCommand::SetLanShare(_)
             | AppCommand::SetCaptureMode(_) => match self.action_lock.clone().try_lock_owned() {
                 Ok(guard) => Some(guard),
@@ -2738,9 +2745,31 @@ impl App {
                     Ok(()) => self.push_toast(
                         ToastLevel::Success,
                         format!(
-                            "测速刷新周期已设置为 {}",
+                            "延迟检测周期已设置为 {}",
                             crate::store::refresh_period_label(minutes)
                         ),
+                    ),
+                    Err(message) => self.push_toast(ToastLevel::Error, message),
+                }
+            }
+            AppCommand::SetSubscriptionRefreshHours(hours) => {
+                let result = {
+                    let mut store = lock_store(&self.store);
+                    store
+                        .set_subscription_refresh_hours(hours)
+                        .map_err(|error| error.message)
+                };
+                match result {
+                    Ok(()) => self.push_toast(
+                        ToastLevel::Success,
+                        if hours == 0 {
+                            "定时刷新已关闭".to_string()
+                        } else {
+                            format!(
+                                "定时刷新已设置为 {}",
+                                crate::store::subscription_refresh_hours_label(hours)
+                            )
+                        },
                     ),
                     Err(message) => self.push_toast(ToastLevel::Error, message),
                 }
@@ -2974,7 +3003,6 @@ impl App {
         }
         self.refresh_local();
         self.sync_texts();
-        self.sync_store_stamp();
         Ok(CommandOutcome::Done)
     }
 }
@@ -3041,6 +3069,7 @@ fn background_result(
         message: message.into(),
         refresh,
         settings_saved: false,
+        subscription_refresh_failed: false,
         core_version: None,
         platform_info: None,
         mirror_probe: None,
@@ -3099,6 +3128,7 @@ pub fn background_probe_version(core: Arc<MihomoCore>) -> BackgroundFuture {
             message: String::new(),
             refresh: false,
             settings_saved: false,
+            subscription_refresh_failed: false,
             core_version: Some(core.detect_version().await.unwrap_or_default()),
             platform_info: None,
             mirror_probe: None,
@@ -3117,6 +3147,7 @@ pub fn background_detect_platform() -> BackgroundFuture {
             message: String::new(),
             refresh: false,
             settings_saved: false,
+            subscription_refresh_failed: false,
             core_version: None,
             platform_info: Some(crate::platform_info::detect().await),
             mirror_probe: None,
@@ -3135,6 +3166,7 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
             message: String::new(),
             refresh: false,
             settings_saved: false,
+            subscription_refresh_failed: false,
             core_version: None,
             platform_info: None,
             mirror_probe: Some(crate::install::probe_mirrors(mirrors, true).await),
@@ -3189,6 +3221,7 @@ pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
             message: String::new(),
             refresh: false,
             settings_saved: false,
+            subscription_refresh_failed: false,
             core_version: None,
             platform_info: None,
             mirror_probe: None,
@@ -3542,7 +3575,7 @@ fn background_use_subscription(
     })
 }
 
-fn background_refresh_subscription(
+pub(crate) fn background_refresh_subscription(
     core: Arc<MihomoCore>,
     store: Arc<Mutex<Store>>,
     url: String,
@@ -3695,6 +3728,10 @@ impl SubscriptionAction {
         }
     }
 
+    fn is_refresh(self) -> bool {
+        matches!(self, SubscriptionAction::Refresh)
+    }
+
     fn verb(self) -> &'static str {
         match self {
             SubscriptionAction::Import => "新增",
@@ -3719,25 +3756,59 @@ async fn apply_subscription(
     };
     let result = match fetch_subscription(&url, proxy_port).await {
         Ok(result) => result,
-        Err(error) => return background_result(ToastLevel::Error, error.message, false),
+        Err(error) => {
+            let mut failed = background_result(ToastLevel::Error, error.message, false);
+            failed.subscription_refresh_failed = action.is_refresh();
+            return failed;
+        }
     };
-    let restart_error = {
+    let (config_unchanged, restart_error) = {
         let _guard = action_lock.lock().await;
+        let previous_config = {
+            let guard = lock_store(&store);
+            crate::store::subscription_config_fingerprint(guard.settings())
+        };
         let saved = {
             let mut guard = lock_store(&store);
             match replacing.as_deref() {
                 Some(old) => guard
                     .replace_subscription(old, &url, &result)
+                    .map(|_| true)
+                    .map_err(|error| error.message),
+                None if action.is_refresh() => guard
+                    .refresh_subscription_if_current(&url, &result)
                     .map_err(|error| error.message),
                 None => guard
                     .set_subscription(&url, &result)
+                    .map(|_| true)
                     .map_err(|error| error.message),
             }
         };
-        if let Err(message) = saved {
-            return background_result(ToastLevel::Error, message, false);
+        match saved {
+            Ok(true) => {}
+            Ok(false) => {
+                return background_result(
+                    ToastLevel::Info,
+                    "当前订阅已变更，已取消本次刷新".to_string(),
+                    false,
+                );
+            }
+            Err(message) => {
+                let mut failed = background_result(ToastLevel::Error, message, false);
+                failed.subscription_refresh_failed = action.is_refresh();
+                return failed;
+            }
         }
-        core.restart().await.err()
+        let config_unchanged = {
+            let guard = lock_store(&store);
+            previous_config == crate::store::subscription_config_fingerprint(guard.settings())
+        };
+        let restart_error = if config_unchanged {
+            None
+        } else {
+            core.restart().await.err()
+        };
+        (config_unchanged, restart_error)
     };
     let geo_missing =
         !crate::core::geo::is_ready_for(&crate::paths::runtime_dir(), core.core_kind());
@@ -3753,20 +3824,24 @@ async fn apply_subscription(
         result.proxies.len(),
         result.skipped.len()
     );
+    if config_unchanged {
+        message.push_str("；配置未变化，无需重启核心");
+    }
     if geo_missing {
         message.push_str(
             "；Geo 数据不可用，已在后台开始下载（规则模式下载完成后按当前状态尝试重启核心）",
         );
     }
     let (_, mut result) = match restart_error {
-        Some(error) => (
-            ToastLevel::Error,
-            background_result_saved(
+        Some(error) => {
+            let mut failed = background_result_saved(
                 ToastLevel::Error,
                 format!("{message}；订阅已保存，但重启核心失败：{}", error.message),
                 true,
-            ),
-        ),
+            );
+            failed.subscription_refresh_failed = action.is_refresh();
+            (ToastLevel::Error, failed)
+        }
         None => (
             ToastLevel::Success,
             background_result_saved(ToastLevel::Success, message, true),

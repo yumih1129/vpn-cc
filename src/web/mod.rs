@@ -39,6 +39,9 @@ const UPLOAD_BODY_LIMIT: usize = 320 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_UPLOAD_FILES: usize = 16;
 const STALE_UPLOAD_AGE: Duration = Duration::from_secs(60 * 60);
+const WEB_EXIT_GRACE: Duration = Duration::from_secs(6);
+const WEB_EXIT_AUTO_CONFIRM: Duration = Duration::from_secs(10);
+const WEB_PORT_RELEASE_WAIT: Duration = Duration::from_secs(5);
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(RustEmbed)]
@@ -174,14 +177,127 @@ async fn receive_upload_files(
     Ok(files)
 }
 
+#[derive(Default)]
+struct WebExitState {
+    prepared: bool,
+    result: Option<Value>,
+    running: bool,
+    attempt: u64,
+    last_error: Option<AppError>,
+}
+
+struct WebExitCoordinator {
+    service: Arc<ControlService>,
+    port: u16,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    exiting: Arc<AtomicBool>,
+    state: tokio::sync::Mutex<WebExitState>,
+    progress_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl WebExitCoordinator {
+    fn new(
+        service: Arc<ControlService>,
+        port: u16,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+    ) -> Arc<Self> {
+        let (progress_tx, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(Self {
+            service,
+            port,
+            shutdown_tx,
+            exiting: Arc::new(AtomicBool::new(false)),
+            state: tokio::sync::Mutex::new(WebExitState::default()),
+            progress_tx,
+        })
+    }
+
+    fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::SeqCst)
+    }
+
+    async fn prepare(self: &Arc<Self>) -> AppResult<Value> {
+        self.exiting.store(true, Ordering::SeqCst);
+        let mut observed_attempt: Option<u64> = None;
+        loop {
+            let mut progress = self.progress_tx.subscribe();
+            let mut state = self.state.lock().await;
+            if state.prepared {
+                return Ok(state
+                    .result
+                    .clone()
+                    .unwrap_or_else(|| json!({ "ok": true })));
+            }
+            if let Some(attempt) = observed_attempt {
+                if state.attempt == attempt && !state.running {
+                    if let Some(error) = state.last_error.clone() {
+                        return Err(error);
+                    }
+                }
+            }
+            if state.running {
+                observed_attempt = Some(state.attempt);
+                drop(state);
+                if progress.changed().await.is_err() {
+                    return Err(AppError::internal("Web 退出准备状态已关闭"));
+                }
+                continue;
+            }
+            state.running = true;
+            state.attempt += 1;
+            state.last_error = None;
+            let attempt = state.attempt;
+            observed_attempt = Some(attempt);
+            drop(state);
+            let coordinator = self.clone();
+            tokio::spawn(async move {
+                let result = coordinator.service.prepare_web_exit().await;
+                let mut state = coordinator.state.lock().await;
+                state.running = false;
+                match result {
+                    Ok(value) => {
+                        state.prepared = true;
+                        state.result = Some(value);
+                        let confirm_coordinator = coordinator.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(WEB_EXIT_AUTO_CONFIRM).await;
+                            let _ = confirm_coordinator.confirm().await;
+                        });
+                    }
+                    Err(error) => {
+                        coordinator.exiting.store(false, Ordering::SeqCst);
+                        state.last_error = Some(error);
+                    }
+                }
+                let _ = coordinator.progress_tx.send(state.attempt);
+            });
+            if progress.changed().await.is_err() {
+                return Err(AppError::internal("Web 退出准备状态已关闭"));
+            }
+        }
+    }
+
+    async fn confirm(&self) -> AppResult<Value> {
+        let state = self.state.lock().await;
+        if !state.prepared {
+            return Err(AppError::conflict(
+                "退出尚未准备完成，请等待隧道还原与核心停止完成",
+            ));
+        }
+        let _ = self.shutdown_tx.send(true);
+        Ok(state.result.clone().unwrap_or_else(|| {
+            json!({ "ok": true, "message": "Web 服务正在退出" })
+        }))
+    }
+}
+
 #[derive(Clone)]
 struct WebState {
     service: Arc<ControlService>,
     token: Arc<String>,
     port: u16,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    shutdown_tx: tokio::sync::watch::Sender<bool>,
-    exit_prepared: Arc<AtomicBool>,
+    exit: Arc<WebExitCoordinator>,
 }
 
 struct ApiError(AppError);
@@ -332,6 +448,20 @@ async fn auth_middleware(State(state): State<WebState>, request: Request, next: 
             .into_response();
     }
     let path = request.uri().path();
+    if state.exit.is_exiting()
+        && request.method() != Method::GET
+        && !path.ends_with("/web/exit")
+        && !path.ends_with("/web/exit/confirm")
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": { "code": 409, "message": "Web 服务正在退出，已停止接收新的操作请求" }
+            })),
+        )
+            .into_response();
+    }
     if crate::storage::restart_required()
         && request.method() != Method::GET
         && !path.ends_with("/storage")
@@ -599,8 +729,7 @@ async fn api_core_stop(State(state): State<WebState>) -> Result<Json<Value>, Api
 }
 
 async fn api_web_exit(State(state): State<WebState>) -> Result<Response, ApiError> {
-    let core = state.service.prepare_web_exit().await.map_err(ApiError)?;
-    state.exit_prepared.store(true, Ordering::SeqCst);
+    let core = state.exit.prepare().await.map_err(ApiError)?;
     let mut response = Json(json!({
         "ok": true,
         "message": "隧道网络配置已还原，核心已停止，请确认退出",
@@ -614,12 +743,7 @@ async fn api_web_exit(State(state): State<WebState>) -> Result<Response, ApiErro
 }
 
 async fn api_web_exit_confirm(State(state): State<WebState>) -> Result<Response, ApiError> {
-    if !state.exit_prepared.swap(false, Ordering::SeqCst) {
-        return Err(ApiError(AppError::conflict(
-            "退出尚未准备完成，请等待隧道还原与核心停止完成",
-        )));
-    }
-    let _ = state.shutdown_tx.send(true);
+    state.exit.confirm().await.map_err(ApiError)?;
     let mut response = Json(json!({
         "ok": true,
         "message": "Web 服务正在退出",
@@ -1071,15 +1195,20 @@ fn build_router(state: WebState) -> Router {
         .with_state(state)
 }
 
-async fn wait_shutdown(owner: u32) -> Option<crate::daemon::ControlRequest> {
+enum ShutdownTrigger {
+    Signal,
+    Stop(crate::daemon::ControlRequest),
+}
+
+async fn wait_shutdown(owner: u32) -> ShutdownTrigger {
     let shutdown = crate::cli::shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            _ = &mut shutdown => return None,
+            _ = &mut shutdown => return ShutdownTrigger::Signal,
             _ = tokio::time::sleep(Duration::from_millis(200)) => {
                 if let Some(request) = crate::daemon::take_request(&paths::web_stop_request_path(), owner) {
-                    return Some(request);
+                    return ShutdownTrigger::Stop(request);
                 }
             }
         }
@@ -1099,7 +1228,7 @@ pub async fn run_web_server(
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::AddrInUse {
                 AppError::conflict(format!(
-                    "Web 端口 {port} 已被占用；可关闭占用程序或使用 --web-port 指定其他端口"
+                    "Web 端口 {port} 已被占用；可关闭占用程序或使用 --web-port 指定其他端口；如由管理员/root 启动 vpn-cc，请使用相同权限执行 vpn-cc web stop"
                 ))
             } else {
                 AppError::internal(format!("Web 端口 {port} 启动失败：{error}"))
@@ -1121,16 +1250,16 @@ pub async fn run_web_server(
     service.start_collector();
     core.attach_live_monitor();
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut shutdown_watch = shutdown_rx.clone();
+    let shutdown_watch = shutdown_rx.clone();
     let patrol_shutdown = shutdown_rx.clone();
     let patrol_service = service.clone();
+    let coordinator = WebExitCoordinator::new(service.clone(), port, shutdown_tx);
     let state = WebState {
         service: service.clone(),
         token: Arc::new(token.clone()),
         port,
         shutdown: shutdown_rx,
-        shutdown_tx: shutdown_tx.clone(),
-        exit_prepared: Arc::new(AtomicBool::new(false)),
+        exit: coordinator.clone(),
     };
     let owner = std::process::id();
     {
@@ -1139,6 +1268,7 @@ pub async fn run_web_server(
             Reload,
         }
         let patrol_service = patrol_service;
+        let patrol_exit = coordinator.clone();
         let control_task: Arc<Mutex<Option<(PatrolTaskKind, tokio::task::JoinHandle<()>)>>> =
             Arc::new(Mutex::new(None));
         tokio::spawn(async move {
@@ -1146,6 +1276,9 @@ pub async fn run_web_server(
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 if *patrol_shutdown.borrow() {
                     return;
+                }
+                if patrol_exit.is_exiting() {
+                    continue;
                 }
                 if control_task.lock().ok().is_some_and(|slot| {
                     slot.as_ref()
@@ -1231,100 +1364,122 @@ pub async fn run_web_server(
     launch::write_info(&info)?;
     println!("[vpn-cc] Web 控制台已启动：{}（PID {owner}）", info.url);
     let app = build_router(state);
-    let trigger_service = service.clone();
     let mut trigger_shutdown = shutdown_watch.clone();
-    let trigger = async move {
-        loop {
-            let request = tokio::select! {
-                request = wait_shutdown(owner) => request,
-                _ = trigger_shutdown.changed() => None,
-            };
-            if let Some(request) = request {
-                crate::daemon::clear_request_if_matches(&paths::web_stop_request_path(), &request);
-                match trigger_service.prepare_web_exit().await {
-                    Ok(result) => {
-                        let message = result
-                            .get("message")
-                            .and_then(|item| item.as_str())
-                            .unwrap_or("隧道网络配置已还原，核心已停止");
-                        let _ = crate::store::atomic_write_json(
-                            &paths::web_stop_result_path(),
-                            &json!({
-                                "token": request.token,
-                                "ok": true,
-                                "message": message,
-                            }),
-                        );
-                        let _ = shutdown_tx.send(true);
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = crate::store::atomic_write_json(
-                            &paths::web_stop_result_path(),
-                            &json!({
-                                "token": request.token,
-                                "ok": false,
-                                "message": error.message,
-                            }),
-                        );
-                        eprintln!(
-                            "[vpn-cc] Web 退出前还原隧道配置或停止核心失败：{}",
-                            error.message
-                        );
+    let trigger = {
+        let coordinator = coordinator.clone();
+        async move {
+            loop {
+                if *trigger_shutdown.borrow() {
+                    return;
+                }
+                let trigger = tokio::select! {
+                    trigger = wait_shutdown(owner) => trigger,
+                    _ = trigger_shutdown.changed() => {
+                        if *trigger_shutdown.borrow() {
+                            return;
+                        }
                         continue;
                     }
+                };
+                match trigger {
+                    ShutdownTrigger::Stop(request) => {
+                        crate::daemon::clear_request_if_matches(
+                            &paths::web_stop_request_path(),
+                            &request,
+                        );
+                        match coordinator.prepare().await {
+                            Ok(result) => {
+                                let message = result
+                                    .get("message")
+                                    .and_then(|item| item.as_str())
+                                    .unwrap_or("隧道网络配置已还原，核心已停止");
+                                let _ = crate::store::atomic_write_json(
+                                    &paths::web_stop_result_path(),
+                                    &json!({
+                                        "token": request.token,
+                                        "ok": true,
+                                        "message": message,
+                                        "port": coordinator.port,
+                                    }),
+                                );
+                                let _ = coordinator.shutdown_tx.send(true);
+                                return;
+                            }
+                            Err(error) => {
+                                let _ = crate::store::atomic_write_json(
+                                    &paths::web_stop_result_path(),
+                                    &json!({
+                                        "token": request.token,
+                                        "ok": false,
+                                        "message": error.message,
+                                    }),
+                                );
+                                eprintln!(
+                                    "[vpn-cc] Web 退出前还原隧道配置或停止核心失败：{}",
+                                    error.message
+                                );
+                            }
+                        }
+                    }
+                    ShutdownTrigger::Signal => match coordinator.prepare().await {
+                        Ok(_) => {
+                            let _ = coordinator.shutdown_tx.send(true);
+                            return;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[vpn-cc] Web 退出前还原隧道配置或停止核心失败，保留 Web 服务并等待重试：{}",
+                                error.message
+                            );
+                        }
+                    },
                 }
             }
-            if *trigger_shutdown.borrow() {
-                return;
-            }
-            if let Err(error) = trigger_service.prepare_web_exit().await {
-                eprintln!(
-                    "[vpn-cc] Web 退出前还原隧道配置或停止核心失败，保留 Web 服务并等待重试：{}",
-                    error.message
-                );
-                continue;
-            }
-            let _ = shutdown_tx.send(true);
-            return;
         }
     };
-    let server = async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(trigger)
-            .await
-    };
-    tokio::pin!(server);
-    let served = loop {
-        tokio::select! {
-            result = &mut server => break result,
-            result = shutdown_watch.changed() => {
-                if result.is_err() || *shutdown_watch.borrow() {
-                    match tokio::time::timeout(Duration::from_secs(6), &mut server).await {
-                        Ok(result) => break result,
-                        Err(_) => {
-                            eprintln!("[vpn-cc] Web 服务关闭超时，已强制结束");
-                            break Ok(());
+    let served = {
+        let server = async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(trigger)
+                .await
+        };
+        tokio::pin!(server);
+        let mut watch = shutdown_watch.clone();
+        loop {
+            tokio::select! {
+                result = &mut server => break result,
+                result = watch.changed() => {
+                    if result.is_err() || *watch.borrow() {
+                        match tokio::time::timeout(WEB_EXIT_GRACE, &mut server).await {
+                            Ok(result) => break result,
+                            Err(_) => {
+                                eprintln!("[vpn-cc] Web 服务关闭超时，强制释放监听端口");
+                                break Ok(());
+                            }
                         }
                     }
                 }
             }
         }
     };
-    service.cancel_and_wait_download_jobs().await;
-    loop {
-        match service.prepare_web_exit().await {
-            Ok(_) => break,
-            Err(error) => {
-                eprintln!(
-                    "[vpn-cc] Web 服务退出清理失败，将重试：{}",
-                    error.message
-                );
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
+    if let Err(error) = coordinator.prepare().await {
+        eprintln!(
+            "[vpn-cc] Web 服务退出清理失败：{}",
+            error.message
+        );
+    }
+    let port_released =
+        launch::wait_web_port_released(port, WEB_PORT_RELEASE_WAIT).await;
+    if !port_released {
+        eprintln!("[vpn-cc] Web 端口 {port} 尚未释放");
     }
     launch::clear_info(owner);
+    drop(_lock);
+    if !port_released {
+        return Err(AppError::internal(format!(
+            "Web 服务已退出，但端口 {port} 仍被占用，请检查占用进程"
+        )));
+    }
     served.map_err(|error| AppError::internal(format!("Web 服务运行失败：{error}")))
 }
 

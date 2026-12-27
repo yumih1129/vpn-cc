@@ -284,10 +284,15 @@ fn renders_two_column_layout_with_all_panels() {
                 "订阅地址",
                 "代理模式",
                 "分流规则",
-                "刷新周期",
+                "延迟检测",
+                "定时刷新",
                 "15分钟",
                 "30分钟",
                 "1小时",
+                "关闭",
+                "6小时",
+                "12小时",
+                "24小时",
             ] {
                 assert!(
                     compact_text.contains(expected),
@@ -1600,7 +1605,9 @@ fn own_settings_save_does_not_trigger_store_reload() {
     );
     let mut app = App::new(core, store);
     app.execute(AppCommand::SetRefreshMinutes(60))
-        .expect("保存刷新周期");
+        .expect("保存延迟检测周期");
+    app.execute(AppCommand::SetSubscriptionRefreshHours(12))
+        .expect("保存定时刷新周期");
     assert!(
         !app.poll_store_changes(),
         "TUI 自身保存设置后不应再次触发自动重载"
@@ -1863,15 +1870,25 @@ fn subscription_refresh_block_lists_three_options_without_description() {
 
     let terminal = render_sized(&mut app, 100, 32);
     let compact_text = compact(&buffer_text(&terminal));
-    for expected in ["○15分钟", "●30分钟", "○1小时"] {
+    for expected in [
+        "延迟检测",
+        "定时刷新",
+        "○15分钟",
+        "●30分钟",
+        "○1小时",
+        "●关闭",
+        "○6小时",
+        "○12小时",
+        "○24小时",
+    ] {
         assert!(
             compact_text.contains(expected),
-            "刷新周期应列出 15/30/60 分钟三选项（默认 30 分钟）：缺少 {expected}\n{compact_text}"
+            "延迟检测与定时刷新应独立展示选项（默认 30 分钟 / 关闭）：缺少 {expected}\n{compact_text}"
         );
     }
     assert!(
         !compact_text.contains("可用节点延迟的周期测速间隔"),
-        "刷新周期块不应再显示底部说明\n{compact_text}"
+        "延迟检测块不应再显示底部说明\n{compact_text}"
     );
     let (first_x, first_y) = locate(&terminal, "○15分钟").expect("未找到 15 分钟选项");
     let (_, third_y) = locate(&terminal, "○1小时").expect("未找到 1 小时选项");
@@ -2188,7 +2205,7 @@ fn arrow_keys_cycle_refresh_minutes_directionally() {
     );
     let mut app = App::new(core, store);
     app.view = View::Subscription;
-    app.subscription_focus = SubscriptionField::Refresh;
+    app.subscription_focus = SubscriptionField::DelayTest;
 
     let right = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
     assert_eq!(
@@ -2207,6 +2224,20 @@ fn arrow_keys_cycle_refresh_minutes_directionally() {
         enter,
         vec![AppCommand::SetRefreshMinutes(60)],
         "Enter 仍切到下一个选项"
+    );
+
+    app.subscription_focus = SubscriptionField::SubscriptionRefresh;
+    let refresh_right = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert_eq!(
+        refresh_right,
+        vec![AppCommand::SetSubscriptionRefreshHours(6)],
+        "右键应从关闭切到 6 小时"
+    );
+    let refresh_left = app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert_eq!(
+        refresh_left,
+        vec![AppCommand::SetSubscriptionRefreshHours(24)],
+        "左键应从关闭循环到 24 小时"
     );
 
     app.subscription_focus = SubscriptionField::Mode;
@@ -2727,6 +2758,7 @@ fn cdn_and_core_list_panels_and_keys() {
             message: String::new(),
             refresh: false,
             settings_saved: false,
+            subscription_refresh_failed: false,
             core_version: None,
             platform_info: None,
             mirror_probe: None,

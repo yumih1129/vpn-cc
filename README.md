@@ -28,7 +28,7 @@
 ## 核心特性
 
 - **单文件多入口**：默认启动 Web 控制台，同时支持 TUI 与完整 CLI；前端资源编译期嵌入二进制。
-- **订阅即节点**：导入订阅链接自动解析、去重并校验节点，规避核心保留名，跳过不合法节点。
+- **订阅即节点**：导入订阅链接自动解析、去重并校验节点，规避核心保留名，跳过不合法节点；每个订阅持久化唯一 ID，自动解析 `Subscription-Userinfo` 展示流量与到期信息。
 - **多核心支持**：支持 mihomo（默认）、xray、sing-box，可在界面与 CLI 中下载、校验、更新和切换。
 - **全局 / 规则分流**：内置 20 条默认规则，支持编辑、保存与重置，并按核心类型适配规则能力。
 - **流量与连接监控**：展示上下行速率、累计流量、活动连接与进程；mihomo / sing-box 支持实时连接，Xray 支持近期访问记录与 Stats 统计。
@@ -46,7 +46,7 @@
 | :---: | :---: |
 | **运行总览** · 核心状态、流量趋势、订阅信息与运行日志 | **代理节点** · 搜索、筛选、排序、测速与切换出口 |
 | <img src="assets/screenshots/03.连接监控_Web.png" alt="Web 连接监控" width="100%"> | <img src="assets/screenshots/04.订阅管理_Web.png" alt="Web 订阅管理" width="100%"> |
-| **连接监控** · 活动连接、代理链路与流量统计 | **订阅管理** · 订阅地址、代理模式、默认规则与节点测速 |
+| **连接监控** · 活动连接、代理链路与流量统计 | **订阅管理** · 订阅地址、代理模式、默认规则、延迟检测与定时刷新 |
 
 <p align="center">
   <img src="assets/screenshots/05.核心管理_Web.png" alt="Web 核心管理" width="86%">
@@ -59,7 +59,7 @@
 | :---: | :---: |
 | **运行总览** · 总量、速率、核心信息、日志与 Geo 准备提示 | **代理节点** · 搜索、筛选、排序、测速与切换出口 |
 | <img src="assets/screenshots/03.连接监控.png" alt="TUI 连接监控" width="100%"> | <img src="assets/screenshots/04.订阅管理.png" alt="TUI 订阅管理" width="100%"> |
-| **连接监控** · 目标、进程、代理链路与流量 | **订阅管理** · 订阅地址、代理模式、规则与测速刷新周期 |
+| **连接监控** · 目标、进程、代理链路与流量 | **订阅管理** · 订阅地址、代理模式、规则、延迟检测与定时刷新 |
 
 <p align="center">
   <img src="assets/screenshots/05.核心管理.png" alt="TUI 核心管理" width="86%">
@@ -115,7 +115,7 @@ core/                核心目录
 config/.env          可选环境变量
 data/settings.json   设置文件
 data/logs/           Web / 守护日志
-data/runtime/        运行配置、Geo 数据、会话文件
+data/runtime/        运行配置、Geo 数据、会话文件、订阅调度状态与节点延迟时间
 ```
 
 首次初始化写入 `data/.initialized`；自定义存储目录后生成 `.vpn-cc-storage`。
@@ -126,7 +126,7 @@ data/runtime/        运行配置、Geo 数据、会话文件
 
 - **数据面**：应用 → 本地入口 `127.0.0.1:7890` → 代理核心 → 出口节点。
 - **控制面**：Web / TUI / CLI 读写 `data/settings.json`，在 `data/runtime/` 生成核心配置。mihomo / sing-box 切换出口节点时热切换，Xray 重启核心；模式、规则、订阅等配置变更会重建配置并重启核心，后台守护托管时自动重载。
-- **统一配置**：界面与命令行共用设置；外部修改后界面自动同步，需要重启核心的项按提示处理。
+- **统一配置**：界面与命令行共用设置；外部修改后界面自动同步，CLI 前台 / 守护进程每秒检查共享设置文件并热加载定时任务配置；同步使用文件元数据快速判断，仅在变化时读取并校验，需要重启核心的项按提示处理。
 - **系统代理**：macOS 使用 `networksetup`，Linux 使用 `gsettings`，Windows 写入注册表；接管失败仅记录日志，不阻断核心运行。
 - **多实例与会话**：核心会话与系统代理备份记录属主 PID 与进程启动标识；同一数据目录只允许一个核心实例，系统代理操作跨进程串行化，PID 复用不会误判活跃属主。
 
@@ -139,7 +139,7 @@ data/runtime/        运行配置、Geo 数据、会话文件
 | 控制接口 | 有 | Stats API | Clash API |
 | 切换出口 | 热切换 | 重启核心 | 热切换 |
 | 连接监控 | 实时 | 最近 N 分钟（默认 5），单连接流量 —，总量用 Stats API | 实时 |
-| 节点测速 | 控制 API | 临时实例端到端探测 | 控制 API |
+| 节点延迟检测 | 控制 API | 临时实例端到端探测 | 控制 API |
 | 规则类型 | 全部 | 部分（其余忽略并提示） | 部分（其余忽略并提示） |
 | Geo 数据 | `GeoSite.dat` + `Country.mmdb` | `GeoSite.dat` + `geoip.dat` | `GeoSite.dat` + `geoip.dat` |
 
@@ -161,7 +161,7 @@ vpn-cc tui                # 打开终端 TUI
 ```
 
 - 服务仅监听 `127.0.0.1:7891`，每次启动生成访问令牌；访问地址形如 `http://127.0.0.1:7891/?token=...`，可通过 `vpn-cc web status` 查看。
-- 关闭浏览器标签页不会停止服务；`vpn-cc web stop` 与页面「退出」按「还原隧道配置 → 停止核心并还原系统代理 → 关闭 Web」同步执行，失败时保留 Web 运行并返回错误，Web 停止后页面倒计时 3 秒尝试关闭。
+- 关闭浏览器标签页不会停止服务；`vpn-cc web stop` 与页面「退出」按「进入退出态停止接收新操作 → 取消并等待下载任务 → 还原隧道配置 → 停止核心并还原系统代理（含管理员/root 托管的 TUN 守护核心）→ 关闭 Web 监听 → 清理信息/锁文件 → 校验端口已释放」同步执行，失败时保留 Web 运行并返回错误；Web 停止后页面倒计时 3 秒尝试关闭，等待超过 30 秒会显示超时提示。管理员/root 权限启动的 Web 需要使用相同权限查看或停止；状态文件因权限无法读取时 `web status` / `web` / `web stop` 会返回明确权限提示，避免误启第二个实例。
 - 仅 Web 启动方式监听 Web 端口；`vpn-cc tui`、`vpn-cc status`、`vpn-cc node ...` 等不启动 Web 端口。
 - 新打开的 Web / TUI 会续接已有核心会话，复用运行状态、节点、连接、流量与日志。
 - Web UI 源码构建依赖 Node.js 20+ 与 pnpm（或 npm）；发布产物仍为单一可执行文件。
@@ -171,7 +171,7 @@ Web 页面包含五个视图：
 - **运行总览**：流量总量、活动连接、可用节点、速率、核心与订阅信息、运行日志（支持清理日志）；Geo 异常时右下角显示状态提示。
 - **代理节点**：搜索、协议 / 状态筛选、排序、测速与切换出口。
 - **连接监控**：活动连接、目标、进程、网络、代理链路、单连接流量与开始时间；Xray 显示近期访问记录。
-- **订阅管理**：订阅导入 / 刷新、代理模式切换、20 条分流规则编辑 / 重置、测速周期（15 / 30 / 60 分钟）设置。
+- **订阅管理**：订阅导入 / 刷新、订阅列表展示剩余流量与到期时间、代理模式切换、20 条分流规则编辑 / 重置、延迟检测周期（15 / 30 / 60 分钟）与定时刷新周期（关闭 / 6 / 12 / 24 小时）设置。
 - **核心管理**：核心类型、版本、文件状态、端口与进程；系统平台；四个存储位置；CDN 模式与镜像；核心 / Geo 多选并发下载；局域共享与防火墙状态。
 
 ## TUI 终端界面
@@ -195,7 +195,7 @@ Web 页面包含五个视图：
 | 运行总览 | `r` 刷新、`s` 启停核心、`c` 清理运行日志 |
 | 代理节点 | `/` 搜索、`Enter` 切换出口、`t` 测速、`a` 全部测速、`p` 协议、`o` 排序、`f` 状态、`c` 清除筛选 |
 | 连接监控 | `r` 刷新、`s` 启停核心 |
-| 订阅管理 | `←→` / `Enter` 切换代理模式与测速周期；`Enter` 编辑订阅地址或规则；`Ctrl+S` 保存规则；`r` 重新拉取订阅；`x` 重置默认规则 |
+| 订阅管理 | `←→` / `Enter` 切换代理模式、延迟检测周期与定时刷新周期；`Enter` 编辑订阅地址或规则；`Ctrl+S` 保存规则；`r` 重新拉取订阅；`x` 重置默认规则；订阅列表宽窗口显示订阅地址 / 剩余流量 / 到期时间 / 更新时间四列，窄窗口保留订阅地址 / 更新时间两列 |
 | 核心管理 | `←→` 切换核心类型；`Enter` 编辑目录 / 端口；`s` 启停核心；「存储位置」上下选择、`Enter` 编辑 / 保存、`Esc` 取消；「CDN 加速」`a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」`Enter` 下载未就绪项、`u` 检查版本并更新、`Esc` 取消选中项下载；「局域共享」`←→` / `Enter` 切换、`r` 刷新 |
 
 窗口最小 72×22，过小时提示放大；每个视图底部显示当前按键提示。
@@ -219,9 +219,9 @@ Web 页面包含五个视图：
 | `vpn-cc status` | 运行状态总览 |
 | `vpn-cc connections`（别名 `conn`） | 活动连接 |
 | `vpn-cc logs` / `vpn-cc logs clear` | 查看 / 清理运行日志 |
-| `vpn-cc subscription`（别名 `sub`） | `import <地址>`、`refresh`、`show` |
+| `vpn-cc subscription`（别名 `sub`） | `list`、`add <地址>`、`use <目标>`、`remove <目标>`、`edit <目标> <地址>`、`refresh [目标]`、`info [目标] [--refresh]`、`import <地址>`、`show` |
 | `vpn-cc node` | `list`、`use <名称>`、`test [名称] [--all]` |
-| `vpn-cc config` | `show`、`mode [global\|rule]`、`port [端口]`、`refresh-minutes [15\|30\|60]`、`xray-conn-minutes [1–60]` |
+| `vpn-cc config` | `show`、`mode [global\|rule]`、`port [端口]`、`delay-test-minutes [15\|30\|60]`（兼容 `refresh-minutes`）、`subscription-refresh-hours [off\|0\|6\|12\|24]`、`xray-conn-minutes [1–60]` |
 | `vpn-cc rules` | `show`、`set [文件]`、`reset` |
 | `vpn-cc core` | `install [类型…] [--force]`、`use <类型>`、`path`、`version`、`dir [路径]` |
 | `vpn-cc storage` | `show`、`set <目录>`、`set-field <字段> <路径>`、`migrate [--dry-run]`、`repair`、`open` |
@@ -233,8 +233,12 @@ Web 页面包含五个视图：
 vpn-cc status --json
 vpn-cc core install mihomo
 vpn-cc subscription import "https://example.com/sub"
+vpn-cc subscription info --refresh
+vpn-cc subscription list
 vpn-cc node test --all
 vpn-cc config mode rule
+vpn-cc config delay-test-minutes 30
+vpn-cc config subscription-refresh-hours 12
 vpn-cc rules set ./rules.txt
 vpn-cc mirror add https://mirror.example.com/
 vpn-cc geo install
@@ -254,7 +258,7 @@ vpn-cc stop             # 通知守护进程停止核心并还原系统代理
 - 日志：`data/logs/daemon.log`、`data/logs/web.log`；运行信息：`data/runtime/daemon.json`、`data/runtime/web.json`。
 - 同一数据目录只允许一个后台守护；重复启动会提示已有 PID。
 - 后台或界面入口运行核心时，新打开界面自动续接；TUI 退出仅关闭界面，Web「退出」或 `vpn-cc web stop` 会停止核心。
-- 后台守护期间，Web / TUI / CLI 修改模式、规则或订阅时由守护进程自动重载核心。
+- 后台守护期间，Web / TUI / CLI 修改模式、规则或订阅时由守护进程自动重载核心；修改延迟检测 / 定时刷新等周期配置时，守护与前台 CLI 进程每秒检查共享设置文件并热加载，无需重启核心。
 - 仅本机守护，不注册系统服务；注销或关机后结束，下次启动自动还原系统代理。
 
 ## 目录与配置
@@ -272,7 +276,7 @@ data/                         数据目录
   settings.json               订阅、节点、端口、模式、规则、DNS、局域共享、CDN 等设置
   system-proxy-backup.json    系统代理还原备份
   logs/                       Web / 守护日志
-  runtime/                    运行配置、Geo 数据、会话文件
+  runtime/                    运行配置、Geo 数据、会话文件、subscription-schedule.json、node-delay-state.json
 ```
 
 ```bash
@@ -299,7 +303,7 @@ vpn-cc storage open                        # 打开可执行文件所在目录
 
 - **优先级**：`.vpn-cc-storage` 的 `coreDir` / `dataDir` 优先于旧式目录环境变量；`--core-path` / `MIHOMO_PATH` 优先。环境变量优先级：进程环境 > `config/.env` > 程序目录 `.env`（开发构建额外读取根目录 `.env`）。
 - **热加载**：未被存储配置或显式环境变量覆盖时，核心停止且非过渡态时热加载 `CORE_DIR`、`MIHOMO_PATH` 的 `.env` 变更。
-- **默认值**：mihomo、监听端口 `7890`、Web 端口 `7891`、控制端口 `9090`、全局模式、测速刷新 `30 分钟`、Xray 连接保留 `5 分钟`、CDN `混合探索`、内置 5 条镜像。
+- **默认值**：mihomo、监听端口 `7890`、Web 端口 `7891`、控制端口 `9090`、全局模式、延迟检测周期 `30 分钟`、定时刷新 `关闭`、Xray 连接保留 `5 分钟`、CDN `混合探索`、内置 5 条镜像。
 
 ## 规则、Geo 与运行边界
 
@@ -314,15 +318,18 @@ vpn-cc storage open                        # 打开可执行文件所在目录
 ### Geo 数据
 
 - Geo 文件位于 `data/runtime/`：`GeoSite.dat`、`Country.mmdb`、`geoip.dat`。mihomo 使用 GeoSite + MMDB；xray 使用 GeoSite + GeoIP（就绪项复制到 `data/runtime/xray-assets/`）；sing-box 从 `.ready` 校验后的文件生成 `data/runtime/singbox-rulesets/*.json` 本地规则集。
-- Geo 不可用时对应 `GEOSITE` / `GEOIP` 规则临时不生效，核心可离线启动。启动或导入订阅时会按核心类型后台补齐；规则模式且核心运行时，下载完成后尝试自动重启核心使规则生效。
+- Geo 不可用时对应 `GEOSITE` / `GEOIP` 规则临时不生效，核心可离线启动。启动或导入订阅时会按核心类型后台补齐；规则模式且核心运行时，下载完成后尝试自动重启核心使规则生效；启动初始化时清理超过 1 小时的 Geo 下载 / 上传临时残留文件与目录。
 - `vpn-cc geo install` 默认安装全部文件，也支持按 `geosite` / `mmdb` / `geoip` 安装；`--force` 强制重装。安装校验现有文件摘要，失败时保留已就绪文件。
 - 摘要仅取自官方 `api.github.com` 或 `VPN_CC_GEO_SHA256_<FILE>`；镜像仅用于下载，所有线路均需通过 SHA-256 校验。
+- Web 核心列表上传 Geo 仅要求基础校验通过（文件大小、`.dat` 文件头、`.mmdb` 尾部标记）；与 GitHub 最新摘要或 `VPN_CC_GEO_SHA256_<FILE>` 固定摘要不一致时给出警告但仍按上传文件安装，最新版本直接上传；已就绪（`.ready` 校验通过）文件不会被缺失补齐流程按官方摘要覆盖。
 - 手动放置 Geo 文件时需创建同名 `.ready` 文件，写入 `bytes=<字节数>` 与 `sha256=<官方摘要>`；仅放置数据文件不视为就绪。
 
 ### 订阅导入与安全
 
 - 导入会校验协议字段、VMess / VLESS UUID、YAML `network` 白名单与 WireGuard 密钥 / 地址；非法节点记入 `skipped` 并跳过。保留名节点会分配无冲突运行时 tag。
 - 订阅直连固定已校验 DNS；域名订阅直连失败后不使用本地代理回退，避免 SSRF 与 DNS 重绑定；公网 IP 字面量订阅可在直连失败后使用本地代理回退。
+- 每条订阅记录唯一 ID（雪花算法）；刷新订阅或执行 `vpn-cc subscription info --refresh` 时解析 `Subscription-Userinfo` 响应头（兼容对象存储 meta 前缀、`totl` 错拼、无到期时间、`total=0` 不限量与毫秒/微秒时间戳），无响应头时保留上次成功数据。`subscription info` 返回订阅 ID、地址、当前状态、更新时间、流量获取时间、上/下行、已用、总量、剩余、使用比例、到期时间与剩余天数；`subscription list` 同步展示剩余流量与到期时间。
+- 订阅管理提供两个独立周期配置：「延迟检测」周期（15 / 30 / 60 分钟）仅检测最近成功更新时间已超过周期或尚未成功的节点，修改周期后从当前时间重新计算下一次检测，各节点最近成功检测时间（含节点配置指纹，节点配置变化自动失效）持久化到 `data/runtime/node-delay-state.json` 并在 Web / TUI / CLI 之间共享；「定时刷新」周期（关闭 / 6 / 12 / 24 小时，默认关闭）仅在核心运行且由当前 Web / TUI / CLI 入口托管核心时触发，按周期刷新当前订阅，同步节点、规则与流量信息，并在 Geo 数据未就绪时后台触发 Geo 下载；三端共用同一份配置数据，修改周期从当前时间重新计时，手动或自动刷新成功后顺延下一次触发时间；下次触发时间持久化到 `data/runtime/subscription-schedule.json`，缺失或设置文件中的定时刷新周期、当前订阅发生变化时按订阅更新时间补算，关闭定时刷新或清除当前订阅时清理；刷新失败且核心仍在运行并托管时按 30 秒 / 60 秒 / 2 分钟重试 3 次，核心重启失败导致核心停止时不写短重试计划，三端判定一致；拉取期间当前订阅被切换或删除时取消本次刷新且不覆盖新状态；Geo 下载失败作为警告不触发刷新重试；订阅配置未变化时不重启核心。
 
 ### 系统代理与备份
 

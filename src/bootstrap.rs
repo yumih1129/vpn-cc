@@ -39,6 +39,7 @@ pub fn initialize_layout(root: &Path, data_dir: &Path) -> AppResult<InitReport> 
         fs::create_dir_all(dir)?;
         restrict_dir(dir);
     }
+    crate::core::geo::cleanup_stale_temp_files(&runtime_dir);
     if initialized {
         return Ok(InitReport {
             initialized: false,
@@ -86,6 +87,7 @@ pub fn ensure_initialized() -> AppResult<InitReport> {
         fs::create_dir_all(dir)?;
         restrict_dir(dir);
     }
+    crate::core::geo::cleanup_stale_temp_files(&paths::runtime_dir());
     if !initialized {
         let config_file = paths::config_file();
         if !config_file.is_file() {

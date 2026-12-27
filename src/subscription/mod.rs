@@ -1,4 +1,7 @@
+pub mod id;
 pub mod links;
+pub mod schedule;
+pub mod userinfo;
 pub mod yaml;
 
 use std::time::Duration;
@@ -8,6 +11,7 @@ use base64::Engine;
 use crate::config::{Proxy, SkippedNode};
 use crate::error::{AppError, AppResult};
 use crate::redact::redact;
+use crate::subscription::userinfo::SubscriptionTraffic;
 
 pub const MAX_SUBSCRIPTION_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_NODES: usize = 2000;
@@ -32,6 +36,7 @@ pub struct SubResult {
     pub source_type: String,
     pub profile_yaml: Option<String>,
     pub profile_rules: Vec<String>,
+    pub traffic: Option<SubscriptionTraffic>,
 }
 
 pub(crate) fn sanitize_reason(reason: &str) -> String {
@@ -196,6 +201,7 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
             source_type: "yaml".to_string(),
             profile_rules: crate::config::profile::extract_rules(&profile_yaml),
             profile_yaml: Some(profile_yaml),
+            traffic: None,
         });
     }
 
@@ -221,6 +227,7 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
                 source_type: "yaml".to_string(),
                 profile_rules: crate::config::profile::extract_rules(&profile_yaml),
                 profile_yaml: Some(profile_yaml),
+                traffic: None,
             });
         }
     }
@@ -268,6 +275,7 @@ pub fn parse_subscription(content: &str) -> AppResult<SubResult> {
         source_type: "links".to_string(),
         profile_yaml: None,
         profile_rules: Vec::new(),
+        traffic: None,
     })
 }
 
@@ -463,7 +471,10 @@ fn proxy_fallback_allowed(parsed: &url::Url) -> bool {
         .is_some()
 }
 
-async fn fetch_with_client(proxy_port: Option<u16>, mut parsed: url::Url) -> AppResult<SubResult> {
+async fn fetch_response(
+    proxy_port: Option<u16>,
+    mut parsed: url::Url,
+) -> AppResult<reqwest::Response> {
     if proxy_port.is_some() && !proxy_fallback_allowed(&parsed) {
         return Err(AppError::bad_request(
             "域名订阅无法在代理回退中验证最终解析地址，已禁止自动代理回退",
@@ -532,12 +543,17 @@ async fn fetch_with_client(proxy_port: Option<u16>, mut parsed: url::Url) -> App
         }
         break response;
     };
+    Ok(response)
+}
+
+async fn fetch_with_client(proxy_port: Option<u16>, parsed: url::Url) -> AppResult<SubResult> {
+    let mut response = fetch_response(proxy_port, parsed).await?;
+    let traffic = userinfo::from_headers(response.headers(), crate::store::now_iso());
     if let Some(length) = response.content_length() {
         if length as usize > MAX_SUBSCRIPTION_BYTES {
             return Err(AppError::new("订阅文件超过 5 MB 限制", 413));
         }
     }
-    let mut response = response;
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let chunk = response.chunk().await.map_err(|error| {
@@ -555,13 +571,47 @@ async fn fetch_with_client(proxy_port: Option<u16>, mut parsed: url::Url) -> App
         bytes.extend_from_slice(&chunk);
     }
     let content = String::from_utf8_lossy(&bytes).to_string();
-    tokio::task::spawn_blocking(move || parse_subscription(&content))
+    let parsed = tokio::task::spawn_blocking(move || parse_subscription(&content))
         .await
         .map_err(|error| {
             AppError::internal(sanitize_reason(&redact(&format!(
                 "订阅解析任务失败：{error}"
             ))))
-        })?
+        })?;
+    let mut result = parsed?;
+    result.traffic = traffic;
+    Ok(result)
+}
+
+async fn fetch_userinfo_with_client(
+    proxy_port: Option<u16>,
+    parsed: url::Url,
+) -> AppResult<Option<SubscriptionTraffic>> {
+    let response = fetch_response(proxy_port, parsed).await?;
+    Ok(userinfo::from_headers(
+        response.headers(),
+        crate::store::now_iso(),
+    ))
+}
+
+fn parse_subscription_url(url: &str) -> AppResult<url::Url> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| AppError::bad_request("订阅地址无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::bad_request("订阅地址仅支持：HTTP / HTTPS"));
+    }
+    Ok(parsed)
+}
+
+fn combine_fallback_error(direct_error: &AppError, proxy_error: &AppError) -> AppError {
+    let message = if direct_error.message == proxy_error.message {
+        format!("直连与经本地代理重试均失败：{}", proxy_error.message)
+    } else {
+        format!(
+            "{}；经本地代理重试失败：{}",
+            direct_error.message, proxy_error.message
+        )
+    };
+    AppError::new(message, proxy_error.code)
 }
 
 enum ProxyFallbackDecision {
@@ -588,10 +638,7 @@ fn proxy_fallback_decision(parsed: &url::Url, direct_error: &AppError) -> ProxyF
 }
 
 pub async fn fetch_subscription(url: &str, proxy_port: Option<u16>) -> AppResult<SubResult> {
-    let parsed = url::Url::parse(url.trim()).map_err(|_| AppError::bad_request("订阅地址无效"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AppError::bad_request("订阅地址仅支持：HTTP / HTTPS"));
-    }
+    let parsed = parse_subscription_url(url)?;
     let direct_error = match fetch_with_client(None, parsed.clone()).await {
         Ok(result) => return Ok(result),
         Err(error) => error,
@@ -605,17 +652,29 @@ pub async fn fetch_subscription(url: &str, proxy_port: Option<u16>) -> AppResult
     }
     match fetch_with_client(Some(port), parsed).await {
         Ok(result) => Ok(result),
-        Err(proxy_error) => {
-            let message = if direct_error.message == proxy_error.message {
-                format!("直连与经本地代理重试均失败：{}", proxy_error.message)
-            } else {
-                format!(
-                    "{}；经本地代理重试失败：{}",
-                    direct_error.message, proxy_error.message
-                )
-            };
-            Err(AppError::new(message, proxy_error.code))
-        }
+        Err(proxy_error) => Err(combine_fallback_error(&direct_error, &proxy_error)),
+    }
+}
+
+pub async fn fetch_subscription_userinfo(
+    url: &str,
+    proxy_port: Option<u16>,
+) -> AppResult<Option<SubscriptionTraffic>> {
+    let parsed = parse_subscription_url(url)?;
+    let direct_error = match fetch_userinfo_with_client(None, parsed.clone()).await {
+        Ok(traffic) => return Ok(traffic),
+        Err(error) => error,
+    };
+    let Some(port) = proxy_port else {
+        return Err(direct_error);
+    };
+    match proxy_fallback_decision(&parsed, &direct_error) {
+        ProxyFallbackDecision::Block(error) => return Err(error),
+        ProxyFallbackDecision::Retry => {}
+    }
+    match fetch_userinfo_with_client(Some(port), parsed).await {
+        Ok(traffic) => Ok(traffic),
+        Err(proxy_error) => Err(combine_fallback_error(&direct_error, &proxy_error)),
     }
 }
 

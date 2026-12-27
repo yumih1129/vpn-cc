@@ -20,7 +20,12 @@ fn defaults_and_persistence_round_trip() {
     assert_eq!(
         store.settings().refresh_minutes,
         30,
-        "默认刷新周期应为 30 分钟"
+        "默认延迟检测周期应为 30 分钟"
+    );
+    assert_eq!(
+        store.settings().subscription_refresh_hours,
+        0,
+        "默认定时刷新应关闭"
     );
     assert_eq!(store.settings().rules.len(), 20);
     assert!(!store.settings().block_ads);
@@ -212,4 +217,258 @@ fn migrates_legacy_refresh_minutes_default() {
 
     let _ = fs::remove_dir_all(&dir_old_default);
     let _ = fs::remove_dir_all(&dir_custom);
+}
+
+#[test]
+fn subscription_schedule_tracks_refresh_cycles_in_runtime_state() {
+    let dir = temp_dir("subscription-schedule");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    assert!(store.subscription_next_refresh_at().is_none());
+    let parsed =
+        parse_subscription("trojan://pass@a.example.com:443#NodeA").expect("解析订阅");
+    store
+        .set_subscription("https://example.com/sub", &parsed)
+        .expect("保存订阅");
+
+    store
+        .set_subscription_refresh_hours(6)
+        .expect("开启定时刷新");
+    let next = store
+        .subscription_next_refresh_at()
+        .expect("应生成下次刷新时间");
+    assert!(chrono::DateTime::parse_from_rfc3339(&next).is_ok());
+    let schedule_file = dir.join("runtime").join("subscription-schedule.json");
+    assert!(schedule_file.is_file());
+    let schedule_body = fs::read_to_string(&schedule_file).expect("读取调度状态");
+    assert!(schedule_body.contains("nextRefreshAt"));
+    assert!(!schedule_body.contains("\n  "), "调度状态应使用紧凑 JSON");
+
+    let settings_before = fs::read(dir.join("settings.json")).expect("读取设置");
+    let saved = "2030-01-02T03:04:05.000+08:00".to_string();
+    store
+        .set_subscription_next_refresh_at(Some(saved.clone()))
+        .expect("更新下次刷新时间");
+    assert_eq!(
+        store.subscription_next_refresh_at().as_deref(),
+        Some(saved.as_str())
+    );
+    assert_eq!(
+        fs::read(dir.join("settings.json")).expect("读取设置"),
+        settings_before,
+        "更新调度状态不应重写 settings.json"
+    );
+
+    fs::write(&schedule_file, r#"{"nextRefreshAt":"invalid"}"#).expect("写入无效调度状态");
+    assert!(store.subscription_next_refresh_at().is_none());
+    store
+        .set_subscription_next_refresh_at(Some(saved.clone()))
+        .expect("恢复有效调度状态");
+    store
+        .set_subscription_refresh_hours(0)
+        .expect("关闭定时刷新");
+    assert!(store.subscription_next_refresh_at().is_none());
+    assert!(!schedule_file.exists(), "关闭定时刷新后应清理调度状态文件");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_subscription_if_current_cancels_after_switch() {
+    let dir = temp_dir("refresh-if-current");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    let first =
+        parse_subscription("trojan://pass@a.example.com:443#NodeA").expect("解析订阅A");
+    let second =
+        parse_subscription("trojan://pass@b.example.com:443#NodeB").expect("解析订阅B");
+    store
+        .set_subscription("https://example.com/a", &first)
+        .expect("保存订阅A");
+    assert!(store
+        .refresh_subscription_if_current("https://example.com/a", &first)
+        .expect("刷新当前订阅"));
+    store
+        .set_subscription("https://example.com/b", &second)
+        .expect("切换到订阅B");
+    assert!(!store
+        .refresh_subscription_if_current("https://example.com/a", &first)
+        .expect("旧订阅刷新应取消"));
+    assert_eq!(store.settings().subscription_url, "https://example.com/b");
+    assert_eq!(store.settings().proxies[0].name, "NodeB");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_subscription_if_current_reloads_on_conflict() {
+    let dir = temp_dir("refresh-if-current-conflict");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    let first =
+        parse_subscription("trojan://pass@a.example.com:443#NodeA").expect("解析订阅A");
+    let second =
+        parse_subscription("trojan://pass@b.example.com:443#NodeB").expect("解析订阅B");
+    store
+        .set_subscription("https://example.com/a", &first)
+        .expect("保存订阅A");
+    let mut external = Store::in_directory(&dir).expect("外部加载设置");
+    external
+        .set_subscription("https://example.com/b", &second)
+        .expect("外部切换订阅B");
+    assert!(!store
+        .refresh_subscription_if_current("https://example.com/a", &first)
+        .expect("冲突后重新读取并取消旧订阅刷新"));
+    assert_eq!(store.settings().subscription_url, "https://example.com/b");
+    let reloaded = Store::in_directory(&dir).expect("重新加载设置");
+    assert_eq!(reloaded.settings().subscription_url, "https://example.com/b");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrates_legacy_schedule_from_backup_and_corrupt_recovery() {
+    let legacy = "2030-01-02T03:04:05.000+08:00";
+    let body = format!(
+        r#"{{"version":{SETTINGS_VERSION},"subscriptionUrl":"https://example.com/sub","subscriptionRefreshHours":6,"subscriptionNextRefreshAt":"{legacy}","subscriptions":[{{"id":"sub-1","url":"https://example.com/sub"}}]}}"#
+    );
+
+    let missing = temp_dir("legacy-schedule-backup");
+    fs::write(missing.join("settings.json.bak"), &body).expect("写入备份");
+    let store = Store::load(None, Some(&missing)).expect("从备份恢复");
+    assert_eq!(store.subscription_next_refresh_at().as_deref(), Some(legacy));
+    let restored = fs::read_to_string(missing.join("settings.json")).expect("读取恢复设置");
+    assert!(!restored.contains("subscriptionNextRefreshAt"));
+    let _ = fs::remove_dir_all(&missing);
+
+    let corrupt = temp_dir("legacy-schedule-corrupt");
+    fs::write(corrupt.join("settings.json.bak"), &body).expect("写入备份");
+    fs::write(corrupt.join("settings.json"), "{invalid").expect("写入损坏设置");
+    let mut store = Store::load(None, Some(&corrupt)).expect("损坏恢复");
+    assert!(store
+        .take_warning()
+        .is_some_and(|warning| warning.contains("已损坏")));
+    assert_eq!(store.subscription_next_refresh_at().as_deref(), Some(legacy));
+    let _ = fs::remove_dir_all(&corrupt);
+}
+
+#[test]
+fn reconciles_schedule_when_missing_or_disabled() {
+    let dir = temp_dir("schedule-reconcile");
+    let body = format!(
+        r#"{{"version":{SETTINGS_VERSION},"subscriptionUrl":"https://example.com/sub","subscriptionRefreshHours":6,"subscriptions":[{{"id":"sub-1","url":"https://example.com/sub","updatedAt":"2030-01-02T03:04:05.000+08:00"}}]}}"#
+    );
+    fs::write(dir.join("settings.json"), &body).expect("写入设置");
+    let mut store = Store::load(None, Some(&dir)).expect("加载设置");
+    let next = store
+        .subscription_next_refresh_at()
+        .expect("缺失调度状态应补算");
+    let parsed = chrono::DateTime::parse_from_rfc3339(&next).expect("调度时间格式有效");
+    let expected =
+        chrono::DateTime::parse_from_rfc3339("2030-01-02T09:04:05.000+08:00").expect("期望时间");
+    assert_eq!(parsed.timestamp_millis(), expected.timestamp_millis());
+
+    let schedule_file = dir.join("runtime").join("subscription-schedule.json");
+    fs::remove_file(&schedule_file).expect("删除调度状态");
+    store = Store::load(None, Some(&dir)).expect("重新加载设置");
+    assert!(
+        store.subscription_next_refresh_at().is_some(),
+        "调度状态缺失时应重新补算"
+    );
+    store
+        .set_subscription_refresh_hours(0)
+        .expect("关闭定时刷新");
+    assert!(!schedule_file.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrates_legacy_subscription_schedule_to_runtime_state() {
+    let dir = temp_dir("legacy-subscription-schedule");
+    let legacy = "2030-01-02T03:04:05.000+08:00";
+    fs::write(
+        dir.join("settings.json"),
+        format!(
+            r#"{{"version":{SETTINGS_VERSION},"subscriptionUrl":"https://example.com/sub","subscriptionRefreshHours":6,"subscriptionNextRefreshAt":"{legacy}","subscriptions":[{{"id":"sub-1","url":"https://example.com/sub"}}]}}"#
+        ),
+    )
+    .expect("写入旧设置");
+    let store = Store::load(None, Some(&dir)).expect("加载旧设置");
+    assert_eq!(store.subscription_next_refresh_at().as_deref(), Some(legacy));
+    let settings = fs::read_to_string(dir.join("settings.json")).expect("读取设置");
+    assert!(!settings.contains("subscriptionNextRefreshAt"));
+    let schedule = fs::read_to_string(dir.join("runtime").join("subscription-schedule.json"))
+        .expect("读取调度状态");
+    assert!(schedule.contains(legacy));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reload_if_changed_uses_metadata_and_reads_external_updates() {
+    let dir = temp_dir("reload-if-changed");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    store.set_selected_node("NodeA").expect("保存节点");
+    assert_eq!(store.reload_if_changed().expect("检查变更"), (false, None));
+
+    let mut other = Store::in_directory(&dir).expect("加载另一个实例");
+    other.set_selected_node("NodeB").expect("外部保存节点");
+
+    let (changed, warning) = store.reload_if_changed().expect("重新加载");
+    assert!(changed);
+    assert!(warning.is_none());
+    assert_eq!(store.settings().selected_node, "NodeB");
+    assert_eq!(store.reload_if_changed().expect("再次检查"), (false, None));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reload_recomputes_schedule_when_external_refresh_hours_changes() {
+    let dir = temp_dir("schedule-external-edit");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    let parsed =
+        parse_subscription("trojan://pass@a.example.com:443#NodeA").expect("解析订阅");
+    store
+        .set_subscription("https://example.com/sub", &parsed)
+        .expect("保存订阅");
+    store
+        .set_subscription_refresh_hours(6)
+        .expect("开启定时刷新");
+    let updated_at = store
+        .settings()
+        .subscriptions
+        .iter()
+        .find(|entry| entry.url == "https://example.com/sub")
+        .and_then(|entry| entry.updated_at.clone())
+        .expect("订阅更新时间");
+    let settings_path = dir.join("settings.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&settings_path).expect("读取设置"))
+            .expect("解析设置");
+    value["subscriptionRefreshHours"] = serde_json::json!(12);
+    fs::write(&settings_path, serde_json::to_vec_pretty(&value).expect("序列化设置"))
+        .expect("外部写入设置");
+    store.reload().expect("重新加载设置");
+    let next = store
+        .subscription_next_refresh_at()
+        .expect("外部修改周期后应重算调度");
+    let actual = chrono::DateTime::parse_from_rfc3339(&next).expect("有效调度时间");
+    let expected = chrono::DateTime::parse_from_rfc3339(&updated_at).expect("有效更新时间")
+        + chrono::Duration::hours(12);
+    assert_eq!(actual.timestamp_millis(), expected.timestamp_millis());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_if_current_retries_after_unrelated_external_change() {
+    let dir = temp_dir("refresh-if-current-retry");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    let first =
+        parse_subscription("trojan://pass@a.example.com:443#NodeA").expect("解析订阅A");
+    let second =
+        parse_subscription("trojan://pass@b.example.com:443#NodeB").expect("解析订阅B");
+    store
+        .set_subscription("https://example.com/a", &first)
+        .expect("保存订阅A");
+    let mut external = Store::in_directory(&dir).expect("外部加载设置");
+    external.set_mixed_port(12345).expect("外部修改端口");
+    assert!(store
+        .refresh_subscription_if_current("https://example.com/a", &second)
+        .expect("冲突重载后重试刷新"));
+    assert_eq!(store.settings().mixed_port, 12345);
+    assert_eq!(store.settings().proxies[0].name, "NodeB");
+    let _ = fs::remove_dir_all(&dir);
 }

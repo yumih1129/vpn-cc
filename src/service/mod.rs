@@ -20,6 +20,8 @@ use crate::store::{
     lock_store, resolve_subscription_index, SubscriptionEntry, Store,
 };
 
+pub mod scheduler;
+
 const TRAFFIC_HISTORY: usize = 120;
 const MAX_LOGS: usize = 200;
 
@@ -166,6 +168,8 @@ pub struct ConfigSnapshot {
     pub capture_mode_label: String,
     pub refresh_minutes: u32,
     pub refresh_minute_options: Vec<u32>,
+    pub subscription_refresh_hours: u32,
+    pub subscription_refresh_hour_options: Vec<u32>,
     pub xray_conn_minutes: u32,
     pub core_type: String,
     pub core_type_label: String,
@@ -532,6 +536,7 @@ pub struct ConfigPatch {
     pub capture_mode: Option<String>,
     pub mixed_port: Option<u16>,
     pub refresh_minutes: Option<u32>,
+    pub subscription_refresh_hours: Option<u32>,
     pub xray_conn_minutes: Option<u32>,
     pub core_dir: Option<String>,
     pub lan_share: Option<bool>,
@@ -567,6 +572,7 @@ pub struct ControlService {
     web_launch_source: Option<String>,
     job_seq: AtomicU64,
     geo_prepare_started: AtomicBool,
+    shutting_down: AtomicBool,
     env_files: Vec<std::path::PathBuf>,
     env_state: Mutex<EnvState>,
     env_core_dir_explicit: bool,
@@ -619,6 +625,7 @@ impl ControlService {
             web_launch_source,
             job_seq: AtomicU64::new(0),
             geo_prepare_started: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             env_files,
             env_state: Mutex::new(EnvState {
                 stamp: env_stamp,
@@ -645,6 +652,10 @@ impl ControlService {
         self.events.receiver_count()
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
     fn send(&self, event: ServiceEvent) {
         let _ = self.events.send(event);
     }
@@ -661,14 +672,10 @@ impl ControlService {
             return (false, None);
         }
         let mut store = lock_store(&self.store);
-        if !store.needs_reload() {
-            return (false, None);
+        match store.reload_if_changed() {
+            Ok(result) => result,
+            Err(error) => (true, Some(format!("重新读取设置失败：{}", error.message))),
         }
-        let warning = match store.reload() {
-            Ok(()) => store.take_warning(),
-            Err(error) => Some(format!("重新读取设置失败：{}", error.message)),
-        };
-        (true, warning)
     }
 
     pub fn sync_env_from_disk(&self) -> bool {
@@ -974,6 +981,9 @@ impl ControlService {
             capture_mode_label: settings.capture_mode.label().to_string(),
             refresh_minutes: settings.refresh_minutes,
             refresh_minute_options: crate::store::REFRESH_MINUTE_OPTIONS.to_vec(),
+            subscription_refresh_hours: settings.subscription_refresh_hours,
+            subscription_refresh_hour_options: crate::store::SUBSCRIPTION_REFRESH_HOUR_OPTIONS
+                .to_vec(),
             xray_conn_minutes: settings.xray_conn_minutes,
             core_type: kind.label().to_string(),
             core_type_label: kind.display_name().to_string(),
@@ -1177,13 +1187,20 @@ impl ControlService {
     pub fn probe_nodes_after_load(self: &Arc<Self>) {
         let service = self.clone();
         tokio::spawn(async move {
+            if service.is_shutting_down() {
+                return;
+            }
             let Ok(_guard) = service.node_test_lock.clone().try_lock_owned() else {
                 return;
             };
-            if !service.core.is_running() {
+            if !service.core.is_running() || service.is_shutting_down() {
                 return;
             }
-            let _ = service.core.test_all().await;
+            let interval_secs = {
+                let guard = lock_store(&service.store);
+                i64::from(guard.settings().refresh_minutes.max(1)) * 60
+            };
+            let _ = service.core.test_due_all(interval_secs).await;
             let nodes = service.core.list_nodes().await;
             service.send(ServiceEvent::Nodes(nodes));
         });
@@ -1194,26 +1211,33 @@ impl ControlService {
         tokio::spawn(async move {
             let mut receiver = service.core.subscribe();
             loop {
-                match receiver.recv().await {
-                    Ok(CoreEvent::Status(_)) => {
-                        if !service.core.is_running() {
-                            service.emit_runtime_stopped();
+                if service.is_shutting_down() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                tokio::select! {
+                    event = receiver.recv() => match event {
+                        Ok(CoreEvent::Status(_)) => {
+                            if !service.core.is_running() {
+                                service.emit_runtime_stopped();
+                            }
+                            service.send(ServiceEvent::Status(Box::new(service.status_snapshot())));
                         }
-                        service.send(ServiceEvent::Status(Box::new(service.status_snapshot())));
-                    }
-                    Ok(CoreEvent::Traffic { up, down }) => {
-                        if !service.core.is_running() {
-                            continue;
+                        Ok(CoreEvent::Traffic { up, down }) => {
+                            if !service.core.is_running() {
+                                continue;
+                            }
+                            service.push_traffic(up, down);
+                            service.send(ServiceEvent::Traffic(service.traffic_snapshot()));
                         }
-                        service.push_traffic(up, down);
-                        service.send(ServiceEvent::Traffic(service.traffic_snapshot()));
-                    }
-                    Ok(CoreEvent::Nodes(nodes)) => {
-                        service.send(ServiceEvent::Nodes(nodes));
-                    }
-                    Ok(CoreEvent::Log(_)) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                        Ok(CoreEvent::Nodes(nodes)) => {
+                            service.send(ServiceEvent::Nodes(nodes));
+                        }
+                        Ok(CoreEvent::Log(_)) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
                 }
             }
         });
@@ -1226,6 +1250,9 @@ impl ControlService {
             let mut was_running = service.core.is_running();
             loop {
                 ticker.tick().await;
+                if service.is_shutting_down() {
+                    continue;
+                }
                 let running = service.core.is_running();
                 let transitioning = service.core.is_transitioning();
                 if running && !transitioning {
@@ -1318,7 +1345,9 @@ impl ControlService {
         let service = self.clone();
         tokio::spawn(async move {
             loop {
-                service.refresh_lan().await;
+                if !service.is_shutting_down() {
+                    service.refresh_lan().await;
+                }
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
@@ -1345,37 +1374,83 @@ impl ControlService {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut was_running = false;
-            let mut due: Option<tokio::time::Instant> = None;
+            let mut delay_scheduler = scheduler::DelayTestScheduler::new();
             loop {
                 ticker.tick().await;
-                let running = service.core.is_running();
-                if running && !was_running {
-                    due = Some(tokio::time::Instant::now());
-                } else if !running {
-                    due = None;
-                }
-                was_running = running;
-                if !running {
+                if service.is_shutting_down() {
                     continue;
                 }
-                if service.receiver_count() > 0
-                    && due.is_some_and(|at| tokio::time::Instant::now() >= at)
-                {
+                let active = service.core.is_running() && service.core.owns_core_process();
+                let minutes = {
+                    let store = lock_store(&service.store);
+                    store.settings().refresh_minutes.max(1)
+                };
+                if delay_scheduler.due(active, minutes) {
                     if let Ok(guard) = service.node_test_lock.clone().try_lock_owned() {
                         let core = service.core.clone();
                         let runner = service.clone();
+                        let interval_secs = i64::from(minutes) * 60;
                         tokio::spawn(async move {
                             let _guard = guard;
-                            let _ = core.test_all().await;
+                            let _ = core.test_due_all(interval_secs).await;
                             let nodes = core.list_nodes().await;
                             runner.send(ServiceEvent::Nodes(nodes));
                         });
-                        let minutes = {
-                            let store = lock_store(&service.store);
-                            store.settings().refresh_minutes.max(1) as u64
-                        };
-                        due = Some(tokio::time::Instant::now() + Duration::from_secs(minutes * 60));
+                        delay_scheduler.mark_started(minutes);
+                    }
+                }
+            }
+        });
+
+        let service = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut subscription_scheduler = scheduler::SubscriptionRefreshScheduler::new();
+            loop {
+                ticker.tick().await;
+                if service.is_shutting_down() {
+                    continue;
+                }
+                let active = service.core.is_running() && service.core.owns_core_process();
+                if !active || !subscription_scheduler.due(&service.store) {
+                    continue;
+                }
+                match service.refresh_subscription_target(None).await {
+                    Ok(value) => {
+                        let restart_failed = value
+                            .get("restartFailed")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if restart_failed {
+                            let detail = value
+                                .get("warning")
+                                .and_then(Value::as_str)
+                                .unwrap_or("核心重启失败");
+                            eprintln!("[vpn-cc] 定时刷新失败：{detail}");
+                            if let Err(persist_error) = subscription_scheduler.failure(
+                                &service.store,
+                                scheduler::can_retry(&service.core),
+                            ) {
+                                eprintln!(
+                                    "[vpn-cc] 保存下次刷新时间失败：{persist_error}"
+                                );
+                            }
+                        } else {
+                            subscription_scheduler.success();
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("定时刷新失败：{}", error.message);
+                        eprintln!("[vpn-cc] {message}");
+                        service.announce("warning", &message);
+                        if let Err(persist_error) = subscription_scheduler
+                            .failure(&service.store, scheduler::can_retry(&service.core))
+                        {
+                            eprintln!(
+                                "[vpn-cc] 保存下次刷新时间失败：{persist_error}"
+                            );
+                        }
                     }
                 }
             }
@@ -1514,23 +1589,53 @@ impl ControlService {
     }
 
     pub async fn prepare_web_exit(self: &Arc<Self>) -> AppResult<Value> {
-        let _guard = self.action_lock.clone().lock_owned().await;
-        let _mihomo_row = self
-            .row_lock(DownloadTarget::Core(CoreKind::Mihomo))
-            .lock_owned()
-            .await;
-        let _xray_row = self
-            .row_lock(DownloadTarget::Core(CoreKind::Xray))
-            .lock_owned()
-            .await;
-        let _sing_box_row = self
-            .row_lock(DownloadTarget::Core(CoreKind::SingBox))
-            .lock_owned()
-            .await;
-        let _geo_row = self
-            .row_lock(DownloadTarget::Geo)
-            .lock_owned()
-            .await;
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let result = self.prepare_web_exit_inner().await;
+        if result.is_err() {
+            self.shutting_down.store(false, Ordering::SeqCst);
+        }
+        result
+    }
+
+    async fn prepare_web_exit_inner(self: &Arc<Self>) -> AppResult<Value> {
+        const EXIT_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+        const EXIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(20);
+        let _guard = tokio::time::timeout(
+            EXIT_LOCK_TIMEOUT,
+            self.action_lock.clone().lock_owned(),
+        )
+        .await
+        .map_err(|_| {
+            AppError::conflict("等待配置或订阅操作结束超时，无法退出 Web 服务；请稍后重试")
+        })?;
+        let mut row_guards = Vec::with_capacity(4);
+        for target in [
+            DownloadTarget::Core(CoreKind::Mihomo),
+            DownloadTarget::Core(CoreKind::Xray),
+            DownloadTarget::Core(CoreKind::SingBox),
+            DownloadTarget::Geo,
+        ] {
+            let guard = tokio::time::timeout(
+                EXIT_LOCK_TIMEOUT,
+                self.row_lock(target).lock_owned(),
+            )
+            .await
+            .map_err(|_| {
+                AppError::conflict(format!(
+                    "{} 操作仍在进行，无法退出 Web 服务；请稍后重试",
+                    target.label()
+                ))
+            })?;
+            row_guards.push(guard);
+        }
+        tokio::time::timeout(
+            EXIT_CANCEL_TIMEOUT,
+            self.cancel_and_wait_download_jobs(),
+        )
+        .await
+        .map_err(|_| {
+            AppError::conflict("取消下载任务超时，无法退出 Web 服务；请稍后重试")
+        })?;
         self.reload_store_if_changed();
         self.core.restore_tun_for_exit().await?;
         let core = self.stop_core().await?;
@@ -1544,7 +1649,8 @@ impl ControlService {
         if self.core.status().state != crate::core::CoreState::Stopped {
             return Err(AppError::internal("核心尚未停止，无法退出 Web 服务"));
         }
-        self.cancel_and_wait_download_jobs().await;
+        drop(row_guards);
+        drop(_guard);
         Ok(json!({
             "ok": true,
             "message": "隧道网络配置已还原，核心已停止",
@@ -1674,20 +1780,54 @@ impl ControlService {
         action: SubscriptionApply,
     ) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
+        let previous_config = {
+            let store = lock_store(&self.store);
+            crate::store::subscription_config_fingerprint(store.settings())
+        };
         let proxy_port = if self.core.is_running() {
             Some(self.core.status().mixed_port)
         } else {
             None
         };
         let result = crate::subscription::fetch_subscription(&url, proxy_port).await?;
-        {
+        let applied = {
             let mut store = lock_store(&self.store);
             match replacing.as_deref() {
-                Some(old_url) => store.replace_subscription(old_url, &url, &result)?,
-                None => store.set_subscription(&url, &result)?,
+                Some(old_url) => {
+                    store.replace_subscription(old_url, &url, &result)?;
+                    true
+                }
+                None if matches!(action, SubscriptionApply::Refresh) => {
+                    store.refresh_subscription_if_current(&url, &result)?
+                }
+                None => {
+                    store.set_subscription(&url, &result)?;
+                    true
+                }
             }
+        };
+        if !applied {
+            let message = "当前订阅已变更，已取消本次刷新".to_string();
+            drop(_guard);
+            self.emit_state();
+            self.emit_nodes().await;
+            self.announce("warning", &message);
+            return Ok(json!({
+                "ok": true,
+                "url": url,
+                "cancelled": true,
+                "message": message,
+            }));
         }
-        let restart_error = self.core.restart().await.err();
+        let config_unchanged = {
+            let store = lock_store(&self.store);
+            previous_config == crate::store::subscription_config_fingerprint(store.settings())
+        };
+        let restart_error = if config_unchanged {
+            None
+        } else {
+            self.core.restart().await.err()
+        };
         let geo_missing = !geo::is_ready_for(&paths::runtime_dir(), self.core.core_kind());
         drop(_guard);
         if geo_missing {
@@ -1699,6 +1839,9 @@ impl ControlService {
             result.proxies.len(),
             result.skipped.len()
         );
+        if config_unchanged {
+            message.push_str("；配置未变化，无需重启核心");
+        }
         if geo_missing {
             message
                 .push_str("；Geo 数据不可用，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
@@ -1708,10 +1851,11 @@ impl ControlService {
             message.push_str(&format!("；{detail}"));
             detail
         });
+        let restart_failed = warning.is_some();
         self.emit_state();
         self.emit_nodes().await;
         self.announce(
-            if warning.is_some() {
+            if restart_failed {
                 "warning"
             } else {
                 "success"
@@ -1723,6 +1867,7 @@ impl ControlService {
             "url": url,
             "message": message,
             "warning": warning,
+            "restartFailed": restart_failed,
             "imported": result.proxies.len(),
             "skipped": result.skipped.len(),
             "sourceType": result.source_type,
@@ -1993,7 +2138,7 @@ impl ControlService {
         let stamp = crate::store::now_iso();
         {
             let mut store = lock_store(&self.store);
-            store.set_subscription_updated_at(&url, &stamp)?;
+            store.set_subscription_updated_at(&url, &stamp, result.traffic.as_ref())?;
         }
         drop(_guard);
         let entries = {
@@ -2174,7 +2319,12 @@ impl ControlService {
         }
         if let Some(minutes) = patch.refresh_minutes {
             if !crate::store::REFRESH_MINUTE_OPTIONS.contains(&minutes) {
-                return Err(AppError::conflict("刷新周期仅支持 15 / 30 / 60 分钟"));
+                return Err(AppError::conflict("延迟检测周期仅支持 15 / 30 / 60 分钟"));
+            }
+        }
+        if let Some(hours) = patch.subscription_refresh_hours {
+            if !crate::store::SUBSCRIPTION_REFRESH_HOUR_OPTIONS.contains(&hours) {
+                return Err(AppError::conflict("定时刷新仅支持 关闭 / 6 / 12 / 24 小时"));
             }
         }
         if let Some(minutes) = patch.xray_conn_minutes {
@@ -2235,6 +2385,12 @@ impl ControlService {
         }
         if let Some(minutes) = patch.refresh_minutes {
             let value = self.set_refresh_minutes(minutes)?;
+            if let Some(message) = value.get("message").and_then(Value::as_str) {
+                messages.push(message.to_string());
+            }
+        }
+        if let Some(hours) = patch.subscription_refresh_hours {
+            let value = self.set_subscription_refresh_hours(hours)?;
             if let Some(message) = value.get("message").and_then(Value::as_str) {
                 messages.push(message.to_string());
             }
@@ -2331,12 +2487,33 @@ impl ControlService {
             store.set_refresh_minutes(minutes)?;
         }
         let message = format!(
-            "测速刷新周期已设置为 {}",
+            "延迟检测周期已设置为 {}",
             crate::store::refresh_period_label(minutes)
         );
         self.emit_state();
         self.announce("success", &message);
         Ok(json!({ "ok": true, "refreshMinutes": minutes, "message": message }))
+    }
+
+    pub fn set_subscription_refresh_hours(&self, hours: u32) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        {
+            let mut store = lock_store(&self.store);
+            store.set_subscription_refresh_hours(hours)?;
+        }
+        let label = crate::store::subscription_refresh_hours_label(hours);
+        let message = if hours == 0 {
+            "定时刷新已关闭".to_string()
+        } else {
+            format!("定时刷新已设置为 {label}")
+        };
+        self.emit_state();
+        self.announce("success", &message);
+        Ok(json!({
+            "ok": true,
+            "subscriptionRefreshHours": hours,
+            "message": message,
+        }))
     }
 
     pub fn set_xray_conn_minutes(&self, minutes: u32) -> AppResult<Value> {
@@ -3278,20 +3455,24 @@ impl ControlService {
         if !outcome.installed.is_empty() {
             message.push_str("；启动核心后生效");
         }
-        let level = if outcome.installed.is_empty() {
-            "info"
-        } else if outcome.unchanged.is_empty() {
-            "success"
-        } else {
+        let level = if !outcome.warnings.is_empty()
+            || (!outcome.installed.is_empty() && !outcome.unchanged.is_empty())
+        {
             "warning"
+        } else if outcome.installed.is_empty() {
+            "info"
+        } else {
+            "success"
         };
         self.emit_state();
         self.announce(level, &message);
         Ok(json!({
             "ok": true,
             "message": message,
+            "level": level,
             "installed": outcome.installed,
             "unchanged": outcome.unchanged,
+            "warnings": outcome.warnings,
         }))
     }
 

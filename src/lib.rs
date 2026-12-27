@@ -14,6 +14,7 @@ pub mod paths;
 pub mod platform_info;
 pub mod redact;
 pub mod register;
+mod runtime_lock;
 pub mod service;
 pub mod storage;
 pub mod store;
