@@ -150,6 +150,30 @@ pub fn format_expire_detail(traffic: Option<&SubscriptionTraffic>) -> String {
     }
 }
 
+pub fn format_traffic_summary(traffic: Option<&SubscriptionTraffic>) -> String {
+    match traffic {
+        Some(traffic) => format!(
+            "剩余流量 {}，到期 {}",
+            format_remaining(Some(traffic)),
+            format_expire(Some(traffic))
+        ),
+        None => "未获取流量信息".to_string(),
+    }
+}
+
+pub fn refresh_traffic_note(
+    updated: Option<&SubscriptionTraffic>,
+    existing: Option<&SubscriptionTraffic>,
+) -> String {
+    if let Some(traffic) = updated {
+        format!("；{}", format_traffic_summary(Some(traffic)))
+    } else if existing.is_some() {
+        "；服务端未下发流量信息，已保留上次数据".to_string()
+    } else {
+        "；服务端未下发流量信息".to_string()
+    }
+}
+
 pub fn from_headers(
     headers: &reqwest::header::HeaderMap,
     fetched_at: String,

@@ -3366,6 +3366,7 @@ impl MihomoCore {
                 inner.last_error = error.message.clone();
             }
         }
+        self.clear_delay_test_schedule();
         if let Err(error) = release {
             self.add_log(&error.message, "error");
             self.emit_status();
@@ -3617,6 +3618,7 @@ impl MihomoCore {
                 inner.last_error = error.message.clone();
             }
         }
+        self.clear_delay_test_schedule();
         let release_error = match release {
             Ok(()) => None,
             Err(error) => {
@@ -3836,6 +3838,7 @@ impl MihomoCore {
                 inner.last_error = error.message.clone();
             }
         }
+        self.clear_delay_test_schedule();
         if let Err(error) = release {
             let message = match session_error {
                 Some(session_error) => format!("{}；{}", error.message, session_error.message),
@@ -4749,6 +4752,23 @@ impl MihomoCore {
         if let Err(error) = result {
             self.add_log(
                 &format!("保存节点延迟时间失败：{}", error.message),
+                "warn",
+            );
+        }
+    }
+
+    fn clear_delay_test_schedule(&self) {
+        let result = {
+            let store = lock_store(&self.store);
+            if store.delay_next_test_at().is_some() {
+                store.set_delay_next_test_at(None)
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(error) = result {
+            self.add_log(
+                &format!("清理下次延迟检测时间失败：{}", error.message),
                 "warn",
             );
         }

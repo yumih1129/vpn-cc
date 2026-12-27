@@ -67,7 +67,7 @@ pub fn subscription_refresh_hours_label(hours: u32) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriptionEntry {
     #[serde(default)]
@@ -77,14 +77,41 @@ pub struct SubscriptionEntry {
     pub updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic: Option<SubscriptionTraffic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxies: Vec<Proxy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedNode>,
 }
 
-fn current_subscription_updated_at(settings: &Settings) -> Option<&str> {
-    settings
+fn latest_subscription_updated_at(settings: &Settings) -> Option<&str> {
+    let mut latest: Option<(&str, i64)> = None;
+    for value in settings
         .subscriptions
         .iter()
-        .find(|entry| entry.url == settings.subscription_url)
-        .and_then(|entry| entry.updated_at.as_deref())
+        .filter_map(|entry| entry.updated_at.as_deref())
+    {
+        let timestamp = chrono::DateTime::parse_from_rfc3339(value.trim())
+            .map(|value| value.timestamp_millis())
+            .unwrap_or(i64::MIN);
+        if latest.is_none_or(|(_, best)| timestamp >= best) {
+            latest = Some((value, timestamp));
+        }
+    }
+    latest.map(|(value, _)| value)
+}
+
+fn subscription_schedule_changed(previous: &Settings, next: &Settings) -> bool {
+    if previous.subscription_refresh_hours != next.subscription_refresh_hours {
+        return true;
+    }
+    previous.subscriptions.len() != next.subscriptions.len()
+        || previous
+            .subscriptions
+            .iter()
+            .zip(&next.subscriptions)
+            .any(|(left, right)| {
+                left.url != right.url || left.updated_at != right.updated_at
+            })
 }
 
 fn new_unique_subscription_id(existing: &[SubscriptionEntry]) -> String {
@@ -383,6 +410,8 @@ impl Store {
                 url: raw_url,
                 updated_at,
                 traffic,
+                proxies,
+                skipped,
             } = entry;
             let url = raw_url.trim().to_string();
             if url.is_empty() || subscriptions.iter().any(|item| item.url == url) {
@@ -412,6 +441,8 @@ impl Store {
                 url,
                 updated_at,
                 traffic: normalized_traffic,
+                proxies,
+                skipped,
             });
         }
         let current_url = settings.subscription_url.trim().to_string();
@@ -444,11 +475,27 @@ impl Store {
                     url: settings.subscription_url.clone(),
                     updated_at: settings.updated_at.clone(),
                     traffic: None,
+                    proxies: Vec::new(),
+                    skipped: Vec::new(),
                 },
             );
             migrated = true;
         }
         settings.subscriptions = subscriptions;
+        let current_url = settings.subscription_url.clone();
+        let current_proxies = settings.proxies.clone();
+        let current_skipped = settings.skipped.clone();
+        if let Some(entry) = settings
+            .subscriptions
+            .iter_mut()
+            .find(|entry| entry.url == current_url)
+        {
+            if entry.proxies.is_empty() && !current_proxies.is_empty() {
+                entry.proxies = current_proxies;
+                entry.skipped = current_skipped;
+                migrated = true;
+            }
+        }
         if crate::install::is_prior_default_mirrors(&settings.mirrors) {
             settings.mirrors = crate::install::default_mirrors();
             migrated = true;
@@ -660,11 +707,8 @@ impl Store {
         }
         let previous = self.settings.clone();
         let was_loaded = self.loaded;
-        let schedule_changed = was_loaded
-            && (previous.subscription_refresh_hours != settings.subscription_refresh_hours
-                || previous.subscription_url != settings.subscription_url
-                || current_subscription_updated_at(&previous)
-                    != current_subscription_updated_at(&settings));
+        let schedule_changed =
+            was_loaded && subscription_schedule_changed(&previous, &settings);
         self.missing_reads
             .store(0, std::sync::atomic::Ordering::SeqCst);
         let future = future_warning.is_some();
@@ -815,11 +859,7 @@ impl Store {
 
     pub fn replace_settings(&mut self, settings: Settings) -> AppResult<()> {
         let previous = self.settings.clone();
-        let schedule_changed = previous.subscription_refresh_hours
-            != settings.subscription_refresh_hours
-            || previous.subscription_url != settings.subscription_url
-            || current_subscription_updated_at(&previous)
-                != current_subscription_updated_at(&settings);
+        let schedule_changed = subscription_schedule_changed(&previous, &settings);
         self.settings = settings;
         self.persist(previous.clone())?;
         if let Err(error) = self.reconcile_subscription_schedule(None, schedule_changed) {
@@ -835,7 +875,7 @@ impl Store {
 
     fn write_subscription_schedule(&self, stamp: Option<String>) -> AppResult<()> {
         let active = self.settings.subscription_refresh_hours > 0
-            && !self.settings.subscription_url.trim().is_empty();
+            && !self.settings.subscriptions.is_empty();
         let next = if active { stamp } else { None };
         crate::subscription::schedule::write_next_refresh_at(&self.file_path, next)
     }
@@ -851,13 +891,12 @@ impl Store {
         {
             return Ok(());
         }
-        let current_url = self.settings.subscription_url.trim();
-        let hours = if current_url.is_empty() {
+        let hours = if self.settings.subscriptions.is_empty() {
             0
         } else {
             self.settings.subscription_refresh_hours
         };
-        let updated_at = current_subscription_updated_at(&self.settings);
+        let updated_at = latest_subscription_updated_at(&self.settings);
         crate::subscription::schedule::reconcile(
             &self.file_path,
             hours,
@@ -869,11 +908,19 @@ impl Store {
 
     pub fn subscription_next_refresh_at(&self) -> Option<String> {
         if self.settings.subscription_refresh_hours == 0
-            || self.settings.subscription_url.trim().is_empty()
+            || self.settings.subscriptions.is_empty()
         {
             return None;
         }
         crate::subscription::schedule::read_next_refresh_at(&self.file_path)
+    }
+
+    pub fn delay_next_test_at(&self) -> Option<String> {
+        crate::delay_schedule::read_next_test_at(&self.file_path)
+    }
+
+    pub fn set_delay_next_test_at(&self, stamp: Option<String>) -> AppResult<()> {
+        crate::delay_schedule::write_next_test_at(&self.file_path, stamp)
     }
 
     pub fn needs_reload(&self) -> bool {
@@ -1156,6 +1203,8 @@ impl Store {
                     url: url.clone(),
                     updated_at: Some(stamp),
                     traffic: result.traffic.clone(),
+                    proxies: result.proxies.clone(),
+                    skipped: result.skipped.clone(),
                 };
                 if let Some(index) = old_index {
                     let index = index.min(candidate.subscriptions.len());
@@ -1175,6 +1224,8 @@ impl Store {
                 if let Some(traffic) = &result.traffic {
                     entry.traffic = Some(traffic.clone());
                 }
+                entry.proxies = result.proxies.clone();
+                entry.skipped = result.skipped.clone();
             } else {
                 let id = new_unique_subscription_id(&candidate.subscriptions);
                 candidate.subscriptions.push(SubscriptionEntry {
@@ -1182,6 +1233,8 @@ impl Store {
                     url: url.clone(),
                     updated_at: Some(stamp),
                     traffic: result.traffic.clone(),
+                    proxies: result.proxies.clone(),
+                    skipped: result.skipped.clone(),
                 });
             }
         } else if let Some(entry) = candidate
@@ -1196,6 +1249,8 @@ impl Store {
             if let Some(traffic) = &result.traffic {
                 entry.traffic = Some(traffic.clone());
             }
+            entry.proxies = result.proxies.clone();
+            entry.skipped = result.skipped.clone();
         } else {
             if candidate.subscriptions.len() >= MAX_SUBSCRIPTIONS {
                 return Err(AppError::conflict(format!(
@@ -1209,6 +1264,8 @@ impl Store {
                 url: url.clone(),
                 updated_at: Some(stamp),
                 traffic: result.traffic.clone(),
+                proxies: result.proxies.clone(),
+                skipped: result.skipped.clone(),
             });
         }
         candidate.proxies = result.proxies.clone();
@@ -1273,6 +1330,8 @@ impl Store {
             url,
             updated_at: None,
             traffic: None,
+            proxies: Vec::new(),
+            skipped: Vec::new(),
         };
         self.settings.subscriptions.push(entry.clone());
         self.persist(previous)?;
@@ -1319,20 +1378,22 @@ impl Store {
             entry.url = new_url.clone();
             entry.updated_at = None;
             entry.traffic = None;
+            entry.proxies.clear();
+            entry.skipped.clear();
             entry.id.clone()
         };
         if is_current {
             self.settings.subscription_url = new_url.clone();
             self.settings.updated_at = None;
-            self.persist_with_schedule(previous, None)?;
-        } else {
-            self.persist(previous)?;
         }
+        self.persist(previous)?;
         Ok(SubscriptionEntry {
             id,
             url: new_url,
             updated_at: None,
             traffic: None,
+            proxies: Vec::new(),
+            skipped: Vec::new(),
         })
     }
 
@@ -1351,6 +1412,8 @@ impl Store {
         if removed_current {
             self.settings.subscription_url.clear();
             self.settings.updated_at = None;
+        }
+        if self.settings.subscriptions.is_empty() {
             self.persist_with_schedule(previous, None)?;
         } else {
             self.persist(previous)?;
@@ -1362,7 +1425,7 @@ impl Store {
         &mut self,
         url: &str,
         stamp: &str,
-        traffic: Option<&SubscriptionTraffic>,
+        result: &SubResult,
     ) -> AppResult<()> {
         if !self
             .settings
@@ -1380,9 +1443,11 @@ impl Store {
             .find(|entry| entry.url == url)
         {
             entry.updated_at = Some(stamp.to_string());
-            if let Some(traffic) = traffic {
+            if let Some(traffic) = &result.traffic {
                 entry.traffic = Some(traffic.clone());
             }
+            entry.proxies = result.proxies.clone();
+            entry.skipped = result.skipped.clone();
         }
         let is_current = self.settings.subscription_url == url;
         if is_current {
@@ -1449,7 +1514,7 @@ impl Store {
         self.settings.profile_yaml = None;
         self.settings.rules_override = false;
         self.settings.rules = default_rules();
-        if was_current {
+        if self.settings.subscriptions.is_empty() {
             self.persist_with_schedule(previous, None)?;
         } else {
             self.persist(previous)?;
@@ -1594,8 +1659,18 @@ impl Store {
             ));
         }
         let previous = self.settings.clone();
+        let changed = self.settings.refresh_minutes != minutes;
+        let schedule_active = self.delay_next_test_at().is_some();
         self.settings.refresh_minutes = minutes;
-        self.persist(previous)
+        self.persist(previous.clone())?;
+        if changed && schedule_active {
+            let next = Some(crate::store::iso_after_secs(i64::from(minutes) * 60));
+            if let Err(error) = self.set_delay_next_test_at(next) {
+                self.rollback_settings(previous);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub fn set_subscription_refresh_hours(&mut self, hours: u32) -> AppResult<()> {

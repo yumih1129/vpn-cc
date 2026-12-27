@@ -141,6 +141,7 @@ export const api = {
     post('/subscription/edit', { target, url }),
   refreshSubscription: (target?: string) =>
     post('/subscription/refresh', target ? { target } : {}),
+  refreshAllSubscriptions: () => post('/subscription/refresh-all'),
   saveRules: (rules: string[]) => put('/rules', { rules }),
   resetRules: () => post('/rules/reset'),
   patchConfig: (patch: Record<string, unknown>) => put('/config', patch),

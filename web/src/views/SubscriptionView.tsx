@@ -75,6 +75,14 @@ function formatUpdatedAt(value?: string | null) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
+function formatDateTimeSeconds(value?: string | null) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
 function delayTestLabel(minutes: number) {
   return minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`
 }
@@ -263,11 +271,16 @@ export function SubscriptionView({
 
   const refreshSubscription = (target?: string) => {
     if (busy !== null) return
-    if (!target && !status.subscription.configured) {
-      toast.error('尚未配置当前订阅；请先添加并切换订阅')
+    void run('sub-refresh', () => api.refreshSubscription(target))
+  }
+
+  const refreshAllSubscriptions = () => {
+    if (busy !== null) return
+    if (subscriptions.length === 0) {
+      toast.error('订阅列表为空；请先添加订阅')
       return
     }
-    void run('sub-refresh', () => api.refreshSubscription(target))
+    void run('sub-refresh-all', () => api.refreshAllSubscriptions())
   }
 
   const addSubscription = () => {
@@ -423,7 +436,7 @@ export function SubscriptionView({
       }
       if (lower === 'r') {
         event.preventDefault()
-        refreshSubscription()
+        refreshAllSubscriptions()
         return
       }
       if (lower === 'x') {
@@ -460,6 +473,7 @@ export function SubscriptionView({
     rulesText,
     status.core.running,
     status.subscription.configured,
+    subscriptions.length,
     url,
   ])
 
@@ -514,11 +528,13 @@ export function SubscriptionView({
               </Button>
               <Button
                 variant="outline"
-                disabled={busy !== null || !status.subscription.configured}
-                onClick={() => refreshSubscription()}
+                disabled={busy !== null || subscriptions.length === 0}
+                onClick={refreshAllSubscriptions}
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                {busy === 'sub-refresh' ? '刷新中…' : '刷新'}
+                <RefreshCw
+                  className={cn('h-3.5 w-3.5', busy === 'sub-refresh-all' && 'animate-spin')}
+                />
+                {busy === 'sub-refresh-all' ? '刷新中…' : '全部刷新'}
               </Button>
             </div>
           </div>
@@ -821,6 +837,9 @@ export function SubscriptionView({
               />
             ))}
           </div>
+          <div className="mt-3 text-xs text-muted-foreground">
+            下次检测时间：{formatDateTimeSeconds(config.nextDelayTestAt)}
+          </div>
         </ItemContent>
       </Item>
 
@@ -854,6 +873,9 @@ export function SubscriptionView({
                 }}
               />
             ))}
+          </div>
+          <div className="mt-3 text-xs text-muted-foreground">
+            下次刷新时间：{formatDateTimeSeconds(config.subscriptionNextRefreshAt)}
           </div>
         </ItemContent>
       </Item>

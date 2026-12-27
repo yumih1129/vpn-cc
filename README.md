@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/illustrations/banner.svg" alt="VPN-CC 本地代理控制台" width="100%">
   <p>
-    <img alt="version" src="https://img.shields.io/badge/version-0.2.6-38bdf8?style=flat-square">
+    <img alt="version" src="https://img.shields.io/badge/version-0.2.8-38bdf8?style=flat-square">
     <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
     <img alt="rust" src="https://img.shields.io/badge/rust-1.88%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
@@ -76,24 +76,24 @@
 
 | 平台 | 下载文件 |
 | --- | --- |
-| macOS（Apple Silicon） | `vpn-cc-0.2.6-macos-arm64` |
+| macOS（Apple Silicon） | `vpn-cc-0.2.8-macos-arm64` |
 | macOS（图标版 `.app`） | `vpn-cc.app.zip` |
-| Linux x64 | `vpn-cc-0.2.6-linux-x64` |
-| Windows x64 | `vpn-cc-0.2.6-windows-x64.exe` |
+| Linux x64 | `vpn-cc-0.2.8-linux-x64` |
+| Windows x64 | `vpn-cc-0.2.8-windows-x64.exe` |
 
 版本号与 `Cargo.toml` 一致，文件命名格式为 `vpn-cc-<版本>-<平台>-<架构>`。
 
 macOS / Linux 赋予执行权限后运行；Windows 保持 `vpn-cc.exe` 原名直接运行。建议恢复默认名称 `vpn-cc`，与下文命令一致：
 
 ```bash
-chmod +x vpn-cc-0.2.6-macos-arm64
-mv vpn-cc-0.2.6-macos-arm64 vpn-cc
+chmod +x vpn-cc-0.2.8-macos-arm64
+mv vpn-cc-0.2.8-macos-arm64 vpn-cc
 ./vpn-cc
 ```
 
 - **macOS 图标版**：下载 `vpn-cc.app.zip`，解压后双击 `vpn-cc.app` 打开浏览器 Web 控制台，不在 Dock 显示图标。
 - **默认名称**：`vpn-cc` / `vpn-cc.exe` 可正常执行 `cli remove`。
-- **带后缀文件名**：功能不变，`--version` 仍显示 `vpn-cc 0.2.6`；仅 `--help` 的 `Usage:` 显示实际文件名，Windows `cli install` 按 exe 文件名注册命令。
+- **带后缀文件名**：功能不变，`--version` 仍显示 `vpn-cc 0.2.8`；仅 `--help` 的 `Usage:` 显示实际文件名，Windows `cli install` 按 exe 文件名注册命令。
 
 ### 三步上手
 
@@ -171,7 +171,7 @@ Web 页面包含五个视图：
 - **运行总览**：流量总量、活动连接、可用节点、速率、核心与订阅信息、运行日志（支持清理日志）；Geo 异常时右下角显示状态提示。
 - **代理节点**：搜索、协议 / 状态筛选、排序、测速与切换出口。
 - **连接监控**：活动连接、目标、进程、网络、代理链路、单连接流量与开始时间；Xray 显示近期访问记录。
-- **订阅管理**：订阅导入 / 刷新、订阅列表展示剩余流量与到期时间、代理模式切换、20 条分流规则编辑 / 重置、延迟检测周期（15 / 30 / 60 分钟）与定时刷新周期（关闭 / 6 / 12 / 24 小时）设置。
+- **订阅管理**：订阅导入 / 行刷新 / 全部刷新、订阅列表展示剩余流量与到期时间、代理模式切换、20 条分流规则编辑 / 重置、延迟检测周期（15 / 30 / 60 分钟）与定时刷新周期（关闭 / 6 / 12 / 24 小时）设置及下次检测时间 / 下次刷新时间展示。
 - **核心管理**：核心类型、版本、文件状态、端口与进程；系统平台；四个存储位置；CDN 模式与镜像；核心 / Geo 多选并发下载；局域共享与防火墙状态。
 
 ## TUI 终端界面
@@ -185,7 +185,7 @@ Web 页面包含五个视图：
 | `↑↓` 或 `j` `k` | 移动选择 |
 | `Enter` | 确认 / 编辑 / 切换 |
 | `Esc` | 取消 / 关闭编辑 |
-| `r` | 刷新（订阅管理视图重新拉取订阅；修饰键为全局刷新） |
+| `r` | 刷新（订阅管理视图刷新选中订阅，`R` 全部刷新；修饰键为全局刷新） |
 | `s` | 启动 / 停止核心 |
 | `T` | 切换明暗主题 |
 | `q` / `Ctrl+C` | 退出界面；TUI 托管时停止核心并还原系统代理，其他入口托管时仅退出 |
@@ -195,7 +195,7 @@ Web 页面包含五个视图：
 | 运行总览 | `r` 刷新、`s` 启停核心、`c` 清理运行日志 |
 | 代理节点 | `/` 搜索、`Enter` 切换出口、`t` 测速、`a` 全部测速、`p` 协议、`o` 排序、`f` 状态、`c` 清除筛选 |
 | 连接监控 | `r` 刷新、`s` 启停核心 |
-| 订阅管理 | `←→` / `Enter` 切换代理模式、延迟检测周期与定时刷新周期；`Enter` 编辑订阅地址或规则；`Ctrl+S` 保存规则；`r` 重新拉取订阅；`x` 重置默认规则；订阅列表宽窗口显示订阅地址 / 剩余流量 / 到期时间 / 更新时间四列，窄窗口保留订阅地址 / 更新时间两列 |
+| 订阅管理 | `←→` / `Enter` 切换代理模式、延迟检测周期与定时刷新周期；`Enter` 编辑订阅地址或规则；`Ctrl+S` 保存规则；`r` 刷新选中订阅、`R` 全部刷新；`x` 重置默认规则；订阅列表宽窗口显示订阅地址 / 剩余流量 / 到期时间 / 更新时间四列，窄窗口保留订阅地址 / 更新时间两列；延迟检测与定时刷新区块分别独立显示下次检测时间、下次刷新时间 |
 | 核心管理 | `←→` 切换核心类型；`Enter` 编辑目录 / 端口；`s` 启停核心；「存储位置」上下选择、`Enter` 编辑 / 保存、`Esc` 取消；「CDN 加速」`a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」`Enter` 下载未就绪项、`u` 检查版本并更新、`Esc` 取消选中项下载；「局域共享」`←→` / `Enter` 切换、`r` 刷新 |
 
 窗口最小 72×22，过小时提示放大；每个视图底部显示当前按键提示。
@@ -329,7 +329,7 @@ vpn-cc storage open                        # 打开可执行文件所在目录
 - 导入会校验协议字段、VMess / VLESS UUID、YAML `network` 白名单与 WireGuard 密钥 / 地址；非法节点记入 `skipped` 并跳过。保留名节点会分配无冲突运行时 tag。
 - 订阅直连固定已校验 DNS；域名订阅直连失败后不使用本地代理回退，避免 SSRF 与 DNS 重绑定；公网 IP 字面量订阅可在直连失败后使用本地代理回退。
 - 每条订阅记录唯一 ID（雪花算法）；刷新订阅或执行 `vpn-cc subscription info --refresh` 时解析 `Subscription-Userinfo` 响应头（兼容对象存储 meta 前缀、`totl` 错拼、无到期时间、`total=0` 不限量与毫秒/微秒时间戳），无响应头时保留上次成功数据。`subscription info` 返回订阅 ID、地址、当前状态、更新时间、流量获取时间、上/下行、已用、总量、剩余、使用比例、到期时间与剩余天数；`subscription list` 同步展示剩余流量与到期时间。
-- 订阅管理提供两个独立周期配置：「延迟检测」周期（15 / 30 / 60 分钟）仅检测最近成功更新时间已超过周期或尚未成功的节点，修改周期后从当前时间重新计算下一次检测，各节点最近成功检测时间（含节点配置指纹，节点配置变化自动失效）持久化到 `data/runtime/node-delay-state.json` 并在 Web / TUI / CLI 之间共享；「定时刷新」周期（关闭 / 6 / 12 / 24 小时，默认关闭）仅在核心运行且由当前 Web / TUI / CLI 入口托管核心时触发，按周期刷新当前订阅，同步节点、规则与流量信息，并在 Geo 数据未就绪时后台触发 Geo 下载；三端共用同一份配置数据，修改周期从当前时间重新计时，手动或自动刷新成功后顺延下一次触发时间；下次触发时间持久化到 `data/runtime/subscription-schedule.json`，缺失或设置文件中的定时刷新周期、当前订阅发生变化时按订阅更新时间补算，关闭定时刷新或清除当前订阅时清理；刷新失败且核心仍在运行并托管时按 30 秒 / 60 秒 / 2 分钟重试 3 次，核心重启失败导致核心停止时不写短重试计划，三端判定一致；拉取期间当前订阅被切换或删除时取消本次刷新且不覆盖新状态；Geo 下载失败作为警告不触发刷新重试；订阅配置未变化时不重启核心。
+- 订阅管理提供两个独立周期配置：「延迟检测」周期（15 / 30 / 60 分钟）仅检测最近成功更新时间已超过周期或尚未成功的节点，修改周期后从当前时间重新计算下一次检测，各节点最近成功检测时间（含节点配置指纹，节点配置变化自动失效）持久化到 `data/runtime/node-delay-state.json` 并在 Web / TUI / CLI 之间共享；「定时刷新」周期（关闭 / 6 / 12 / 24 小时，默认关闭）仅在核心运行且由当前 Web / TUI / CLI 入口托管核心时触发，按周期执行订阅列表全量刷新（当前订阅同步节点、规则与流量信息，其余订阅同步更新节点列表、跳过节点、流量与更新时间），并在 Geo 数据未就绪时后台触发 Geo 下载；三端共用同一份配置数据，修改周期从当前时间重新计时，定时刷新触发开始即写入「当前时间 + 周期」作为下一次触发时间，刷新失败保持该时间不变（不再写入 30 秒短重试计划），手动或自动刷新成功后按当前周期顺延；下次触发时间持久化到 `data/runtime/subscription-schedule.json`，缺失或设置文件中的定时刷新周期、订阅列表或订阅更新时间发生变化时按全部订阅最新更新时间补算，关闭定时刷新或订阅列表清空时清理；延迟检测的下次检测时间持久化到 `data/runtime/delay-test-schedule.json`，核心启动、周期变更与检测触发后更新，忙碌无法启动检测时同样推进下一次时间，核心停止时清理，Web 与 TUI 均展示「下次检测时间：yyyy-MM-dd HH:mm:ss」；TUI 每秒检测调度文件变化，仅在时间内容变化时触发重绘；全量刷新期间当前订阅被切换或删除时仅取消该订阅的配置应用、单个订阅被删除时跳过，不覆盖新状态；每条订阅刷新时同步更新其自身节点列表与跳过节点记录；Geo 下载失败作为警告不触发刷新重试；订阅配置未变化时不重启核心；订阅列表支持行刷新（当前订阅完整应用节点与规则，非当前订阅更新节点列表、跳过节点、流量与更新时间）与全部刷新（逐条刷新并汇总成功 / 失败），Web 与 TUI 均展示「下次刷新时间：yyyy-MM-dd HH:mm:ss」。
 
 ### 系统代理与备份
 
@@ -374,10 +374,10 @@ bash scripts/linux/package.sh      # Linux  → dist/vpn-cc
 - 产物写入 `dist/` 临时文件，完成权限 / 签名处理后原子替换；前端资源嵌入单一可执行文件。
 
 ```bash
-bash scripts/macos/package.sh vpn-cc-0.2.6-macos-arm64
-bash scripts/linux/package.sh vpn-cc-0.2.6-linux-x64
-.\scripts\windows\package.ps1 -Name vpn-cc-0.2.6-windows-x64
-scripts\windows\package.cmd vpn-cc-0.2.6-windows-x64
+bash scripts/macos/package.sh vpn-cc-0.2.8-macos-arm64
+bash scripts/linux/package.sh vpn-cc-0.2.8-linux-x64
+.\scripts\windows\package.ps1 -Name vpn-cc-0.2.8-windows-x64
+scripts\windows\package.cmd vpn-cc-0.2.8-windows-x64
 ```
 
 图标版打包保留裸单文件，并额外生成图标产物：
@@ -393,7 +393,7 @@ scripts\windows\package-icon.cmd        # Windows cmd 转发入口
 - macOS Helper 安装位置：`/Library/PrivilegedHelperTools/com.relayscope.vpn-cc.tun-helper` 与 `/Library/LaunchDaemons/com.relayscope.vpn-cc.tun-helper.plist`，通过 `/var/run/com.relayscope.vpn-cc.tun-helper.sock` 按需触发，空闲不保留进程。
 - Linux 图标包执行 `bash install.sh` 安装到当前用户目录（`~/.local/share/vpn-cc`、`~/.local/share/applications`、`~/.local/share/icons/hicolor`、`~/.local/bin/vpn-cc`）。
 
-上传 Release 时使用上述附件名，也可用 `gh release upload v0.2.6 dist/vpn-cc#vpn-cc-0.2.6-macos-arm64` 改名。GitHub Release 上传 `.app` 请使用 `vpn-cc.app.zip`。
+上传 Release 时使用上述附件名，也可用 `gh release upload v0.2.8 dist/vpn-cc#vpn-cc-0.2.8-macos-arm64` 改名。GitHub Release 上传 `.app` 请使用 `vpn-cc.app.zip`。
 
 开发 Web 界面：
 

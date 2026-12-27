@@ -8,20 +8,12 @@ use crate::error::{AppError, AppResult};
 use crate::store::{lock_store, Store};
 
 pub struct SubscriptionRefreshScheduler {
-    retry_step: u32,
-    expected_next: Option<String>,
     running: bool,
-    running_url: Option<String>,
 }
 
 impl Default for SubscriptionRefreshScheduler {
     fn default() -> Self {
-        Self {
-            retry_step: 0,
-            expected_next: None,
-            running: false,
-            running_url: None,
-        }
+        Self { running: false }
     }
 }
 
@@ -47,33 +39,34 @@ impl SubscriptionRefreshScheduler {
         if self.running {
             return false;
         }
-        let (hours, current_url, saved_next, current_updated_at) = {
+        let (hours, has_subscriptions, saved_next, latest_updated_at) = {
             let guard = lock_store(store);
             let settings = guard.settings();
-            let updated_at = settings
-                .subscriptions
-                .iter()
-                .find(|entry| entry.url == settings.subscription_url)
-                .and_then(|entry| entry.updated_at.clone());
             (
                 settings.subscription_refresh_hours,
-                settings.subscription_url.trim().to_string(),
+                !settings.subscriptions.is_empty(),
                 guard.subscription_next_refresh_at(),
-                updated_at,
+                settings
+                    .subscriptions
+                    .iter()
+                    .filter_map(|entry| entry.updated_at.clone())
+                    .max_by(|left, right| {
+                        let left = chrono::DateTime::parse_from_rfc3339(left.trim())
+                            .map(|value| value.timestamp_millis())
+                            .unwrap_or(i64::MIN);
+                        let right = chrono::DateTime::parse_from_rfc3339(right.trim())
+                            .map(|value| value.timestamp_millis())
+                            .unwrap_or(i64::MIN);
+                        left.cmp(&right)
+                    }),
             )
         };
-        if hours == 0 || current_url.is_empty() {
-            self.retry_step = 0;
-            self.expected_next = None;
-            self.running_url = None;
+        if hours == 0 || !has_subscriptions {
+            self.running = false;
             return false;
         }
-        if saved_next != self.expected_next {
-            self.retry_step = 0;
-            self.expected_next = saved_next.clone();
-        }
         let Some(deadline) = saved_next.as_deref().and_then(parse_deadline) else {
-            let fallback = current_updated_at
+            let fallback = latest_updated_at
                 .as_deref()
                 .and_then(parse_deadline)
                 .map(|updated| updated + chrono::Duration::hours(i64::from(hours)))
@@ -83,71 +76,36 @@ impl SubscriptionRefreshScheduler {
             let next = format_deadline(fallback);
             let stored = {
                 let mut guard = lock_store(store);
-                guard.set_subscription_next_refresh_at(Some(next.clone()))
+                guard.set_subscription_next_refresh_at(Some(next))
             };
-            if stored.is_ok() {
-                self.expected_next = Some(next);
+            if let Err(error) = stored {
+                eprintln!("[vpn-cc] 保存下次刷新时间失败：{}", error.message);
             }
             return false;
         };
         if Utc::now() < deadline {
             return false;
         }
+        let next = crate::store::iso_after_secs(i64::from(hours) * 3600);
+        let stored = {
+            let mut guard = lock_store(store);
+            guard.set_subscription_next_refresh_at(Some(next))
+        };
+        if let Err(error) = stored {
+            eprintln!("[vpn-cc] 保存下次刷新时间失败：{}", error.message);
+            self.running = false;
+            return false;
+        }
         self.running = true;
-        self.running_url = Some(current_url);
         true
     }
 
     pub fn success(&mut self) {
-        self.retry_step = 0;
-        self.expected_next = None;
         self.running = false;
-        self.running_url = None;
     }
 
-    pub fn failure(
-        &mut self,
-        store: &Arc<Mutex<Store>>,
-        core_running: bool,
-    ) -> Result<(), String> {
+    pub fn failure(&mut self) {
         self.running = false;
-        let failed_url = self.running_url.take();
-        if !core_running {
-            self.retry_step = 0;
-            self.expected_next = None;
-            return Ok(());
-        }
-        let (hours, current_url) = {
-            let guard = lock_store(store);
-            let settings = guard.settings();
-            (
-                settings.subscription_refresh_hours,
-                settings.subscription_url.trim().to_string(),
-            )
-        };
-        let same_subscription = failed_url
-            .as_deref()
-            .is_none_or(|url| url == current_url.as_str());
-        if hours == 0 || current_url.is_empty() || !same_subscription {
-            self.retry_step = 0;
-            self.expected_next = None;
-            return Ok(());
-        }
-        let next_stamp = if self.retry_step < 3 {
-            let delays = [30i64, 60, 120];
-            let delay = delays[self.retry_step as usize];
-            self.retry_step += 1;
-            crate::store::iso_after_secs(delay)
-        } else {
-            self.retry_step = 0;
-            crate::store::iso_after_secs(i64::from(hours) * 3600)
-        };
-        let mut guard = lock_store(store);
-        guard
-            .set_subscription_next_refresh_at(Some(next_stamp.clone()))
-            .map_err(|error| error.message)?;
-        self.expected_next = Some(next_stamp);
-        Ok(())
     }
 }
 
@@ -167,12 +125,27 @@ impl Default for DelayTestScheduler {
     }
 }
 
+pub fn write_delay_schedule(store: &Arc<Mutex<Store>>, next_at: Option<String>) {
+    let result = {
+        let guard = lock_store(store);
+        guard.set_delay_next_test_at(next_at)
+    };
+    if let Err(error) = result {
+        eprintln!("[vpn-cc] 保存下次延迟检测时间失败：{}", error.message);
+    }
+}
+
 impl DelayTestScheduler {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn due(&mut self, running: bool, minutes: u32) -> bool {
+    pub fn due(
+        &mut self,
+        store: &Arc<Mutex<Store>>,
+        running: bool,
+        minutes: u32,
+    ) -> bool {
         let minutes = minutes.max(1);
         let now = tokio::time::Instant::now();
         if running && !self.was_running {
@@ -181,16 +154,24 @@ impl DelayTestScheduler {
             self.due = None;
         } else if self.last_minutes.is_some_and(|last| last != minutes) {
             self.due = Some(now + Duration::from_secs(u64::from(minutes) * 60));
+            write_delay_schedule(
+                store,
+                Some(crate::store::iso_after_secs(i64::from(minutes) * 60)),
+            );
         }
         self.last_minutes = Some(minutes);
         self.was_running = running;
         running && self.due.is_some_and(|at| now >= at)
     }
 
-    pub fn mark_started(&mut self, minutes: u32) {
+    pub fn mark_started(&mut self, store: &Arc<Mutex<Store>>, minutes: u32) {
         let minutes = minutes.max(1);
         self.due = Some(
             tokio::time::Instant::now() + Duration::from_secs(u64::from(minutes) * 60),
+        );
+        write_delay_schedule(
+            store,
+            Some(crate::store::iso_after_secs(i64::from(minutes) * 60)),
         );
     }
 }
@@ -280,8 +261,65 @@ pub async fn refresh_current_subscription(
     Ok(())
 }
 
-pub fn can_retry(core: &MihomoCore) -> bool {
-    core.is_running() && core.owns_core_process()
+async fn refresh_subscription_metadata(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+    url: &str,
+) -> AppResult<()> {
+    let proxy_port = core.is_running().then(|| core.status().mixed_port);
+    let result = crate::subscription::fetch_subscription(url, proxy_port).await?;
+    let stamp = crate::store::now_iso();
+    let mut guard = lock_store(store);
+    if guard.needs_reload() {
+        guard.reload()?;
+    }
+    if !guard
+        .settings()
+        .subscriptions
+        .iter()
+        .any(|entry| entry.url == url)
+    {
+        return Ok(());
+    }
+    guard.set_subscription_updated_at(url, &stamp, &result)
+}
+
+pub async fn refresh_all_subscriptions(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+) -> AppResult<(usize, usize)> {
+    let (urls, current_url) = {
+        let guard = lock_store(store);
+        let settings = guard.settings();
+        (
+            settings
+                .subscriptions
+                .iter()
+                .map(|entry| entry.url.clone())
+                .collect::<Vec<_>>(),
+            settings.subscription_url.trim().to_string(),
+        )
+    };
+    if urls.is_empty() {
+        return Err(AppError::conflict("订阅列表为空；请先添加订阅"));
+    }
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for url in urls {
+        let result = if url == current_url {
+            refresh_current_subscription(core, store).await
+        } else {
+            refresh_subscription_metadata(core, store, &url).await
+        };
+        match result {
+            Ok(()) => succeeded += 1,
+            Err(error) => {
+                failed += 1;
+                eprintln!("[vpn-cc] 定时刷新订阅失败：{}", error.message);
+            }
+        }
+    }
+    Ok((succeeded, failed))
 }
 
 pub fn spawn_subscription_refresh(
@@ -290,16 +328,22 @@ pub fn spawn_subscription_refresh(
     scheduler: Arc<Mutex<SubscriptionRefreshScheduler>>,
 ) {
     tokio::spawn(async move {
-        let result = refresh_current_subscription(&core, &store).await;
-        let mut state = scheduler.lock().unwrap_or_else(|error| error.into_inner());
+        let result = refresh_all_subscriptions(&core, &store).await;
+        {
+            let mut state = scheduler.lock().unwrap_or_else(|error| error.into_inner());
+            state.success();
+        }
         match result {
-            Ok(()) => state.success(),
+            Ok((succeeded, failed)) => {
+                if failed > 0 {
+                    eprintln!(
+                        "[vpn-cc] 定时刷新完成：成功 {succeeded} 条，失败 {failed} 条"
+                    );
+                }
+            }
             Err(error) => {
                 let message = format!("定时刷新失败：{}", error.message);
                 eprintln!("[vpn-cc] {message}");
-                if let Err(persist_error) = state.failure(&store, can_retry(&core)) {
-                    eprintln!("[vpn-cc] 保存下次刷新时间失败：{persist_error}");
-                }
             }
         }
     });
@@ -311,9 +355,9 @@ mod tests {
     use crate::store::Store;
 
     #[test]
-    fn failure_skips_retry_schedule_when_core_stopped() {
+    fn due_advances_next_refresh_and_failure_keeps_it() {
         let dir = std::env::temp_dir().join(format!(
-            "vpn-cc-scheduler-retry-{}",
+            "vpn-cc-scheduler-trigger-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -329,32 +373,98 @@ mod tests {
         lock_store(&store)
             .set_subscription_refresh_hours(6)
             .expect("开启定时刷新");
-        let before = lock_store(&store).subscription_next_refresh_at();
+        let past = (chrono::Local::now() - chrono::Duration::seconds(5))
+            .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+            .to_string();
+        lock_store(&store)
+            .set_subscription_next_refresh_at(Some(past))
+            .expect("设置过期刷新时间");
         let mut scheduler = SubscriptionRefreshScheduler::new();
-        scheduler
-            .failure(&store, false)
-            .expect("核心停止不写重试计划");
-        assert_eq!(
-            lock_store(&store).subscription_next_refresh_at(),
-            before
-        );
-        scheduler.running_url = Some("https://example.com/old".to_string());
-        scheduler
-            .failure(&store, true)
-            .expect("订阅已切换不写重试计划");
-        assert_eq!(
-            lock_store(&store).subscription_next_refresh_at(),
-            before
-        );
-        scheduler
-            .failure(&store, true)
-            .expect("核心运行写入重试计划");
+        assert!(scheduler.due(&store), "到期后应触发刷新");
         let next = lock_store(&store)
             .subscription_next_refresh_at()
-            .expect("应写入重试时间");
+            .expect("触发时应写入新的刷新时间");
         let deadline = chrono::DateTime::parse_from_rfc3339(&next).expect("有效时间");
         let delay = deadline.with_timezone(&Utc) - Utc::now();
-        assert!((0..=35).contains(&delay.num_seconds()));
+        assert!(
+            delay.num_minutes() >= 359 && delay.num_minutes() <= 360,
+            "触发开始时应写入当前时间 + 6 小时，实际剩余 {delay}"
+        );
+        scheduler.failure();
+        assert_eq!(
+            lock_store(&store).subscription_next_refresh_at().as_deref(),
+            Some(next.as_str()),
+            "刷新失败后刷新时间应保持不变"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn due_tracks_full_subscription_list_and_clears_only_when_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-scheduler-list-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let store = Arc::new(Mutex::new(Store::in_directory(&dir).expect("加载设置")));
+        let first = crate::subscription::parse_subscription(
+            "trojan://pass@a.example.com:443#NodeA",
+        )
+        .expect("解析订阅A");
+        let second = crate::subscription::parse_subscription(
+            "trojan://pass@b.example.com:443#NodeB",
+        )
+        .expect("解析订阅B");
+        {
+            let mut guard = lock_store(&store);
+            guard
+                .set_subscription("https://example.com/a", &first)
+                .expect("保存订阅A");
+            guard
+                .add_subscription("https://example.com/b")
+                .expect("添加订阅B");
+            guard
+                .set_subscription_refresh_hours(6)
+                .expect("开启定时刷新");
+        }
+        let past = (chrono::Local::now() - chrono::Duration::seconds(5))
+            .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+            .to_string();
+        lock_store(&store)
+            .set_subscription_next_refresh_at(Some(past.clone()))
+            .expect("设置过期刷新时间");
+        let mut scheduler = SubscriptionRefreshScheduler::new();
+        assert!(scheduler.due(&store), "多订阅应正常触发");
+        scheduler.success();
+        {
+            let mut guard = lock_store(&store);
+            guard
+                .remove_subscription_entry("https://example.com/a")
+                .expect("删除当前订阅");
+            assert_eq!(
+                guard.settings().subscriptions.len(),
+                1,
+                "应保留剩余订阅"
+            );
+            assert!(guard.settings().subscription_url.is_empty());
+            assert!(guard.subscription_next_refresh_at().is_some());
+            guard
+                .set_subscription_next_refresh_at(Some(past))
+                .expect("再次设置过期刷新时间");
+        }
+        assert!(scheduler.due(&store), "列表非空即使无当前订阅也应触发");
+        scheduler.success();
+        {
+            let mut guard = lock_store(&store);
+            guard
+                .remove_subscription_entry("https://example.com/b")
+                .expect("删除最后一个订阅");
+            assert!(guard.settings().subscriptions.is_empty());
+            assert!(guard.subscription_next_refresh_at().is_none());
+        }
+        assert!(!scheduler.due(&store), "订阅列表为空时不应触发");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

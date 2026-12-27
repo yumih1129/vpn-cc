@@ -335,6 +335,7 @@ pub enum AppCommand {
     ImportSubscription(String),
     UseSubscription(String),
     RefreshSubscription(String),
+    RefreshAllSubscriptions,
     ReplaceSubscription {
         old: String,
         new: String,
@@ -1737,14 +1738,29 @@ impl App {
                     self.subscription_focus = self.subscription_focus.previous();
                 }
             }
-            KeyCode::Char('r') | KeyCode::Char('R') if !has_refresh_modifier(&key) => {
-                if current_url.trim().is_empty() {
+            KeyCode::Char('r') if !has_refresh_modifier(&key) => {
+                let target = selected_entry
+                    .as_ref()
+                    .map(|entry| entry.url.clone())
+                    .or_else(|| {
+                        (!current_url.trim().is_empty()).then_some(current_url.clone())
+                    });
+                if let Some(url) = target {
+                    return vec![AppCommand::RefreshSubscription(url)];
+                }
+                self.push_toast(
+                    ToastLevel::Error,
+                    "尚未配置订阅地址；请先按 a 添加订阅".to_string(),
+                );
+            }
+            KeyCode::Char('R') if !has_refresh_modifier(&key) => {
+                if entries.is_empty() {
                     self.push_toast(
                         ToastLevel::Error,
-                        "尚未配置订阅地址；请先按 a 添加订阅并切换".to_string(),
+                        "订阅列表为空；请先按 a 添加订阅".to_string(),
                     );
                 } else {
-                    return vec![AppCommand::RefreshSubscription(current_url)];
+                    return vec![AppCommand::RefreshAllSubscriptions];
                 }
             }
             KeyCode::Left => match self.subscription_focus {
@@ -2691,6 +2707,14 @@ impl App {
                     action_lock,
                 )));
             }
+            AppCommand::RefreshAllSubscriptions => {
+                self.push_toast(ToastLevel::Info, "正在刷新全部订阅…".to_string());
+                let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
+                return Ok(CommandOutcome::Background(
+                    background_refresh_all_subscriptions(core, store, action_lock),
+                ));
+            }
             AppCommand::ReplaceSubscription { old, new } => {
                 self.push_toast(ToastLevel::Info, "正在更新订阅…".to_string());
                 let store = self.store.clone();
@@ -3575,7 +3599,7 @@ fn background_use_subscription(
     })
 }
 
-pub(crate) fn background_refresh_subscription(
+fn background_refresh_subscription(
     core: Arc<MihomoCore>,
     store: Arc<Mutex<Store>>,
     url: String,
@@ -3591,6 +3615,74 @@ pub(crate) fn background_refresh_subscription(
             action_lock,
         )
         .await
+    })
+}
+
+pub(crate) fn background_refresh_all_subscriptions(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        let urls = {
+            let guard = lock_store(&store);
+            guard
+                .settings()
+                .subscriptions
+                .iter()
+                .map(|entry| entry.url.clone())
+                .collect::<Vec<_>>()
+        };
+        if urls.is_empty() {
+            return background_result(
+                ToastLevel::Error,
+                "订阅列表为空；请先添加订阅".to_string(),
+                false,
+            );
+        }
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut any_settings_saved = false;
+        for url in urls {
+            let result = apply_subscription(
+                core.clone(),
+                store.clone(),
+                url,
+                SubscriptionAction::Refresh,
+                None,
+                action_lock.clone(),
+            )
+            .await;
+            if result.settings_saved {
+                any_settings_saved = true;
+            }
+            if result.settings_saved
+                && result.level != ToastLevel::Error
+                && !result.subscription_refresh_failed
+            {
+                succeeded += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        let message = if failed == 0 {
+            format!("全部刷新完成：成功 {succeeded} 条")
+        } else if succeeded == 0 {
+            format!("全部刷新失败：{failed} 条均刷新失败")
+        } else {
+            format!("全部刷新完成：成功 {succeeded} 条，失败 {failed} 条")
+        };
+        let level = if failed == 0 {
+            ToastLevel::Success
+        } else if succeeded == 0 {
+            ToastLevel::Error
+        } else {
+            ToastLevel::Warning
+        };
+        let mut out = background_result_saved(level, message, any_settings_saved);
+        out.refresh = any_settings_saved;
+        out.subscription_refresh_failed = failed > 0 && succeeded == 0;
+        out
     })
 }
 
@@ -3762,7 +3854,7 @@ async fn apply_subscription(
             return failed;
         }
     };
-    let (config_unchanged, restart_error) = {
+    let (config_unchanged, restart_error, is_current, existing_traffic) = {
         let _guard = action_lock.lock().await;
         let previous_config = {
             let guard = lock_store(&store);
@@ -3770,23 +3862,49 @@ async fn apply_subscription(
         };
         let saved = {
             let mut guard = lock_store(&store);
-            match replacing.as_deref() {
+            let existing_traffic = guard
+                .settings()
+                .subscriptions
+                .iter()
+                .find(|entry| entry.url == url)
+                .and_then(|entry| entry.traffic.clone());
+            let outcome = match replacing.as_deref() {
                 Some(old) => guard
                     .replace_subscription(old, &url, &result)
-                    .map(|_| true)
-                    .map_err(|error| error.message),
-                None if action.is_refresh() => guard
-                    .refresh_subscription_if_current(&url, &result)
-                    .map_err(|error| error.message),
+                    .map(|_| (true, true)),
+                None if action.is_refresh() => {
+                    let is_current = guard.settings().subscription_url.trim() == url.trim();
+                    if is_current {
+                        guard
+                            .refresh_subscription_if_current(&url, &result)
+                            .map(|applied| (applied, true))
+                    } else if guard
+                        .settings()
+                        .subscriptions
+                        .iter()
+                        .any(|entry| entry.url == url)
+                    {
+                        let stamp = crate::store::now_iso();
+                        guard
+                            .set_subscription_updated_at(&url, &stamp, &result)
+                            .map(|_| (true, false))
+                    } else {
+                        Err(crate::error::AppError::conflict(format!(
+                            "未找到订阅：{url}"
+                        )))
+                    }
+                }
                 None => guard
                     .set_subscription(&url, &result)
-                    .map(|_| true)
-                    .map_err(|error| error.message),
-            }
+                    .map(|_| (true, true)),
+            };
+            outcome
+                .map(|(applied, is_current)| (applied, is_current, existing_traffic))
+                .map_err(|error| error.message)
         };
-        match saved {
-            Ok(true) => {}
-            Ok(false) => {
+        let (is_current, existing_traffic) = match saved {
+            Ok((true, is_current, existing_traffic)) => (is_current, existing_traffic),
+            Ok((false, _, _)) => {
                 return background_result(
                     ToastLevel::Info,
                     "当前订阅已变更，已取消本次刷新".to_string(),
@@ -3798,7 +3916,7 @@ async fn apply_subscription(
                 failed.subscription_refresh_failed = action.is_refresh();
                 return failed;
             }
-        }
+        };
         let config_unchanged = {
             let guard = lock_store(&store);
             previous_config == crate::store::subscription_config_fingerprint(guard.settings())
@@ -3808,7 +3926,12 @@ async fn apply_subscription(
         } else {
             core.restart().await.err()
         };
-        (config_unchanged, restart_error)
+        (
+            config_unchanged,
+            restart_error,
+            is_current,
+            existing_traffic,
+        )
     };
     let geo_missing =
         !crate::core::geo::is_ready_for(&crate::paths::runtime_dir(), core.core_kind());
@@ -3817,14 +3940,28 @@ async fn apply_subscription(
     } else {
         None
     };
-    let mut message = format!(
-        "{}：{} {} 个节点，跳过 {} 个",
-        action.title(),
-        action.verb(),
-        result.proxies.len(),
-        result.skipped.len()
-    );
-    if config_unchanged {
+    let mut message = if action.is_refresh() && !is_current {
+        format!(
+            "订阅已刷新：更新 {} 个节点，跳过 {} 个（未切换当前订阅）",
+            result.proxies.len(),
+            result.skipped.len()
+        )
+    } else {
+        format!(
+            "{}：{} {} 个节点，跳过 {} 个",
+            action.title(),
+            action.verb(),
+            result.proxies.len(),
+            result.skipped.len()
+        )
+    };
+    if action.is_refresh() {
+        message.push_str(&crate::subscription::userinfo::refresh_traffic_note(
+            result.traffic.as_ref(),
+            existing_traffic.as_ref(),
+        ));
+    }
+    if config_unchanged && (is_current || !action.is_refresh()) {
         message.push_str("；配置未变化，无需重启核心");
     }
     if geo_missing {

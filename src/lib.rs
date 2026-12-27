@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod console;
 pub mod core;
 pub mod daemon;
+pub mod delay_schedule;
 pub mod editor;
 pub mod error;
 pub mod helper;

@@ -472,3 +472,45 @@ fn refresh_if_current_retries_after_unrelated_external_change() {
     assert_eq!(store.settings().proxies[0].name, "NodeB");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn non_current_subscription_refresh_updates_its_nodes() {
+    let dir = temp_dir("subscription-entry-nodes");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    let first =
+        parse_subscription("trojan://pass@a.example.com:443#NodeA").expect("解析订阅A");
+    let second =
+        parse_subscription("trojan://pass@b.example.com:443#NodeB").expect("解析订阅B");
+    store
+        .set_subscription("https://example.com/a", &first)
+        .expect("保存订阅A");
+    store
+        .add_subscription("https://example.com/b")
+        .expect("添加订阅B");
+    store
+        .set_subscription_updated_at(
+            "https://example.com/b",
+            "2030-01-02T03:04:05.000+08:00",
+            &second,
+        )
+        .expect("刷新非当前订阅B");
+    let entry = store
+        .settings()
+        .subscriptions
+        .iter()
+        .find(|entry| entry.url == "https://example.com/b")
+        .expect("订阅B存在");
+    assert_eq!(entry.proxies.len(), 1);
+    assert_eq!(entry.proxies[0].name, "NodeB");
+    assert!(entry.skipped.is_empty());
+    assert_eq!(store.settings().proxies[0].name, "NodeA");
+    let reloaded = Store::in_directory(&dir).expect("重新加载设置");
+    let persisted = reloaded
+        .settings()
+        .subscriptions
+        .iter()
+        .find(|entry| entry.url == "https://example.com/b")
+        .expect("持久化订阅B存在");
+    assert_eq!(persisted.proxies[0].name, "NodeB");
+    let _ = fs::remove_dir_all(&dir);
+}

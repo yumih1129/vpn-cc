@@ -610,7 +610,7 @@ fn renders_normalized_action_hints() {
         (View::Connections, "r 刷新 s 启动/停止核心"),
         (
             View::Subscription,
-            "↑↓ 选择 Enter 切换/刷新 a 添加 e 编辑 d 删除 r 刷新订阅 x 重置默认规则",
+            "↑↓ 选择 Enter 切换/刷新 a 添加 e 编辑 d 删除 r 刷新选中 R 全部刷新 x 重置默认规则",
         ),
         (
             View::Core,
@@ -1880,6 +1880,8 @@ fn subscription_refresh_block_lists_three_options_without_description() {
         "○6小时",
         "○12小时",
         "○24小时",
+        "下次检测时间：",
+        "下次刷新时间：",
     ] {
         assert!(
             compact_text.contains(expected),
@@ -1969,16 +1971,26 @@ fn subscription_view_r_refreshes_saved_subscription_or_prompts_when_missing() {
     );
     assert!(app.toast.is_none(), "已配置订阅时不应再弹出未配置提示");
 
-    for code in [KeyCode::Char('r'), KeyCode::Char('R')] {
-        let commands = app.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT));
-        assert_eq!(
-            commands,
-            vec![AppCommand::RefreshSubscription(
-                "https://b.bbydy.org/sub?token=secret".to_string()
-            )],
-            "SHIFT 不改变订阅管理 r / R 语义：{commands:?}"
-        );
-    }
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::SHIFT));
+    assert_eq!(
+        commands,
+        vec![AppCommand::RefreshSubscription(
+            "https://b.bbydy.org/sub?token=secret".to_string()
+        )],
+        "SHIFT 不改变 r 刷新选中订阅语义：{commands:?}"
+    );
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+    assert_eq!(
+        commands,
+        vec![AppCommand::RefreshAllSubscriptions],
+        "R 应提交全部刷新命令：{commands:?}"
+    );
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![AppCommand::RefreshAllSubscriptions],
+        "无修饰键的 R 应提交全部刷新命令：{commands:?}"
+    );
 
     app.view = View::Overview;
     for code in [KeyCode::Char('r'), KeyCode::Char('R')] {

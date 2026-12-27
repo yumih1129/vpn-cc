@@ -23,14 +23,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let body_width = area.width.saturating_sub(3) as usize;
     let show_header = body_width >= 60;
     let want = 4u16 + u16::from(show_header) + row_count.max(1) as u16;
-    let avail = area.height.saturating_sub(4 + 3 + 3 + 3);
+    let compact = area.height < 22;
+    let delay_height = if compact { 3 } else { 5 };
+    let refresh_height = if compact { 3 } else { 5 };
+    let avail = area.height.saturating_sub(4 + 3 + delay_height + refresh_height);
     let subscription_height = want.min(avail).max(5);
     let chunks = Layout::vertical([
         Constraint::Length(subscription_height),
         Constraint::Length(4),
         Constraint::Min(3),
-        Constraint::Length(3),
-        Constraint::Length(3),
+        Constraint::Length(delay_height),
+        Constraint::Length(refresh_height),
     ])
     .split(area);
     subscription_block(frame, chunks[0], app);
@@ -50,6 +53,20 @@ fn format_updated_at(value: Option<&str>) -> String {
     } else {
         text
     }
+}
+
+fn format_next_refresh_at(value: Option<&str>) -> String {
+    let Some(raw) = value else {
+        return "—".to_string();
+    };
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map(|value| {
+            value
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| raw.to_string())
 }
 
 fn block_style(focused: bool, app: &App) -> Style {
@@ -504,11 +521,13 @@ fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
     if inner.height == 0 {
         return;
     }
-    let current = {
+    let (current, next_delay) = {
         let store = lock_store(&app.store);
-        store.settings().refresh_minutes
+        (
+            store.settings().refresh_minutes,
+            store.delay_next_test_at(),
+        )
     };
-    let row = Rect { height: 1, ..inner };
     let mut spans: Vec<Span> = vec![Span::raw(" ")];
     for (index, (value, label)) in [
         (15u32, "15 分钟"),
@@ -523,7 +542,18 @@ fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
         }
         spans.push(chip_span(theme, current == value, label));
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), row);
+    let lines = vec![
+        Line::from(spans),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                " 下次检测时间：{}",
+                format_next_refresh_at(next_delay.as_deref())
+            ),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn chip_span(
@@ -559,12 +589,14 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
     if inner.height == 0 {
         return;
     }
-    let current = {
+    let (current, next_refresh) = {
         let store = lock_store(&app.store);
-        store.settings().subscription_refresh_hours
+        (
+            store.settings().subscription_refresh_hours,
+            store.subscription_next_refresh_at(),
+        )
     };
     let compact = inner.width < 47;
-    let row = Rect { height: 1, ..inner };
     let mut spans: Vec<Span> = vec![Span::raw(" ")];
     for (index, (value, label)) in [
         (0u32, "关闭"),
@@ -598,5 +630,16 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
             spans.push(chip_span(theme, selected, label));
         }
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)), row);
+    let lines = vec![
+        Line::from(spans),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                " 下次刷新时间：{}",
+                format_next_refresh_at(next_refresh.as_deref())
+            ),
+            Style::default().fg(theme.muted),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
 }

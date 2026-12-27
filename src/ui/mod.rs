@@ -13,8 +13,8 @@ use tokio::sync::mpsc;
 
 use crate::app::{
     background_bootstrap, background_check_updates, background_detect_platform, background_geo,
-    background_probe_mirrors, background_probe_version, background_refresh_subscription, App,
-    BackgroundFuture, BackgroundResult, CommandOutcome, InstallProgress, InstallTarget,
+    background_probe_mirrors, background_probe_version, background_refresh_all_subscriptions,
+    App, BackgroundFuture, BackgroundResult, CommandOutcome, InstallProgress, InstallTarget,
     ToastLevel, View,
 };
 use crate::config::PublicNode;
@@ -641,6 +641,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     fast_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_view = app.view;
     let mut last_running = false;
+    let mut delay_schedule_initialized = false;
     let mut last_refresh_minutes: Option<u32> = None;
     let mut node_test_pending = false;
     let mut node_test_at: Option<tokio::time::Instant> = None;
@@ -650,6 +651,13 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let mut nodes_refresh_pending = false;
     let mut lan_pending = false;
     let mut external_logs_tick = 0u32;
+    let mut schedule_snapshot = {
+        let store = lock_store(&app.store);
+        (
+            store.subscription_next_refresh_at(),
+            store.delay_next_test_at(),
+        )
+    };
     let shutdown = crate::cli::shutdown_signal();
     tokio::pin!(shutdown);
     let outcome: AppResult<()> = async {
@@ -816,6 +824,12 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
             }
             let running = app.status.state == CoreState::Running;
             let owns_core = app.core.owns_core_process();
+            if running {
+                delay_schedule_initialized = true;
+            } else if !delay_schedule_initialized {
+                crate::service::scheduler::write_delay_schedule(&app.store, None);
+                delay_schedule_initialized = true;
+            }
             let refresh_minutes = app.refresh_minutes().max(1);
             let minutes_changed =
                 last_refresh_minutes.is_some_and(|last| last != refresh_minutes);
@@ -825,29 +839,47 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 node_test_at = None;
             } else if !running {
                 node_test_pending = false;
+                if last_running {
+                    crate::service::scheduler::write_delay_schedule(&app.store, None);
+                    schedule_snapshot.1 = None;
+                    dirty = true;
+                }
                 node_test_at = None;
             } else if minutes_changed {
                 node_test_at = Some(
                     tokio::time::Instant::now()
                         + Duration::from_secs(u64::from(refresh_minutes) * 60),
                 );
+                let next = crate::store::iso_after_secs(i64::from(refresh_minutes) * 60);
+                crate::service::scheduler::write_delay_schedule(
+                    &app.store,
+                    Some(next.clone()),
+                );
+                schedule_snapshot.1 = Some(next);
+                dirty = true;
             }
             last_running = running;
             if running && owns_core {
                 let due = node_test_pending
                     || node_test_at.is_some_and(|at| tokio::time::Instant::now() >= at);
-                if due
-                    && spawn_node_test(
-                        app.core.clone(),
-                        &sender,
-                        &node_test_busy,
-                        i64::from(refresh_minutes) * 60,
-                    )
-                {
+                if due {
                     node_test_pending = false;
                     node_test_at = Some(
                         tokio::time::Instant::now()
                             + Duration::from_secs(u64::from(refresh_minutes) * 60),
+                    );
+                    let next = crate::store::iso_after_secs(i64::from(refresh_minutes) * 60);
+                    crate::service::scheduler::write_delay_schedule(
+                        &app.store,
+                        Some(next.clone()),
+                    );
+                    schedule_snapshot.1 = Some(next);
+                    dirty = true;
+                    let _ = spawn_node_test(
+                        app.core.clone(),
+                        &sender,
+                        &node_test_busy,
+                        i64::from(refresh_minutes) * 60,
                     );
                 }
             } else if running && !owns_core {
@@ -862,19 +894,17 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                     state.due(&app.store)
                 };
                 if due {
-                    let url = {
+                    schedule_snapshot.0 = {
                         let store = lock_store(&app.store);
-                        store.settings().subscription_url.clone()
+                        store.subscription_next_refresh_at()
                     };
-                    let future = background_refresh_subscription(
+                    dirty = true;
+                    let future = background_refresh_all_subscriptions(
                         app.core.clone(),
                         app.store.clone(),
-                        url,
                         app.action_lock.clone(),
                     );
                     let scheduler = subscription_scheduler.clone();
-                    let store = app.store.clone();
-                    let core_state = app.core.clone();
                     let sender = sender.clone();
                     let generation = app.background_generation();
                     tokio::spawn(async move {
@@ -884,12 +914,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner());
                             if result.subscription_refresh_failed {
-                                if let Err(message) = state.failure(
-                                    &store,
-                                    crate::service::scheduler::can_retry(&core_state),
-                                ) {
-                                    eprintln!("[vpn-cc] 保存下次刷新时间失败：{message}");
-                                }
+                                state.failure();
                             } else {
                                 state.success();
                             }
@@ -1019,6 +1044,17 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                     }
                 }
                 _ = fast_ticker.tick() => {
+                    let next_schedule_snapshot = {
+                        let store = lock_store(&app.store);
+                        (
+                            store.subscription_next_refresh_at(),
+                            store.delay_next_test_at(),
+                        )
+                    };
+                    if next_schedule_snapshot != schedule_snapshot {
+                        schedule_snapshot = next_schedule_snapshot;
+                        dirty = true;
+                    }
                     let log_epoch = core.sync_log_epoch();
                     if log_epoch != app.log_epoch {
                         app.log_epoch = log_epoch;

@@ -827,6 +827,7 @@ fn subscription_entry_json(entry: &SubscriptionEntry, current_url: &str) -> Valu
         "updatedAt": entry.updated_at,
         "current": entry.url == current_url,
         "traffic": subscription_traffic_json(entry.traffic.as_ref()),
+        "nodeCount": entry.proxies.len(),
     })
 }
 
@@ -978,8 +979,8 @@ async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> A
                     let guard = lock_store(store);
                     guard.settings().refresh_minutes.max(1)
                 };
-                if delay_scheduler.due(active, minutes) {
-                    delay_scheduler.mark_started(minutes);
+                if delay_scheduler.due(store, active, minutes) {
+                    delay_scheduler.mark_started(store, minutes);
                     let core = core.clone();
                     let interval_secs = i64::from(minutes) * 60;
                     tokio::spawn(async move {
@@ -1165,8 +1166,8 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
                     let guard = lock_store(&store);
                     guard.settings().refresh_minutes.max(1)
                 };
-                if delay_scheduler.due(active, minutes) {
-                    delay_scheduler.mark_started(minutes);
+                if delay_scheduler.due(&store, active, minutes) {
+                    delay_scheduler.mark_started(&store, minutes);
                     let core = core.clone();
                     let interval_secs = i64::from(minutes) * 60;
                     tokio::spawn(async move {
@@ -2719,7 +2720,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 let stamp = crate::store::now_iso();
                 {
                     let mut guard = lock_store(&store);
-                    guard.set_subscription_updated_at(&url, &stamp, result.traffic.as_ref())?;
+                    guard.set_subscription_updated_at(&url, &stamp, &result)?;
                 }
                 if json {
                     print_json(&json!({
@@ -2794,7 +2795,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     let guard = lock_store(&store);
                     Some(guard.settings().proxies.len())
                 } else {
-                    None
+                    Some(entry.proxies.len())
                 };
                 if json {
                     print_json(&json!({

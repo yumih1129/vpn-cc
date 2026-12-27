@@ -97,6 +97,7 @@ export interface SubscriptionEntry {
   url: string
   updatedAt: string | null
   traffic?: SubscriptionTraffic | null
+  nodeCount?: number
 }
 
 export interface SubscriptionInfo {
@@ -168,6 +169,8 @@ export interface ConfigSnapshot {
   refreshMinuteOptions: number[]
   subscriptionRefreshHours: number
   subscriptionRefreshHourOptions: number[]
+  subscriptionNextRefreshAt: string | null
+  nextDelayTestAt: string | null
   xrayConnMinutes: number
   coreType: string
   coreTypeLabel: string

@@ -877,6 +877,12 @@ async fn api_subscription_refresh(
     )
 }
 
+async fn api_subscription_refresh_all(
+    State(state): State<WebState>,
+) -> Result<Json<Value>, ApiError> {
+    api_ok(state.service.refresh_all_subscriptions().await)
+}
+
 #[derive(Deserialize)]
 struct RulesPayload {
     rules: Vec<String>,
@@ -1160,6 +1166,7 @@ fn build_router(state: WebState) -> Router {
         .route("/subscription/remove", post(api_subscription_remove))
         .route("/subscription/edit", post(api_subscription_edit))
         .route("/subscription/refresh", post(api_subscription_refresh))
+        .route("/subscription/refresh-all", post(api_subscription_refresh_all))
         .route("/rules", put(api_rules_set))
         .route("/rules/reset", post(api_rules_reset))
         .route("/config", put(api_config_patch))

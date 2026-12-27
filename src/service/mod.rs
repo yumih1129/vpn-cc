@@ -126,6 +126,33 @@ impl From<crate::lan::LanSnapshot> for LanDto {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SubscriptionEntryDto {
+    pub id: String,
+    pub url: String,
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<crate::subscription::userinfo::SubscriptionTraffic>,
+    pub node_count: usize,
+}
+
+impl From<&SubscriptionEntry> for SubscriptionEntryDto {
+    fn from(entry: &SubscriptionEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            url: entry.url.clone(),
+            updated_at: entry.updated_at.clone(),
+            traffic: entry.traffic.clone(),
+            node_count: entry.proxies.len(),
+        }
+    }
+}
+
+fn subscription_entries_dto(entries: &[SubscriptionEntry]) -> Vec<SubscriptionEntryDto> {
+    entries.iter().map(SubscriptionEntryDto::from).collect()
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubscriptionDto {
     pub configured: bool,
     pub origin: Option<String>,
@@ -133,7 +160,7 @@ pub struct SubscriptionDto {
     pub nodes: usize,
     pub selected: Option<String>,
     pub skipped: Vec<SkippedNode>,
-    pub subscriptions: Vec<SubscriptionEntry>,
+    pub subscriptions: Vec<SubscriptionEntryDto>,
 }
 
 #[derive(Clone, Copy)]
@@ -160,7 +187,7 @@ impl SubscriptionApply {
 pub struct ConfigSnapshot {
     pub subscription_url: String,
     pub updated_at: Option<String>,
-    pub subscriptions: Vec<SubscriptionEntry>,
+    pub subscriptions: Vec<SubscriptionEntryDto>,
     pub mixed_port: u16,
     pub proxy_mode: String,
     pub proxy_mode_label: String,
@@ -170,6 +197,8 @@ pub struct ConfigSnapshot {
     pub refresh_minute_options: Vec<u32>,
     pub subscription_refresh_hours: u32,
     pub subscription_refresh_hour_options: Vec<u32>,
+    pub subscription_next_refresh_at: Option<String>,
+    pub next_delay_test_at: Option<String>,
     pub xray_conn_minutes: u32,
     pub core_type: String,
     pub core_type_label: String,
@@ -973,7 +1002,7 @@ impl ControlService {
         ConfigSnapshot {
             subscription_url: settings.subscription_url.clone(),
             updated_at: settings.updated_at.clone(),
-            subscriptions: settings.subscriptions.clone(),
+            subscriptions: subscription_entries_dto(&settings.subscriptions),
             mixed_port: core_status.mixed_port,
             proxy_mode: core_status.proxy_mode.as_str().to_string(),
             proxy_mode_label: core_status.proxy_mode.label().to_string(),
@@ -984,6 +1013,8 @@ impl ControlService {
             subscription_refresh_hours: settings.subscription_refresh_hours,
             subscription_refresh_hour_options: crate::store::SUBSCRIPTION_REFRESH_HOUR_OPTIONS
                 .to_vec(),
+            subscription_next_refresh_at: store.subscription_next_refresh_at(),
+            next_delay_test_at: store.delay_next_test_at(),
             xray_conn_minutes: settings.xray_conn_minutes,
             core_type: kind.label().to_string(),
             core_type_label: kind.display_name().to_string(),
@@ -1067,7 +1098,7 @@ impl ControlService {
                 selected: (!settings.selected_node.is_empty())
                     .then(|| settings.selected_node.clone()),
                 skipped: settings.skipped.clone(),
-                subscriptions: settings.subscriptions.clone(),
+                subscriptions: subscription_entries_dto(&settings.subscriptions),
             }
         };
         let daemon = daemon::live_info(&paths::daemon_path())
@@ -1375,17 +1406,26 @@ impl ControlService {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut delay_scheduler = scheduler::DelayTestScheduler::new();
+            let mut schedule_cleared = false;
             loop {
                 ticker.tick().await;
                 if service.is_shutting_down() {
                     continue;
+                }
+                if service.core.is_running() {
+                    schedule_cleared = false;
+                } else if !schedule_cleared {
+                    scheduler::write_delay_schedule(&service.store, None);
+                    schedule_cleared = true;
                 }
                 let active = service.core.is_running() && service.core.owns_core_process();
                 let minutes = {
                     let store = lock_store(&service.store);
                     store.settings().refresh_minutes.max(1)
                 };
-                if delay_scheduler.due(active, minutes) {
+                if delay_scheduler.due(&service.store, active, minutes) {
+                    delay_scheduler.mark_started(&service.store, minutes);
+                    service.emit_state();
                     if let Ok(guard) = service.node_test_lock.clone().try_lock_owned() {
                         let core = service.core.clone();
                         let runner = service.clone();
@@ -1396,7 +1436,6 @@ impl ControlService {
                             let nodes = core.list_nodes().await;
                             runner.send(ServiceEvent::Nodes(nodes));
                         });
-                        delay_scheduler.mark_started(minutes);
                     }
                 }
             }
@@ -1416,41 +1455,25 @@ impl ControlService {
                 if !active || !subscription_scheduler.due(&service.store) {
                     continue;
                 }
-                match service.refresh_subscription_target(None).await {
+                service.emit_state();
+                match service.refresh_all_subscriptions().await {
                     Ok(value) => {
-                        let restart_failed = value
-                            .get("restartFailed")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        if restart_failed {
-                            let detail = value
-                                .get("warning")
-                                .and_then(Value::as_str)
-                                .unwrap_or("核心重启失败");
-                            eprintln!("[vpn-cc] 定时刷新失败：{detail}");
-                            if let Err(persist_error) = subscription_scheduler.failure(
-                                &service.store,
-                                scheduler::can_retry(&service.core),
-                            ) {
-                                eprintln!(
-                                    "[vpn-cc] 保存下次刷新时间失败：{persist_error}"
-                                );
-                            }
-                        } else {
-                            subscription_scheduler.success();
+                        let failed = value
+                            .get("failed")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if failed > 0 {
+                            eprintln!(
+                                "[vpn-cc] 定时刷新完成：失败 {failed} 条订阅"
+                            );
                         }
+                        subscription_scheduler.success();
                     }
                     Err(error) => {
+                        subscription_scheduler.failure();
                         let message = format!("定时刷新失败：{}", error.message);
                         eprintln!("[vpn-cc] {message}");
                         service.announce("warning", &message);
-                        if let Err(persist_error) = subscription_scheduler
-                            .failure(&service.store, scheduler::can_retry(&service.core))
-                        {
-                            eprintln!(
-                                "[vpn-cc] 保存下次刷新时间失败：{persist_error}"
-                            );
-                        }
                     }
                 }
             }
@@ -1778,6 +1801,7 @@ impl ControlService {
         url: String,
         replacing: Option<String>,
         action: SubscriptionApply,
+        notify: bool,
     ) -> AppResult<Value> {
         let _guard = self.try_action_guard()?;
         let previous_config = {
@@ -1809,9 +1833,11 @@ impl ControlService {
         if !applied {
             let message = "当前订阅已变更，已取消本次刷新".to_string();
             drop(_guard);
-            self.emit_state();
-            self.emit_nodes().await;
-            self.announce("warning", &message);
+            if notify {
+                self.emit_state();
+                self.emit_nodes().await;
+                self.announce("warning", &message);
+            }
             return Ok(json!({
                 "ok": true,
                 "url": url,
@@ -1822,6 +1848,16 @@ impl ControlService {
         let config_unchanged = {
             let store = lock_store(&self.store);
             previous_config == crate::store::subscription_config_fingerprint(store.settings())
+        };
+        let (existing_traffic, next_refresh_at) = {
+            let store = lock_store(&self.store);
+            let existing_traffic = store
+                .settings()
+                .subscriptions
+                .iter()
+                .find(|entry| entry.url == url)
+                .and_then(|entry| entry.traffic.clone());
+            (existing_traffic, store.subscription_next_refresh_at())
         };
         let restart_error = if config_unchanged {
             None
@@ -1839,6 +1875,15 @@ impl ControlService {
             result.proxies.len(),
             result.skipped.len()
         );
+        let traffic_note = matches!(action, SubscriptionApply::Refresh).then(|| {
+            crate::subscription::userinfo::refresh_traffic_note(
+                result.traffic.as_ref(),
+                existing_traffic.as_ref(),
+            )
+        });
+        if let Some(note) = &traffic_note {
+            message.push_str(note);
+        }
         if config_unchanged {
             message.push_str("；配置未变化，无需重启核心");
         }
@@ -1852,16 +1897,18 @@ impl ControlService {
             detail
         });
         let restart_failed = warning.is_some();
-        self.emit_state();
-        self.emit_nodes().await;
-        self.announce(
-            if restart_failed {
-                "warning"
-            } else {
-                "success"
-            },
-            &message,
-        );
+        if notify {
+            self.emit_state();
+            self.emit_nodes().await;
+            self.announce(
+                if restart_failed {
+                    "warning"
+                } else {
+                    "success"
+                },
+                &message,
+            );
+        }
         Ok(json!({
             "ok": true,
             "url": url,
@@ -1871,6 +1918,10 @@ impl ControlService {
             "imported": result.proxies.len(),
             "skipped": result.skipped.len(),
             "sourceType": result.source_type,
+            "trafficUpdated": result.traffic.is_some(),
+            "traffic": result.traffic.as_ref(),
+            "trafficNote": traffic_note.as_deref(),
+            "nextRefreshAt": next_refresh_at.as_deref(),
         }))
     }
 
@@ -1879,8 +1930,13 @@ impl ControlService {
         if url.is_empty() {
             return Err(AppError::bad_request("订阅地址不能为空"));
         }
-        self.apply_subscription(url.to_string(), None, SubscriptionApply::Import)
-            .await
+        self.apply_subscription(
+            url.to_string(),
+            None,
+            SubscriptionApply::Import,
+            true,
+        )
+        .await
     }
 
     pub async fn add_subscription(self: &Arc<Self>, url: &str) -> AppResult<Value> {
@@ -1893,7 +1949,12 @@ impl ControlService {
         };
         if auto_apply {
             return match self
-                .apply_subscription(entry.url.clone(), None, SubscriptionApply::Switch)
+                .apply_subscription(
+                    entry.url.clone(),
+                    None,
+                    SubscriptionApply::Switch,
+                    true,
+                )
                 .await
             {
                 Ok(value) => Ok(value),
@@ -1905,7 +1966,7 @@ impl ControlService {
         }
         let entries = {
             let store = lock_store(&self.store);
-            store.settings().subscriptions.clone()
+            subscription_entries_dto(&store.settings().subscriptions)
         };
         let message = format!("已添加订阅：{}", entry.url);
         self.emit_state();
@@ -1932,7 +1993,7 @@ impl ControlService {
                     ))
                 })?
         };
-        self.apply_subscription(url, None, SubscriptionApply::Switch)
+        self.apply_subscription(url, None, SubscriptionApply::Switch, true)
             .await
     }
 
@@ -1959,7 +2020,12 @@ impl ControlService {
         let new_url = url.trim().to_string();
         if is_current {
             return self
-                .apply_subscription(new_url, Some(old_url), SubscriptionApply::Edit)
+                .apply_subscription(
+                    new_url,
+                    Some(old_url),
+                    SubscriptionApply::Edit,
+                    true,
+                )
                 .await;
         }
         let entry = {
@@ -1968,7 +2034,7 @@ impl ControlService {
         };
         let entries = {
             let store = lock_store(&self.store);
-            store.settings().subscriptions.clone()
+            subscription_entries_dto(&store.settings().subscriptions)
         };
         let message = format!("已修改订阅地址：{}", entry.url);
         self.emit_state();
@@ -2010,7 +2076,7 @@ impl ControlService {
             };
             let entries = {
                 let store = lock_store(&self.store);
-                store.settings().subscriptions.clone()
+                subscription_entries_dto(&store.settings().subscriptions)
             };
             let message = format!("已删除订阅：{}", removed.url);
             self.emit_state();
@@ -2024,7 +2090,7 @@ impl ControlService {
         }
         if let Some(next) = remaining.first().cloned() {
             let result = self
-                .apply_subscription(next.clone(), None, SubscriptionApply::Switch)
+                .apply_subscription(next.clone(), None, SubscriptionApply::Switch, true)
                 .await?;
             let removed = {
                 let mut store = lock_store(&self.store);
@@ -2032,7 +2098,7 @@ impl ControlService {
             };
             let entries = {
                 let store = lock_store(&self.store);
-                store.settings().subscriptions.clone()
+                subscription_entries_dto(&store.settings().subscriptions)
             };
             let switch_message = result
                 .get("message")
@@ -2096,6 +2162,14 @@ impl ControlService {
         self: &Arc<Self>,
         target: Option<&str>,
     ) -> AppResult<Value> {
+        self.refresh_subscription_target_inner(target, true).await
+    }
+
+    async fn refresh_subscription_target_inner(
+        self: &Arc<Self>,
+        target: Option<&str>,
+        notify: bool,
+    ) -> AppResult<Value> {
         self.reload_store_if_changed();
         let (url, is_current) = match target.map(str::trim).filter(|value| !value.is_empty()) {
             Some(target) => {
@@ -2125,7 +2199,7 @@ impl ControlService {
         };
         if is_current {
             return self
-                .apply_subscription(url, None, SubscriptionApply::Refresh)
+                .apply_subscription(url, None, SubscriptionApply::Refresh, notify)
                 .await;
         }
         let _guard = self.try_action_guard()?;
@@ -2136,22 +2210,37 @@ impl ControlService {
         };
         let result = crate::subscription::fetch_subscription(&url, proxy_port).await?;
         let stamp = crate::store::now_iso();
-        {
+        let (existing_traffic, next_refresh_at) = {
             let mut store = lock_store(&self.store);
-            store.set_subscription_updated_at(&url, &stamp, result.traffic.as_ref())?;
-        }
+            let existing_traffic = store
+                .settings()
+                .subscriptions
+                .iter()
+                .find(|entry| entry.url == url)
+                .and_then(|entry| entry.traffic.clone());
+            store.set_subscription_updated_at(&url, &stamp, &result)?;
+            let next_refresh_at = store.subscription_next_refresh_at();
+            (existing_traffic, next_refresh_at)
+        };
         drop(_guard);
         let entries = {
             let store = lock_store(&self.store);
-            store.settings().subscriptions.clone()
+            subscription_entries_dto(&store.settings().subscriptions)
         };
-        let message = format!(
-            "订阅已刷新：更新 {} 个节点，跳过 {} 个（未切换当前订阅）",
-            result.proxies.len(),
-            result.skipped.len()
+        let traffic_note = crate::subscription::userinfo::refresh_traffic_note(
+            result.traffic.as_ref(),
+            existing_traffic.as_ref(),
         );
-        self.emit_state();
-        self.announce("success", &message);
+        let message = format!(
+            "订阅已刷新：更新 {} 个节点，跳过 {} 个（未切换当前订阅）{}",
+            result.proxies.len(),
+            result.skipped.len(),
+            traffic_note
+        );
+        if notify {
+            self.emit_state();
+            self.announce("success", &message);
+        }
         Ok(json!({
             "ok": true,
             "url": url,
@@ -2161,6 +2250,115 @@ impl ControlService {
             "skipped": result.skipped.len(),
             "sourceType": result.source_type,
             "subscriptions": entries,
+            "message": message,
+            "trafficUpdated": result.traffic.is_some(),
+            "traffic": result.traffic.as_ref(),
+            "trafficNote": traffic_note,
+            "nextRefreshAt": next_refresh_at.as_deref(),
+        }))
+    }
+
+    pub async fn refresh_all_subscriptions(self: &Arc<Self>) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let (urls, current_url) = {
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            (
+                settings
+                    .subscriptions
+                    .iter()
+                    .map(|entry| entry.url.clone())
+                    .collect::<Vec<_>>(),
+                settings.subscription_url.trim().to_string(),
+            )
+        };
+        if urls.is_empty() {
+            return Err(AppError::conflict("订阅列表为空；请先添加订阅"));
+        }
+        let mut succeeded = 0usize;
+        let mut results = Vec::new();
+        let mut failures = Vec::new();
+        let mut current_traffic_note: Option<String> = None;
+        for url in urls {
+            match self
+                .refresh_subscription_target_inner(Some(&url), false)
+                .await
+            {
+                Ok(value) => {
+                    let cancelled = value
+                        .get("cancelled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if cancelled {
+                        failures.push(json!({
+                            "url": url,
+                            "ok": false,
+                            "message": value.get("message").cloned().unwrap_or(Value::Null),
+                        }));
+                        continue;
+                    }
+                    let restart_failed = value
+                        .get("restartFailed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if restart_failed {
+                        failures.push(json!({
+                            "url": url,
+                            "ok": false,
+                            "saved": true,
+                            "message": value.get("warning").cloned().unwrap_or(Value::Null),
+                        }));
+                        continue;
+                    }
+                    if url == current_url {
+                        if let Some(note) = value.get("trafficNote").and_then(Value::as_str) {
+                            current_traffic_note = Some(note.to_string());
+                        }
+                    }
+                    succeeded += 1;
+                    results.push(value);
+                }
+                Err(error) => failures.push(json!({
+                    "url": url,
+                    "ok": false,
+                    "message": error.message,
+                })),
+            }
+        }
+        let failed = failures.len();
+        let mut message = if failed == 0 {
+            format!("全部刷新完成：成功 {succeeded} 条")
+        } else if succeeded == 0 {
+            format!("全部刷新失败：{failed} 条均刷新失败")
+        } else {
+            format!("全部刷新完成：成功 {succeeded} 条，失败 {failed} 条")
+        };
+        if let Some(note) = current_traffic_note {
+            message.push_str(&note);
+        }
+        self.emit_state();
+        self.emit_nodes().await;
+        self.announce(
+            if failed > 0 { "warning" } else { "success" },
+            &message,
+        );
+        let (subscriptions, next_refresh_at) = {
+            let store = lock_store(&self.store);
+            (
+                subscription_entries_dto(&store.settings().subscriptions),
+                store.subscription_next_refresh_at(),
+            )
+        };
+        Ok(json!({
+            "ok": true,
+            "refreshed": true,
+            "total": succeeded + failed,
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results,
+            "failures": failures,
+            "subscriptions": subscriptions,
+            "nextRefreshAt": next_refresh_at,
             "message": message,
         }))
     }
