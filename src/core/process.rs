@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
 
 use crate::core::{CoreKind, MihomoCore};
@@ -57,25 +57,52 @@ pub(super) fn spawn_core(
     Ok(child)
 }
 
-fn spawn_reader<R>(reader: R, core: Arc<MihomoCore>, warn: bool)
+fn spawn_reader<R>(mut reader: R, core: Arc<MihomoCore>, warn: bool)
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
+    let stream_level = if warn { "warn" } else { "info" };
     tokio::spawn(async move {
-        let mut reader = BufReader::new(reader);
-        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::new();
         loop {
-            buffer.clear();
-            match reader.read_until(b'\n', &mut buffer).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buffer);
-                    let text = line.trim();
-                    if !text.is_empty() {
-                        core.add_process_log(text, if warn { "warn" } else { "info" });
-                    }
+            let read = match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            pending.extend_from_slice(&chunk[..read]);
+            let mut lines: Vec<String> = Vec::new();
+            while let Some(position) = pending.iter().position(|byte| *byte == b'\n') {
+                let raw: Vec<u8> = pending.drain(..=position).collect();
+                let line_bytes = &raw[..raw.len().saturating_sub(1)];
+                let line_bytes = if line_bytes.last() == Some(&b'\r') {
+                    &line_bytes[..line_bytes.len() - 1]
+                } else {
+                    line_bytes
+                };
+                let line = String::from_utf8_lossy(line_bytes);
+                let text = line.trim();
+                if !text.is_empty() {
+                    lines.push(text.to_string());
                 }
-                Err(_) => break,
+            }
+            if !lines.is_empty() {
+                core.add_process_logs(&lines, stream_level);
+            }
+            if pending.len() > 64 * 1024 {
+                let line = String::from_utf8_lossy(&pending);
+                let text = line.trim().to_string();
+                pending.clear();
+                if !text.is_empty() {
+                    core.add_process_logs(&[text], stream_level);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            let text = line.trim();
+            if !text.is_empty() {
+                core.add_process_logs(&[text.to_string()], stream_level);
             }
         }
     });

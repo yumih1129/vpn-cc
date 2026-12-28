@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::mihomo::{restrict_dir, restrict_file};
 use crate::config::{
-    default_rules, normalize_dns_servers, normalize_rules_for_nodes, public_proxy, validate_port,
-    CaptureMode, DnsOptions, NodeTags, Proxy, ProxyMode, PublicNode, SkippedNode,
+    default_rules, normalize_dns_servers, normalize_rules_for_nodes, validate_port, CaptureMode,
+    DnsOptions, NodeTags, Proxy, ProxyMode, SkippedNode,
 };
 use crate::core::CoreKind;
 use crate::error::{AppError, AppResult};
@@ -31,10 +31,78 @@ pub fn next_refresh_at_for_hours(hours: u32) -> Option<String> {
     (hours > 0).then(|| iso_after_secs(i64::from(hours) * 3600))
 }
 
+fn canonical_json_string(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            let mut output = String::from("{");
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&serde_json::to_string(key).unwrap_or_default());
+                output.push(':');
+                output.push_str(&canonical_json_string(item));
+            }
+            output.push('}');
+            output
+        }
+        serde_json::Value::Array(items) => {
+            let mut output = String::from("[");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&canonical_json_string(item));
+            }
+            output.push(']');
+            output
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn normalized_yaml_fingerprint(profile_yaml: &str) -> String {
+    if let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(profile_yaml) {
+        if let Ok(json) = serde_json::to_value(&value) {
+            return canonical_json_string(&json);
+        }
+        if let Ok(normalized) = serde_yaml::to_string(&value) {
+            return normalized;
+        }
+    }
+    profile_yaml.to_string()
+}
+
+fn profile_runtime_fingerprint(settings: &Settings) -> serde_json::Value {
+    match settings.core_type {
+        CoreKind::Mihomo => serde_json::to_value(
+            settings
+                .profile_yaml
+                .as_deref()
+                .map(normalized_yaml_fingerprint),
+        )
+        .unwrap_or(serde_json::Value::Null),
+        CoreKind::Xray | CoreKind::SingBox => {
+            let mut groups: Vec<String> = settings
+                .profile_yaml
+                .as_deref()
+                .map(crate::config::profile::group_names)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            groups.sort();
+            serde_json::to_value((settings.profile_yaml.is_some(), groups))
+                .unwrap_or(serde_json::Value::Null)
+        }
+    }
+}
+
 pub fn subscription_config_fingerprint(settings: &Settings) -> serde_json::Value {
     serde_json::to_value((
         &settings.proxies,
-        &settings.profile_yaml,
+        profile_runtime_fingerprint(settings),
         &settings.rules,
         settings.rules_override,
         &settings.selected_node,
@@ -367,10 +435,6 @@ impl Store {
 
     pub fn take_warning(&mut self) -> Option<String> {
         self.warning.take()
-    }
-
-    pub fn in_directory(dir: &Path) -> AppResult<Self> {
-        Self::load(None, Some(dir))
     }
 
     fn normalize_settings(mut settings: Settings) -> (Settings, bool, Option<String>) {
@@ -857,18 +921,6 @@ impl Store {
         &self.settings
     }
 
-    pub fn replace_settings(&mut self, settings: Settings) -> AppResult<()> {
-        let previous = self.settings.clone();
-        let schedule_changed = subscription_schedule_changed(&previous, &settings);
-        self.settings = settings;
-        self.persist(previous.clone())?;
-        if let Err(error) = self.reconcile_subscription_schedule(None, schedule_changed) {
-            self.rollback_settings(previous);
-            return Err(error);
-        }
-        Ok(())
-    }
-
     pub fn file_path(&self) -> &Path {
         &self.file_path
     }
@@ -913,6 +965,14 @@ impl Store {
             return None;
         }
         crate::subscription::schedule::read_next_refresh_at(&self.file_path)
+    }
+
+    pub fn subscription_last_completed_at(&self) -> Option<String> {
+        crate::subscription::schedule::read_last_completed_at(&self.file_path)
+    }
+
+    pub fn set_subscription_last_completed_at(&mut self, stamp: Option<String>) -> AppResult<()> {
+        crate::subscription::schedule::write_last_completed_at(&self.file_path, stamp)
     }
 
     pub fn delay_next_test_at(&self) -> Option<String> {
@@ -1640,16 +1700,35 @@ impl Store {
         self.persist(previous)
     }
 
-    pub fn set_core_kind(&mut self, kind: CoreKind) -> AppResult<()> {
-        let previous = self.settings.clone();
-        let mut candidate = previous.clone();
-        candidate.core_type = kind;
-        if candidate.profile_yaml.is_none() {
-            candidate.rules = Self::validate_rules_for_settings(&candidate, &candidate.rules)
-                .map_err(|error| AppError::bad_request(format!("无法切换核心：{}", error.message)))?;
+    fn normalized_rules_for_core_kind(&self, kind: CoreKind) -> AppResult<Option<Vec<String>>> {
+        if self.settings.profile_yaml.is_some() {
+            return Ok(None);
         }
-        self.settings = candidate;
+        let mut candidate = self.settings.clone();
+        candidate.core_type = kind;
+        Self::validate_rules_for_settings(&candidate, &candidate.rules)
+            .map(Some)
+            .map_err(|error| AppError::bad_request(format!("无法切换核心：{}", error.message)))
+    }
+
+    pub fn validate_core_kind(&self, kind: CoreKind) -> AppResult<()> {
+        self.normalized_rules_for_core_kind(kind).map(|_| ())
+    }
+
+    pub fn set_core_kind(&mut self, kind: CoreKind) -> AppResult<()> {
+        let normalized = self.normalized_rules_for_core_kind(kind)?;
+        let previous = self.settings.clone();
+        if let Some(rules) = normalized {
+            self.settings.rules = rules;
+        }
+        self.settings.core_type = kind;
         self.persist(previous)
+    }
+
+    pub fn restore_settings_snapshot(&mut self, snapshot: Settings) -> AppResult<()> {
+        let current = self.settings.clone();
+        self.settings = snapshot;
+        self.persist(current)
     }
 
     pub fn set_refresh_minutes(&mut self, minutes: u32) -> AppResult<()> {
@@ -1748,14 +1827,6 @@ impl Store {
             skipped: self.settings.skipped.clone(),
             subscriptions: self.settings.subscriptions.clone(),
         }
-    }
-
-    pub fn public_nodes(&self) -> Vec<PublicNode> {
-        self.settings
-            .proxies
-            .iter()
-            .map(|proxy| public_proxy(proxy, &self.settings.selected_node))
-            .collect()
     }
 }
 
@@ -2654,6 +2725,18 @@ pub fn atomic_write_json_compact<T: Serialize>(file_path: &Path, value: &T) -> A
 mod tests {
     use super::*;
 
+    fn replace_settings_for_test(store: &mut Store, settings: Settings) -> AppResult<()> {
+        let previous = store.settings().clone();
+        let schedule_changed = subscription_schedule_changed(&previous, &settings);
+        store.settings = settings;
+        store.persist(previous.clone())?;
+        if let Err(error) = store.reconcile_subscription_schedule(None, schedule_changed) {
+            store.rollback_settings(previous);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn file_cas_rename_does_not_move_a_newer_file() {
@@ -2870,7 +2953,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vpn-cc-store-rules-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         let mut settings = store.settings().clone();
         settings.proxies.push(Proxy {
             name: "DIRECT".to_string(),
@@ -2879,7 +2962,7 @@ mod tests {
             port: 443,
             options: std::collections::BTreeMap::new(),
         });
-        store.replace_settings(settings).expect("保存节点");
+        replace_settings_for_test(&mut store, settings).expect("保存节点");
         let rules = store
             .set_rules(&["MATCH,DIRECT (2)".to_string()])
             .expect("保存运行时节点出口");
@@ -2894,7 +2977,7 @@ mod tests {
             std::env::temp_dir().join(format!("vpn-cc-store-rule-support-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         let mut settings = store.settings().clone();
         settings.core_type = CoreKind::SingBox;
         for (name, kind) in [("DIRECT", "unsupported"), ("REJECT", "http")] {
@@ -2906,7 +2989,7 @@ mod tests {
                 options: std::collections::BTreeMap::new(),
             });
         }
-        store.replace_settings(settings).expect("保存节点");
+        replace_settings_for_test(&mut store, settings).expect("保存节点");
         let before = store.settings().rules.clone();
         let error = store
             .set_rules(&["MATCH,DIRECT (2)".to_string()])
@@ -2926,7 +3009,7 @@ mod tests {
             std::env::temp_dir().join(format!("vpn-cc-store-core-rules-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         let mut settings = store.settings().clone();
         settings.core_type = CoreKind::Mihomo;
         settings.proxies.push(Proxy {
@@ -2936,7 +3019,7 @@ mod tests {
             port: 443,
             options: std::collections::BTreeMap::new(),
         });
-        store.replace_settings(settings).expect("保存节点");
+        replace_settings_for_test(&mut store, settings).expect("保存节点");
         store
             .set_rules(&["MATCH,DIRECT (2)".to_string()])
             .expect("Mihomo 保存节点规则");
@@ -2956,7 +3039,7 @@ mod tests {
             std::env::temp_dir().join(format!("vpn-cc-store-sub-rules-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         let mut settings = store.settings().clone();
         settings.subscription_url = "https://old.example/sub".to_string();
         settings.proxies.push(Proxy {
@@ -2966,7 +3049,7 @@ mod tests {
             port: 443,
             options: std::collections::BTreeMap::new(),
         });
-        store.replace_settings(settings).expect("保存原订阅");
+        replace_settings_for_test(&mut store, settings).expect("保存原订阅");
         store
             .set_rules(&["MATCH,DIRECT (2)".to_string()])
             .expect("保存节点规则");
@@ -2996,7 +3079,7 @@ mod tests {
             std::env::temp_dir().join(format!("vpn-cc-store-selection-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         store.set_selected_node("old").expect("保存原选择");
         store.set_selected_node("pending").expect("保存新选择");
         store.set_selected_node("concurrent").expect("保存并发选择");
@@ -3016,7 +3099,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vpn-cc-store-pending-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         let pending = DnsOptions {
             enabled: true,
             domestic: vec!["223.5.5.5".to_string()],
@@ -3038,7 +3121,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vpn-cc-store-reset-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         store
             .backup_protected
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3064,7 +3147,7 @@ mod tests {
             std::env::temp_dir().join(format!("vpn-cc-store-protected-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         store.save().expect("保存初始设置");
         let before = fs::read(store.file_path()).expect("读取设置");
         store
@@ -3080,29 +3163,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vpn-cc-store-missing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("创建临时目录");
-        let store = Store::in_directory(&dir).expect("加载设置");
+        let store = Store::load(None, Some(dir.as_path())).expect("加载设置");
         store.save().expect("保存初始设置");
         fs::remove_file(store.file_path()).expect("删除设置");
         assert!(!store.needs_reload());
         assert!(store.needs_reload());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn replace_settings_rolls_back_memory_when_save_is_rejected() {
-        let dir =
-            std::env::temp_dir().join(format!("vpn-cc-store-rollback-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("创建临时目录");
-        let mut store = Store::in_directory(&dir).expect("加载设置");
-        let previous_port = store.settings().mixed_port;
-        store
-            .future_version
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut next = store.settings().clone();
-        next.mixed_port = 12345;
-        assert!(store.replace_settings(next).is_err());
-        assert_eq!(store.settings().mixed_port, previous_port);
         let _ = fs::remove_dir_all(&dir);
     }
 }

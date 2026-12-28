@@ -594,25 +594,6 @@ pub fn storage_base_dir() -> PathBuf {
     exe_dir().unwrap_or_else(project_root)
 }
 
-pub fn storage_pointer_path() -> PathBuf {
-    storage_layout_config_path()
-}
-
-pub fn resolve_data_directory(
-    exe_dir: Option<&Path>,
-    _manifest: &Path,
-    explicit: Option<PathBuf>,
-    platform: PathBuf,
-) -> PathBuf {
-    if let Some(dir) = explicit {
-        return dir;
-    }
-    match exe_dir {
-        Some(dir) => dir.join(DEFAULT_DATA_SUBDIR),
-        None => platform,
-    }
-}
-
 pub fn data_directory() -> PathBuf {
     let config = read_storage_layout_config();
     if let Some(raw) = config.data_dir.as_deref() {
@@ -662,10 +643,6 @@ pub fn storage_info() -> StorageInfo {
 
 pub fn bin_dir() -> PathBuf {
     resolve_child_path(&layout_root(), &storage_config_value(StorageField::Bin))
-}
-
-pub fn default_core_dir() -> PathBuf {
-    core_dir()
 }
 
 pub fn resolve_core_dir(root: &Path, raw: Option<&str>) -> PathBuf {
@@ -908,16 +885,6 @@ fn home_directory() -> Option<PathBuf> {
     }
 }
 
-pub fn save_core_dir(raw: &str) -> AppResult<()> {
-    let value = normalize_storage_subdir(StorageField::Core, raw)?;
-    let mut config = read_storage_layout_config();
-    let stored = (value != DEFAULT_CORE_SUBDIR).then(|| value.clone());
-    config.set(StorageField::Core, stored);
-    save_storage_layout_config(&config)?;
-    set_core_dir_override(&value);
-    Ok(())
-}
-
 pub fn config_dir() -> PathBuf {
     resolve_child_path(&layout_root(), &storage_config_value(StorageField::Config))
 }
@@ -1014,6 +981,10 @@ pub fn reload_request_path() -> PathBuf {
     runtime_dir().join("reload.request")
 }
 
+pub fn core_switch_dir() -> PathBuf {
+    runtime_dir().join("core-switch")
+}
+
 pub fn tun_restore_request_path() -> PathBuf {
     runtime_dir().join("tun-restore.request")
 }
@@ -1089,7 +1060,7 @@ mod tests {
 
     #[test]
     fn rejects_core_dir_with_newline() {
-        assert!(save_core_dir("bad\npath").is_err());
+        assert!(normalize_storage_subdir(StorageField::Core, "bad\npath").is_err());
     }
 
     #[test]

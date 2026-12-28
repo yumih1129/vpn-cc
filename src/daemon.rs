@@ -19,6 +19,7 @@ pub const SERVE_SUBCOMMAND: &str = "__serve";
 pub const START_TIMEOUT: Duration = Duration::from_secs(40);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(20);
+pub const SWITCH_TIMEOUT: Duration = Duration::from_secs(90);
 pub const FORCE_WAIT: Duration = Duration::from_secs(3);
 pub const CONTROL_POLL: Duration = Duration::from_millis(200);
 const READY_POLL: Duration = Duration::from_millis(120);
@@ -43,6 +44,37 @@ pub struct ControlRequest {
     pub owner_process_start: Option<String>,
     #[serde(default)]
     pub token: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreSwitchRequest {
+    pub owner_pid: u32,
+    #[serde(default)]
+    pub owner_process_start: Option<String>,
+    pub token: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreSwitchResultFile {
+    pub token: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_kind: Option<String>,
+    #[serde(default)]
+    pub was_running: bool,
+    #[serde(default)]
+    pub switched: bool,
+    #[serde(default)]
+    pub started: bool,
+    #[serde(default)]
+    pub fallback_to_system_proxy: bool,
+    #[serde(default)]
+    pub message: String,
 }
 
 pub fn process_looks_like_vpn_cc(name: &str) -> bool {
@@ -516,10 +548,6 @@ pub fn clear_info(path: &Path, pid: u32) {
     let _ = crate::store::remove_file_if_matches(path, &content);
 }
 
-pub fn write_request(path: &Path, owner_pid: u32) -> AppResult<()> {
-    write_request_with_token(path, owner_pid).map(|_| ())
-}
-
 pub fn write_request_with_token(path: &Path, owner_pid: u32) -> AppResult<ControlRequest> {
     let request = new_control_request(owner_pid);
     crate::store::atomic_write_json(path, &request)?;
@@ -538,6 +566,132 @@ fn new_control_request(owner_pid: u32) -> ControlRequest {
         owner_process_start: process_start_key(owner_pid),
         token: format!("{}:{stamp}:{seq}", std::process::id()),
     }
+}
+
+fn next_switch_token() -> String {
+    static SWITCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SWITCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{stamp}-{seq}", std::process::id())
+}
+
+fn switch_request_path(token: &str) -> PathBuf {
+    paths::core_switch_dir().join(format!("{token}.request.json"))
+}
+
+fn switch_result_path(token: &str) -> PathBuf {
+    paths::core_switch_dir().join(format!("{token}.result.json"))
+}
+
+fn cleanup_stale_switch_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_switch_file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.ends_with(".request.json") || name.ends_with(".result.json")
+            });
+        if !is_switch_file {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3600));
+        if stale {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub fn write_switch_request(owner_pid: u32, kind: &str) -> AppResult<CoreSwitchRequest> {
+    let dir = paths::core_switch_dir();
+    std::fs::create_dir_all(&dir)?;
+    cleanup_stale_switch_files(&dir);
+    let request = CoreSwitchRequest {
+        owner_pid,
+        owner_process_start: process_start_key(owner_pid),
+        token: next_switch_token(),
+        kind: kind.to_string(),
+    };
+    crate::store::atomic_write_json(&switch_request_path(&request.token), &request)?;
+    Ok(request)
+}
+
+pub fn remove_switch_request(request: &CoreSwitchRequest) {
+    let path = switch_request_path(&request.token);
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        if serde_json::from_str::<CoreSwitchRequest>(&content)
+            .ok()
+            .as_ref()
+            == Some(request)
+        {
+            let _ = crate::store::remove_file_if_matches(&path, &content);
+        }
+    }
+}
+
+pub fn take_switch_request(owner_pid: u32) -> Option<CoreSwitchRequest> {
+    let dir = paths::core_switch_dir();
+    cleanup_stale_switch_files(&dir);
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".request.json"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(request) = serde_json::from_str::<CoreSwitchRequest>(&content) else {
+            continue;
+        };
+        if request.owner_pid != owner_pid || request.token.is_empty() {
+            continue;
+        }
+        let Some(expected) = normalized_start(request.owner_process_start.as_deref()) else {
+            continue;
+        };
+        if process_start_key(owner_pid).as_deref() != Some(expected) {
+            continue;
+        }
+        if crate::store::remove_file_if_matches(&path, &content) {
+            return Some(request);
+        }
+    }
+    None
+}
+
+pub fn write_switch_result(result: &CoreSwitchResultFile) -> AppResult<()> {
+    let dir = paths::core_switch_dir();
+    std::fs::create_dir_all(&dir)?;
+    crate::store::atomic_write_json(&switch_result_path(&result.token), result)
+}
+
+pub fn read_switch_result(token: &str) -> Option<CoreSwitchResultFile> {
+    let content = std::fs::read_to_string(switch_result_path(token)).ok()?;
+    let result: CoreSwitchResultFile = serde_json::from_str(&content).ok()?;
+    (result.token == token).then_some(result)
+}
+
+pub fn clear_switch_result(token: &str) {
+    let path = switch_result_path(token);
+    let _ = std::fs::remove_file(path);
 }
 
 pub(crate) fn write_request_if_absent(path: &Path, owner_pid: u32) -> AppResult<()> {
@@ -635,11 +789,6 @@ pub fn clear_request_if_matches(path: &Path, request: &ControlRequest) -> bool {
         return false;
     }
     crate::store::remove_file_if_matches(path, &content)
-}
-
-#[deprecated(note = "use clear_request_if_matches to avoid deleting a newer request")]
-pub fn clear_request(path: &Path) {
-    let _ = path;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1281,7 +1430,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         };
-        write_request(&path, pid).expect("写入请求");
+        write_request_with_token(&path, pid).expect("写入请求");
         assert!(
             take_request(&path, pid.wrapping_add(1)).is_none(),
             "PID 不匹配不应消费请求"
@@ -1292,13 +1441,13 @@ mod tests {
         assert!(!taken.token.is_empty());
         assert!(read_request(&path).is_none(), "消费后应删除请求文件");
         assert!(take_request(&path, pid).is_none());
-        write_request(&path, pid).expect("重新写入");
+        write_request_with_token(&path, pid).expect("重新写入");
         let written = read_request(&path).expect("读取请求");
         assert!(clear_request_if_matches(&path, &written));
         assert!(read_request(&path).is_none());
-        write_request(&path, pid).expect("再次写入");
+        write_request_with_token(&path, pid).expect("再次写入");
         let stale = read_request(&path).expect("读取旧请求");
-        write_request(&path, pid).expect("写入新请求");
+        write_request_with_token(&path, pid).expect("写入新请求");
         assert!(
             !clear_request_if_matches(&path, &stale),
             "旧 token 不应删除新请求"

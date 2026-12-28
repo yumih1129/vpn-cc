@@ -77,11 +77,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         })
         .collect();
 
+    let progress = app.core.delay_test_progress();
+    let title = if progress.testing {
+        format!(
+            " 节点列表 · 测速中 {}/{}（可用 {}） ",
+            progress.completed, progress.total, progress.alive
+        )
+    } else {
+        " 节点列表 ".to_string()
+    };
     let table = Table::new(rows, TABLE_WIDTHS)
         .header(table::header(&["节点", "协议", "服务器", "传输 / TLS", "延迟", "状态"]))
         .block(
             Block::bordered()
-                .title(" 节点列表 ")
+                .title(title)
                 .border_style(Style::default().fg(theme.border))
                 .style(Style::default().bg(theme.surface)),
         )

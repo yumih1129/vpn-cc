@@ -112,19 +112,6 @@ fn raw_node_names(mapping: &serde_yaml::Mapping) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn normalize_yaml(yaml: &str, node_names: &[String]) -> String {
-    let raw = raw_proxy_names(yaml);
-    if raw.len() != node_names.len() || raw == node_names {
-        return yaml.to_string();
-    }
-    let renames: std::collections::HashMap<String, String> = raw
-        .into_iter()
-        .zip(node_names.iter().cloned())
-        .filter(|(old, new)| old != new)
-        .collect();
-    normalize_yaml_with_map(yaml, &renames)
-}
-
 pub fn normalize_yaml_with_map(
     yaml: &str,
     renames: &std::collections::HashMap<String, String>,

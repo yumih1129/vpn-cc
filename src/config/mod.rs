@@ -127,13 +127,6 @@ impl CaptureMode {
             Self::Tun => "TUN 模式",
         }
     }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::SystemProxy => "仅对遵循系统代理设置的应用生效",
-            Self::Tun => "通过虚拟网卡按系统路由接管设备流量",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -396,17 +389,6 @@ pub(crate) fn validate_dns_options(dns: &DnsOptions) -> AppResult<()> {
     Ok(())
 }
 
-pub fn dns_has_multiple_upstreams(dns: &DnsOptions) -> bool {
-    let mut servers: Vec<&str> = Vec::new();
-    for server in dns.domestic.iter().chain(dns.foreign.iter()) {
-        let server = server.trim();
-        if !server.is_empty() && !servers.contains(&server) {
-            servers.push(server);
-        }
-    }
-    servers.len() > 1
-}
-
 pub(crate) fn alpn_values(value: &serde_json::Value) -> Option<Vec<String>> {
     match value {
         serde_json::Value::String(text) => Some(
@@ -666,10 +648,6 @@ pub fn is_geosite_rule(rule: &str) -> bool {
 
 pub fn is_geoip_rule(rule: &str) -> bool {
     contains_rule_kind(rule, "GEOIP") || contains_rule_kind(rule, "SRC-GEOIP")
-}
-
-pub fn is_geo_rule(rule: &str) -> bool {
-    is_geosite_rule(rule) || is_geoip_rule(rule)
 }
 
 fn contains_rule_kind(rule: &str, target: &str) -> bool {

@@ -248,28 +248,9 @@ impl GeoStatus {
             _ => false,
         }
     }
-
-    pub fn ready(&self) -> bool {
-        self.geosite && self.mmdb
-    }
-
-    pub fn missing(&self) -> Vec<&'static str> {
-        let mut missing = Vec::new();
-        if !self.geosite {
-            missing.push(GEOSITE_FILE);
-        }
-        if !self.mmdb {
-            missing.push(MMDB_FILE);
-        }
-        if !self.geoip {
-            missing.push(GEOIP_FILE);
-        }
-        missing
-    }
 }
 
 pub const FILES: [&str; 3] = [GEOSITE_FILE, MMDB_FILE, GEOIP_FILE];
-pub const DEFAULT_FILES: [&str; 3] = FILES;
 pub const MIHOMO_FILES: [&str; 2] = [GEOSITE_FILE, MMDB_FILE];
 pub const SINGBOX_FILES: [&str; 2] = [GEOSITE_FILE, GEOIP_FILE];
 pub const XRAY_FILES: [&str; 2] = [GEOSITE_FILE, GEOIP_FILE];
@@ -423,10 +404,6 @@ pub fn is_ready_for(runtime_dir: &Path, kind: CoreKind) -> bool {
         CoreKind::Mihomo => status.geosite && status.mmdb,
         CoreKind::Xray | CoreKind::SingBox => status.geosite && status.geoip,
     }
-}
-
-pub fn install_hint(runtime_dir: &Path) -> Option<String> {
-    install_hint_for(runtime_dir, CoreKind::Mihomo)
 }
 
 pub fn install_hint_for(runtime_dir: &Path, kind: CoreKind) -> Option<String> {
@@ -1358,11 +1335,6 @@ pub async fn install(
 
 pub fn xray_assets_dir(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(XRAY_ASSET_DIR)
-}
-
-pub fn xray_assets_ready(runtime_dir: &Path) -> bool {
-    let (geosite, geoip) = xray_source_ready(runtime_dir);
-    geosite && geoip
 }
 
 pub fn xray_source_ready(runtime_dir: &Path) -> (bool, bool) {

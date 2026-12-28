@@ -20,15 +20,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme;
     let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).split(area);
     let summary = [
-        widgets::info_grid::InfoCell::new("活动连接", app.conns.connections.len().to_string()),
+        widgets::info_grid::InfoCell::new("活动连接", app.conns.connections.len().to_string())
+            .value_color(theme.active_connections),
         widgets::info_grid::InfoCell::new(
             "累计下载",
             widgets::format_bytes(app.conns.download_total),
-        ),
+        )
+        .value_color(theme.accent),
         widgets::info_grid::InfoCell::new(
             "累计上传",
             widgets::format_bytes(app.conns.upload_total),
-        ),
+        )
+        .value_color(theme.upload),
     ];
     widgets::info_grid::row(frame, chunks[0], theme, &summary);
     let widths = column_widths(area.width);

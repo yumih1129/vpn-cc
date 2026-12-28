@@ -837,8 +837,17 @@ export function SubscriptionView({
               />
             ))}
           </div>
-          <div className="mt-3 text-xs text-muted-foreground">
-            下次检测时间：{formatDateTimeSeconds(config.nextDelayTestAt)}
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+            <span>下次检测时间：{formatDateTimeSeconds(config.nextDelayTestAt)}</span>
+            {config.delayTestProgress?.testing ? (
+              <span className="text-primary">
+                正在检测 {config.delayTestProgress.completed}/
+                {config.delayTestProgress.total}（可用 {config.delayTestProgress.alive}，失败{' '}
+                {config.delayTestProgress.failed}）
+              </span>
+            ) : config.delayTestProgress?.finishedAt ? (
+              <span>上次完成：{formatDateTimeSeconds(config.delayTestProgress.finishedAt)}</span>
+            ) : null}
           </div>
         </ItemContent>
       </Item>
@@ -874,8 +883,18 @@ export function SubscriptionView({
               />
             ))}
           </div>
-          <div className="mt-3 text-xs text-muted-foreground">
-            下次刷新时间：{formatDateTimeSeconds(config.subscriptionNextRefreshAt)}
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+            <span>下次刷新时间：{formatDateTimeSeconds(config.subscriptionNextRefreshAt)}</span>
+            {config.subscriptionRefreshProgress?.refreshing ? (
+              <span className="text-primary">
+                正在刷新 {config.subscriptionRefreshProgress.completed}/
+                {config.subscriptionRefreshProgress.total}（成功{' '}
+                {config.subscriptionRefreshProgress.succeeded}，失败{' '}
+                {config.subscriptionRefreshProgress.failed}）
+              </span>
+            ) : (
+              <span>上次完成：{formatDateTimeSeconds(config.subscriptionLastCompletedAt)}</span>
+            )}
           </div>
         </ItemContent>
       </Item>

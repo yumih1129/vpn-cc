@@ -905,10 +905,6 @@ fn should_force_kill(original: Option<&str>, current: Option<&str>) -> bool {
     matches!((original, current), (Some(original), Some(current)) if original == current)
 }
 
-pub fn terminate_process(pid: u32) {
-    terminate_process_if_matches(pid, None);
-}
-
 pub fn terminate_process_if_matches(pid: u32, expected_start: Option<&str>) -> bool {
     if pid == 0 {
         return false;
@@ -951,10 +947,6 @@ fn signal_group(pgid: u32, signal: i32) -> bool {
         return false;
     }
     unsafe { kill(-(pgid as i32), signal) == 0 }
-}
-
-pub fn terminate_process_tree(pid: u32) {
-    terminate_process_tree_if_matches(pid, None);
 }
 
 pub fn terminate_process_tree_if_matches(pid: u32, expected_start: Option<&str>) -> bool {

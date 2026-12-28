@@ -184,6 +184,66 @@ impl SubscriptionApply {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DelayTestProgressDto {
+    pub testing: bool,
+    pub trigger: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub total: u32,
+    pub completed: u32,
+    pub alive: u32,
+    pub failed: u32,
+    pub updated_at: Option<String>,
+}
+
+impl From<crate::delay_progress::DelayTestProgress> for DelayTestProgressDto {
+    fn from(value: crate::delay_progress::DelayTestProgress) -> Self {
+        Self {
+            testing: value.testing,
+            trigger: value.trigger,
+            started_at: value.started_at,
+            finished_at: value.finished_at,
+            total: value.total,
+            completed: value.completed,
+            alive: value.alive,
+            failed: value.failed,
+            updated_at: value.updated_at,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionRefreshProgressDto {
+    pub refreshing: bool,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub total: u32,
+    pub completed: u32,
+    pub succeeded: u32,
+    pub failed: u32,
+    pub updated_at: Option<String>,
+}
+
+impl From<crate::subscription_progress::SubscriptionRefreshProgress>
+    for SubscriptionRefreshProgressDto
+{
+    fn from(value: crate::subscription_progress::SubscriptionRefreshProgress) -> Self {
+        Self {
+            refreshing: value.refreshing,
+            started_at: value.started_at,
+            finished_at: value.finished_at,
+            total: value.total,
+            completed: value.completed,
+            succeeded: value.succeeded,
+            failed: value.failed,
+            updated_at: value.updated_at,
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConfigSnapshot {
     pub subscription_url: String,
     pub updated_at: Option<String>,
@@ -198,7 +258,10 @@ pub struct ConfigSnapshot {
     pub subscription_refresh_hours: u32,
     pub subscription_refresh_hour_options: Vec<u32>,
     pub subscription_next_refresh_at: Option<String>,
+    pub subscription_last_completed_at: Option<String>,
+    pub subscription_refresh_progress: SubscriptionRefreshProgressDto,
     pub next_delay_test_at: Option<String>,
+    pub delay_test_progress: DelayTestProgressDto,
     pub xray_conn_minutes: u32,
     pub core_type: String,
     pub core_type_label: String,
@@ -323,6 +386,7 @@ pub enum ServiceEvent {
     Config(Box<ConfigSnapshot>),
     Cores(Vec<CoreInfo>),
     Nodes(Vec<PublicNode>),
+    DelayProgress(DelayTestProgressDto),
     Connections(Connections),
     Logs(Vec<LogEntry>),
     Traffic(TrafficSnapshot),
@@ -369,6 +433,48 @@ pub(crate) async fn reload_and_restart(
         }
     }
     Err(last_conflict.unwrap_or_else(|| AppError::conflict("重载冲突，请稍后重试")))
+}
+
+pub(crate) async fn handle_switch_request(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+    request: &crate::daemon::CoreSwitchRequest,
+) -> AppResult<()> {
+    let outcome: AppResult<crate::core::CoreSwitchResult> = async {
+        lock_store(store).reload()?;
+        let kind = CoreKind::from_label(&request.kind)
+            .ok_or_else(|| AppError::conflict("核心类型仅支持：mihomo / xray / sing-box"))?;
+        core.switch_kind(kind).await
+    }
+    .await;
+    let result = match outcome {
+        Ok(outcome) => crate::daemon::CoreSwitchResultFile {
+            token: request.token.clone(),
+            ok: true,
+            kind: Some(outcome.kind.label().to_string()),
+            previous_kind: Some(outcome.previous_kind.label().to_string()),
+            was_running: outcome.was_running,
+            switched: outcome.switched,
+            started: outcome.started,
+            fallback_to_system_proxy: outcome.fallback_to_system_proxy,
+            message: String::new(),
+        },
+        Err(error) => {
+            eprintln!("[vpn-cc] 核心切换请求失败：{}", error.message);
+            crate::daemon::CoreSwitchResultFile {
+                token: request.token.clone(),
+                ok: false,
+                kind: None,
+                previous_kind: None,
+                was_running: false,
+                switched: false,
+                started: false,
+                fallback_to_system_proxy: false,
+                message: error.message,
+            }
+        }
+    };
+    crate::daemon::write_switch_result(&result)
 }
 
 pub(crate) fn terminate_download_tree_verified(pid: u32, expected_start: Option<&str>) {
@@ -594,6 +700,7 @@ pub struct ControlService {
     last_logs_sig: Mutex<String>,
     logs_state_lock: Mutex<()>,
     last_config_sig: Mutex<String>,
+    last_delay_progress_sig: Mutex<String>,
     node_test_lock: Arc<tokio::sync::Mutex<()>>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
     row_locks: [Arc<tokio::sync::Mutex<()>>; 4],
@@ -647,6 +754,7 @@ impl ControlService {
             last_logs_sig: Mutex::new(String::new()),
             logs_state_lock: Mutex::new(()),
             last_config_sig: Mutex::new(String::new()),
+            last_delay_progress_sig: Mutex::new(String::new()),
             node_test_lock: Arc::new(tokio::sync::Mutex::new(())),
             action_lock: Arc::new(tokio::sync::Mutex::new(())),
             row_locks: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
@@ -783,6 +891,10 @@ impl ControlService {
             .map_err(|_| AppError::conflict("已有配置或订阅操作正在进行中，请稍后重试"))
     }
 
+    fn action_busy(&self) -> bool {
+        self.action_lock.clone().try_lock_owned().is_err()
+    }
+
     fn row_lock(&self, target: DownloadTarget) -> Arc<tokio::sync::Mutex<()>> {
         let index = match target {
             DownloadTarget::Core(CoreKind::Mihomo) => 0,
@@ -896,7 +1008,7 @@ impl ControlService {
             .any(|state| state.job.status == "running" && state.job.target == target)
     }
 
-    fn ensure_core_config_change_allowed(&self) -> AppResult<install::CoreInstallLocks> {
+    fn ensure_no_core_install_job_allowed(&self) -> AppResult<()> {
         let local_installing = {
             let jobs = self
                 .jobs
@@ -909,6 +1021,11 @@ impl ControlService {
         if let Some(message) = core_config_change_blocked_message(local_installing, false) {
             return Err(AppError::conflict(message));
         }
+        Ok(())
+    }
+
+    fn ensure_core_config_change_allowed(&self) -> AppResult<install::CoreInstallLocks> {
+        self.ensure_no_core_install_job_allowed()?;
         install::acquire_all_core_install_locks().map_err(core_install_lock_error)
     }
 
@@ -1014,7 +1131,12 @@ impl ControlService {
             subscription_refresh_hour_options: crate::store::SUBSCRIPTION_REFRESH_HOUR_OPTIONS
                 .to_vec(),
             subscription_next_refresh_at: store.subscription_next_refresh_at(),
+            subscription_last_completed_at: store.subscription_last_completed_at(),
+            subscription_refresh_progress: SubscriptionRefreshProgressDto::from(
+                crate::subscription_progress::read(&paths::runtime_dir()),
+            ),
             next_delay_test_at: store.delay_next_test_at(),
+            delay_test_progress: DelayTestProgressDto::from(self.core.delay_test_progress()),
             xray_conn_minutes: settings.xray_conn_minutes,
             core_type: kind.label().to_string(),
             core_type_label: kind.display_name().to_string(),
@@ -1231,7 +1353,10 @@ impl ControlService {
                 let guard = lock_store(&service.store);
                 i64::from(guard.settings().refresh_minutes.max(1)) * 60
             };
-            let _ = service.core.test_due_all(interval_secs).await;
+            let _ = service
+                .core
+                .test_due_all_triggered(interval_secs, "page")
+                .await;
             let nodes = service.core.list_nodes().await;
             service.send(ServiceEvent::Nodes(nodes));
         });
@@ -1333,6 +1458,32 @@ impl ControlService {
                 }
 
                 {
+                    let progress_sig = service.core.delay_test_progress_signature();
+                    let changed = {
+                        let mut last = service
+                            .last_delay_progress_sig
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if *last != progress_sig {
+                            *last = progress_sig;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let progress = service.core.delay_test_progress();
+                        service.send(ServiceEvent::DelayProgress(DelayTestProgressDto::from(
+                            progress.clone(),
+                        )));
+                        if progress.testing && service.receiver_count() > 0 {
+                            let nodes = service.core.list_nodes().await;
+                            service.send(ServiceEvent::Nodes(nodes));
+                        }
+                    }
+                }
+
+                {
                     let _logs_guard = service
                         .logs_state_lock
                         .lock()
@@ -1416,6 +1567,7 @@ impl ControlService {
                     schedule_cleared = false;
                 } else if !schedule_cleared {
                     scheduler::write_delay_schedule(&service.store, None);
+                    let _ = crate::delay_progress::remove(&paths::runtime_dir());
                     schedule_cleared = true;
                 }
                 let active = service.core.is_running() && service.core.owns_core_process();
@@ -1424,15 +1576,17 @@ impl ControlService {
                     store.settings().refresh_minutes.max(1)
                 };
                 if delay_scheduler.due(&service.store, active, minutes) {
-                    delay_scheduler.mark_started(&service.store, minutes);
-                    service.emit_state();
                     if let Ok(guard) = service.node_test_lock.clone().try_lock_owned() {
+                        delay_scheduler.mark_started(&service.store, minutes);
+                        service.emit_state();
                         let core = service.core.clone();
                         let runner = service.clone();
                         let interval_secs = i64::from(minutes) * 60;
                         tokio::spawn(async move {
                             let _guard = guard;
-                            let _ = core.test_due_all(interval_secs).await;
+                            let _ = core
+                                .test_due_all_triggered(interval_secs, "schedule")
+                                .await;
                             let nodes = core.list_nodes().await;
                             runner.send(ServiceEvent::Nodes(nodes));
                         });
@@ -1452,9 +1606,15 @@ impl ControlService {
                     continue;
                 }
                 let active = service.core.is_running() && service.core.owns_core_process();
-                if !active || !subscription_scheduler.due(&service.store) {
+                if !subscription_scheduler.due(&service.store, active) {
                     continue;
                 }
+                if service.action_busy() || service.core.is_transitioning() {
+                    continue;
+                }
+                let Some(_lease) = subscription_scheduler.try_begin(&service.store) else {
+                    continue;
+                };
                 service.emit_state();
                 match service.refresh_all_subscriptions().await {
                     Ok(value) => {
@@ -1466,11 +1626,13 @@ impl ControlService {
                             eprintln!(
                                 "[vpn-cc] 定时刷新完成：失败 {failed} 条订阅"
                             );
+                            subscription_scheduler.failure(&service.store);
+                        } else {
+                            subscription_scheduler.success();
                         }
-                        subscription_scheduler.success();
                     }
                     Err(error) => {
-                        subscription_scheduler.failure();
+                        subscription_scheduler.failure(&service.store);
                         let message = format!("定时刷新失败：{}", error.message);
                         eprintln!("[vpn-cc] {message}");
                         service.announce("warning", &message);
@@ -1493,6 +1655,18 @@ impl ControlService {
         };
         self.announce("success", message);
         Ok(json!({ "ok": true, "message": message }))
+    }
+
+    pub async fn handle_control_switch_request(
+        &self,
+        request: &crate::daemon::CoreSwitchRequest,
+    ) -> AppResult<()> {
+        let _guard = self.action_lock.clone().lock_owned().await;
+        let result = handle_switch_request(&self.core, &self.store, request).await;
+        self.invalidate_core_identity();
+        self.emit_state();
+        self.emit_nodes().await;
+        result
     }
 
     fn spawn_geo_prepare(self: &Arc<Self>) {
@@ -1660,24 +1834,60 @@ impl ControlService {
             AppError::conflict("取消下载任务超时，无法退出 Web 服务；请稍后重试")
         })?;
         self.reload_store_if_changed();
-        self.core.restore_tun_for_exit().await?;
-        let core = self.stop_core().await?;
-        if core.get("ok").and_then(|item| item.as_bool()) != Some(true) {
-            let message = core
-                .get("message")
-                .and_then(|item| item.as_str())
-                .unwrap_or("核心停止未完成");
-            return Err(AppError::internal(message.to_string()));
+        let mut warnings = Vec::new();
+        let mut core_value = Value::Null;
+        match self.stop_core().await {
+            Ok(core) => {
+                if core.get("ok").and_then(|item| item.as_bool()) != Some(true) {
+                    let message = core
+                        .get("message")
+                        .and_then(|item| item.as_str())
+                        .unwrap_or("核心停止未完成")
+                        .to_string();
+                    let core_stopped = core
+                        .get("coreStopped")
+                        .and_then(|item| item.as_bool())
+                        .unwrap_or_else(|| !self.core.has_live_core_process());
+                    if !core_stopped {
+                        return Err(AppError::internal(message));
+                    }
+                    warnings.push(message);
+                }
+                core_value = core;
+            }
+            Err(error) => {
+                if self.core.status().state != crate::core::CoreState::Stopped
+                    || self.core.has_live_core_process()
+                {
+                    return Err(error);
+                }
+                warnings.push(error.message);
+            }
         }
-        if self.core.status().state != crate::core::CoreState::Stopped {
-            return Err(AppError::internal("核心尚未停止，无法退出 Web 服务"));
+        if self.core.status().state != crate::core::CoreState::Stopped
+            || self.core.has_live_core_process()
+        {
+            return Err(AppError::internal("核心进程尚未停止，无法退出 Web 服务"));
+        }
+        if let Err(error) = self.core.restore_tun_for_exit().await {
+            eprintln!(
+                "[vpn-cc] Web 退出前还原隧道网络配置未确认：{}",
+                error.message
+            );
+            warnings.push(format!("隧道网络配置还原未确认：{}", error.message));
         }
         drop(row_guards);
         drop(_guard);
+        let message = if warnings.is_empty() {
+            "隧道网络配置已还原，核心已停止".to_string()
+        } else {
+            format!("核心已停止，Web 服务将退出；{}", warnings.join("；"))
+        };
         Ok(json!({
             "ok": true,
-            "message": "隧道网络配置已还原，核心已停止",
-            "core": core,
+            "message": message,
+            "warning": (!warnings.is_empty()).then(|| warnings.join("；")),
+            "core": core_value,
         }))
     }
 
@@ -1694,9 +1904,12 @@ impl ControlService {
             if status.state != crate::core::CoreState::Stopped {
                 return Err(error);
             }
+            let core_stopped = !self.core.has_live_core_process();
             let proxy_restored =
                 !proxy_restore_failed(&status.last_error, status.system_proxy.enabled);
-            let message = if proxy_restored {
+            let message = if !core_stopped {
+                format!("核心停止失败：{}", error.message)
+            } else if proxy_restored {
                 format!("核心已停止，但停止过程失败：{}", error.message)
             } else {
                 let detail = if status.last_error.is_empty() {
@@ -1706,10 +1919,15 @@ impl ControlService {
                 };
                 format!("核心已停止，但系统代理还原失败：{detail}")
             };
-            self.announce("warning", &message);
+            if !core_stopped {
+                self.announce("error", &message);
+            } else {
+                self.announce("warning", &message);
+            }
             return Ok(json!({
                 "ok": false,
-                "state": "stopped",
+                "state": if core_stopped { "stopped" } else { "running" },
+                "coreStopped": core_stopped,
                 "proxyRestored": proxy_restored,
                 "warning": error.message,
                 "message": message,
@@ -1717,9 +1935,12 @@ impl ControlService {
             }));
         }
         let last_error = self.core.status().last_error;
+        let core_stopped = !self.core.has_live_core_process();
         let proxy_restored =
             !proxy_restore_failed(&last_error, self.core.status().system_proxy.enabled);
-        let message = if !proxy_restored {
+        let message = if !core_stopped {
+            "核心停止失败：核心进程仍在运行".to_string()
+        } else if !proxy_restored {
             let detail = if last_error.is_empty() {
                 "系统代理未能确认已还原，请手动检查系统代理设置".to_string()
             } else {
@@ -1738,11 +1959,19 @@ impl ControlService {
                 last_error
             }
         });
-        let level = if proxy_restored { "success" } else { "warning" };
+        let ok = core_stopped && proxy_restored;
+        let level = if !core_stopped {
+            "error"
+        } else if proxy_restored {
+            "success"
+        } else {
+            "warning"
+        };
         self.announce(level, &message);
         Ok(json!({
-            "ok": proxy_restored,
-            "state": "stopped",
+            "ok": ok,
+            "state": if core_stopped { "stopped" } else { "running" },
+            "coreStopped": core_stopped,
             "proxyRestored": proxy_restored,
             "warning": warning,
             "message": message,
@@ -1808,12 +2037,9 @@ impl ControlService {
             let store = lock_store(&self.store);
             crate::store::subscription_config_fingerprint(store.settings())
         };
-        let proxy_port = if self.core.is_running() {
-            Some(self.core.status().mixed_port)
-        } else {
-            None
-        };
-        let result = crate::subscription::fetch_subscription(&url, proxy_port).await?;
+        let policy =
+            crate::subscription::SubscriptionFetchPolicy::for_core(&self.core, &self.store);
+        let result = crate::subscription::fetch_subscription_with_policy(&url, &policy).await?;
         let applied = {
             let mut store = lock_store(&self.store);
             match replacing.as_deref() {
@@ -1898,6 +2124,9 @@ impl ControlService {
         });
         let restart_failed = warning.is_some();
         if notify {
+            if matches!(action, SubscriptionApply::Refresh) && !restart_failed {
+                scheduler::record_subscription_refresh_completed(&self.store);
+            }
             self.emit_state();
             self.emit_nodes().await;
             self.announce(
@@ -2154,10 +2383,6 @@ impl ControlService {
         }))
     }
 
-    pub async fn refresh_subscription(self: &Arc<Self>) -> AppResult<Value> {
-        self.refresh_subscription_target(None).await
-    }
-
     pub async fn refresh_subscription_target(
         self: &Arc<Self>,
         target: Option<&str>,
@@ -2203,12 +2428,9 @@ impl ControlService {
                 .await;
         }
         let _guard = self.try_action_guard()?;
-        let proxy_port = if self.core.is_running() {
-            Some(self.core.status().mixed_port)
-        } else {
-            None
-        };
-        let result = crate::subscription::fetch_subscription(&url, proxy_port).await?;
+        let policy =
+            crate::subscription::SubscriptionFetchPolicy::for_core(&self.core, &self.store);
+        let result = crate::subscription::fetch_subscription_with_policy(&url, &policy).await?;
         let stamp = crate::store::now_iso();
         let (existing_traffic, next_refresh_at) = {
             let mut store = lock_store(&self.store);
@@ -2238,6 +2460,7 @@ impl ControlService {
             traffic_note
         );
         if notify {
+            scheduler::record_subscription_refresh_completed(&self.store);
             self.emit_state();
             self.announce("success", &message);
         }
@@ -2279,6 +2502,10 @@ impl ControlService {
         let mut results = Vec::new();
         let mut failures = Vec::new();
         let mut current_traffic_note: Option<String> = None;
+        let mut progress = crate::subscription_progress::RefreshProgressTracker::start(
+            &paths::runtime_dir(),
+            urls.len(),
+        );
         for url in urls {
             match self
                 .refresh_subscription_target_inner(Some(&url), false)
@@ -2290,6 +2517,7 @@ impl ControlService {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     if cancelled {
+                        progress.record(false);
                         failures.push(json!({
                             "url": url,
                             "ok": false,
@@ -2302,11 +2530,16 @@ impl ControlService {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     if restart_failed {
+                        let warning = value.get("warning").cloned().unwrap_or(Value::Null);
+                        if let Some(message) = warning.as_str() {
+                            eprintln!("[vpn-cc] 定时刷新订阅后重启核心失败：{message}");
+                        }
+                        progress.record(false);
                         failures.push(json!({
                             "url": url,
                             "ok": false,
                             "saved": true,
-                            "message": value.get("warning").cloned().unwrap_or(Value::Null),
+                            "message": warning,
                         }));
                         continue;
                     }
@@ -2316,16 +2549,25 @@ impl ControlService {
                         }
                     }
                     succeeded += 1;
+                    progress.record(true);
                     results.push(value);
                 }
-                Err(error) => failures.push(json!({
-                    "url": url,
-                    "ok": false,
-                    "message": error.message,
-                })),
+                Err(error) => {
+                    progress.record(false);
+                    eprintln!("[vpn-cc] 定时刷新订阅失败：{}", error.message);
+                    failures.push(json!({
+                        "url": url,
+                        "ok": false,
+                        "message": error.message,
+                    }));
+                }
             }
         }
+        progress.finish();
         let failed = failures.len();
+        if failed == 0 {
+            scheduler::record_subscription_refresh_completed(&self.store);
+        }
         let mut message = if failed == 0 {
             format!("全部刷新完成：成功 {succeeded} 条")
         } else if succeeded == 0 {
@@ -2429,20 +2671,32 @@ impl ControlService {
         let kind = CoreKind::from_label(raw)
             .ok_or_else(|| AppError::conflict("核心类型仅支持：mihomo / xray / sing-box"))?;
         let _guard = self.try_action_guard()?;
-        if self.core.status().state != crate::core::CoreState::Stopped {
-            return Err(AppError::conflict("请先停止核心，再切换核心类型"));
-        }
-        let _install_lock = self.ensure_core_config_change_allowed()?;
-        {
-            let mut store = lock_store(&self.store);
-            store.set_core_kind(kind)?;
-        }
-        drop(_install_lock);
-        self.core.clear_delays();
+        self.ensure_no_core_install_job_allowed()?;
+        let outcome = self.core.switch_kind(kind).await;
         self.invalidate_core_identity();
+        self.emit_state();
+        self.emit_nodes().await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.announce("warning", &error.message);
+                return Err(error);
+            }
+        };
         let expected = self.core.core_file_target(kind);
         let file_status = asset::core_file(&expected);
-        let message = if file_status.is_ready() {
+        let message = if !outcome.switched {
+            format!("当前已是核心类型：{}", kind.label())
+        } else if outcome.started {
+            if outcome.fallback_to_system_proxy {
+                format!(
+                    "已切换核心类型并启动：{}（TUN 启动失败，已回退为系统代理）",
+                    kind.label()
+                )
+            } else {
+                format!("已切换核心类型并启动：{}", kind.label())
+            }
+        } else if file_status.is_ready() {
             format!("已切换核心类型：{}", kind.label())
         } else {
             format!(
@@ -2452,12 +2706,15 @@ impl ControlService {
                 expected.display()
             )
         };
-        self.emit_state();
-        self.emit_nodes().await;
         self.announce("success", &message);
         Ok(json!({
             "ok": true,
             "kind": kind.label(),
+            "previousKind": outcome.previous_kind.label(),
+            "wasRunning": outcome.was_running,
+            "switched": outcome.switched,
+            "started": outcome.started,
+            "fallbackToSystemProxy": outcome.fallback_to_system_proxy,
             "path": expected.display().to_string(),
             "fileStatus": file_status,
             "fileStatusLabel": file_status.label(),
@@ -2497,11 +2754,6 @@ impl ControlService {
             "fileStatusLabel": file_status.label(),
             "message": message,
         }))
-    }
-
-    pub fn set_core_dir(&self, raw: &str) -> AppResult<Value> {
-        let _guard = self.try_action_guard()?;
-        self.apply_core_dir(raw)
     }
 
     pub async fn patch_config(&self, patch: ConfigPatch) -> AppResult<Value> {

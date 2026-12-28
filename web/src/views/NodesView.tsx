@@ -157,6 +157,8 @@ export function NodesView({
   }, [activeIndex])
 
   const testingAll = busy === 'test-all'
+  const progress = data.config.delayTestProgress
+  const backgroundTesting = progress?.testing === true
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -217,13 +219,13 @@ export function NodesView({
         return
       }
       if (key === 't') {
-        if (activeNode && busy === null) {
+        if (activeNode && busy === null && !backgroundTesting) {
           void run(`test:${activeNode.name}`, () => api.testNode(activeNode.name))
         }
         return
       }
       if (key === 'a') {
-        if (data.nodes.length > 0 && busy === null) {
+        if (data.nodes.length > 0 && busy === null && !backgroundTesting) {
           void run('test-all', () => api.testAllNodes())
         }
         return
@@ -271,6 +273,7 @@ export function NodesView({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
     activeNode,
+    backgroundTesting,
     busy,
     coreActionDisabled,
     data.nodes.length,
@@ -374,11 +377,19 @@ export function NodesView({
                 <RotateCcw className="h-3.5 w-3.5" /> 重置
               </Button>
               <Button
-                disabled={busy !== null || data.nodes.length === 0}
+                disabled={busy !== null || data.nodes.length === 0 || backgroundTesting}
                 onClick={() => void run('test-all', () => api.testAllNodes())}
               >
-                <Zap className="h-3.5 w-3.5" />
-                {testingAll ? '并发测速中…' : '全部测速'}
+                {testingAll || backgroundTesting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Zap className="h-3.5 w-3.5" />
+                )}
+                {testingAll
+                  ? '并发测速中…'
+                  : backgroundTesting
+                    ? `测速中 ${progress?.completed ?? 0}/${progress?.total ?? 0}…`
+                    : '全部测速'}
               </Button>
             </div>
           </div>
@@ -486,7 +497,7 @@ export function NodesView({
                               variant="ghost"
                               size="icon"
                               className="hover:bg-primary hover:text-primary-foreground"
-                              disabled={busy !== null}
+                              disabled={busy !== null || backgroundTesting}
                               onClick={() => void run(`test:${node.name}`, () => api.testNode(node.name))}
                               aria-label={`测速 ${node.name}`}
                             >
@@ -527,7 +538,14 @@ export function NodesView({
             <span>
               显示 {filtered.length} / {data.nodes.length} 个节点
             </span>
-            {hasTestResult && <span>可用 {aliveCount} 个</span>}
+            {backgroundTesting ? (
+              <span>
+                延迟检测中 {progress?.completed ?? 0}/{progress?.total ?? 0} · 可用{' '}
+                {progress?.alive ?? 0} · 失败 {progress?.failed ?? 0}
+              </span>
+            ) : (
+              hasTestResult && <span>可用 {aliveCount} 个</span>
+            )}
           </div>
         </CardContent>
       </Card>

@@ -4,32 +4,40 @@ pub mod theme;
 pub mod views;
 pub mod widgets;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ratatui::crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::app::{
     background_bootstrap, background_check_updates, background_detect_platform, background_geo,
     background_probe_mirrors, background_probe_version, background_refresh_all_subscriptions,
     App, BackgroundFuture, BackgroundResult, CommandOutcome, InstallProgress, InstallTarget,
-    ToastLevel, View,
+    ToastLevel, View, MAX_LOG_LINES,
 };
 use crate::config::PublicNode;
-use crate::core::{geo, Connections, CoreEvent, CoreState, MihomoCore};
+use crate::core::{
+    geo, ConnectionSummary, Connections, CoreEvent, CoreState, LogEntry, MihomoCore,
+};
 use crate::error::{AppError, AppResult};
 use crate::paths;
 use crate::store::{lock_store, Store};
 
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(80);
+const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(200);
+const UI_EVENT_QUEUE_CAPACITY: usize = 1024;
 
 enum UiEvent {
     Key(KeyEvent),
     Resize,
     Core(CoreEvent),
+    Logs(Vec<LogEntry>),
     Conns(Connections),
+    ConnsSummary(ConnectionSummary),
     Nodes(Vec<PublicNode>),
     Lan(crate::lan::LanSnapshot),
     Background(u64, BackgroundResult),
@@ -135,7 +143,7 @@ async fn pump_install<R>(
     mut reader: R,
     target: InstallTarget,
     generation: u64,
-    sender: mpsc::UnboundedSender<UiEvent>,
+    sender: mpsc::Sender<UiEvent>,
     last_line: Arc<Mutex<String>>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
@@ -161,7 +169,8 @@ async fn pump_install<R>(
                 }
                 let progress = parse_progress(target, &text);
                 if progress.percent.is_some() {
-                    let _ = sender.send(UiEvent::Install(generation, progress));
+                    let _ = sender
+                        .try_send(UiEvent::Install(generation, progress));
                 }
             }
         }
@@ -275,7 +284,7 @@ fn spawn_install(
     generation: u64,
     mirror_env: String,
     mirror_mode: String,
-    sender: &mpsc::UnboundedSender<UiEvent>,
+    sender: &mpsc::Sender<UiEvent>,
 ) {
     let sender = sender.clone();
     let control = Arc::new(InstallControl::default());
@@ -293,8 +302,9 @@ fn spawn_install(
             install_done: Some(target),
             update_versions: None,
             rules_saved: false,
+            core_kind_changed: false,
         };
-        let _ = sender.send(UiEvent::InstallDone(generation, result));
+        let _ = sender.try_send(UiEvent::InstallDone(generation, result));
         return;
     }
     tokio::spawn(async move {
@@ -428,7 +438,7 @@ fn spawn_install(
                 )
             }
         };
-        let _ = sender.send(UiEvent::InstallDone(
+        let _ = sender.try_send(UiEvent::InstallDone(
             generation,
             BackgroundResult {
                 level,
@@ -443,6 +453,7 @@ fn spawn_install(
                 install_done: Some(target),
                 update_versions: None,
                 rules_saved: false,
+                core_kind_changed: false,
             },
         ));
     });
@@ -450,7 +461,7 @@ fn spawn_install(
 
 fn spawn_node_test(
     core: Arc<MihomoCore>,
-    sender: &mpsc::UnboundedSender<UiEvent>,
+    sender: &mpsc::Sender<UiEvent>,
     busy: &Arc<AtomicBool>,
     interval_secs: i64,
 ) -> bool {
@@ -461,10 +472,12 @@ fn spawn_node_test(
     let sender = sender.clone();
     let busy = busy.clone();
     tokio::spawn(async move {
-        let _ = core.test_due_all(interval_secs).await;
+        let _ = core
+            .test_due_all_triggered(interval_secs, "schedule")
+            .await;
         let nodes = core.list_nodes().await;
         busy.store(false, Ordering::SeqCst);
-        let _ = sender.send(UiEvent::Nodes(nodes));
+        let _ = sender.send(UiEvent::Nodes(nodes)).await;
     });
     true
 }
@@ -472,12 +485,12 @@ fn spawn_node_test(
 fn spawn_command(
     future: BackgroundFuture,
     generation: u64,
-    sender: &mpsc::UnboundedSender<UiEvent>,
+    sender: &mpsc::Sender<UiEvent>,
 ) {
     let sender = sender.clone();
     tokio::spawn(async move {
         let result = future.await;
-        let _ = sender.send(UiEvent::Background(generation, result));
+        let _ = sender.send(UiEvent::Background(generation, result)).await;
     });
 }
 
@@ -500,12 +513,13 @@ fn control_result(
         install_failed: None,
         update_versions: None,
         rules_saved: false,
+        core_kind_changed: false,
     }
 }
 
 fn spawn_conns_refresh(
     core: &Arc<MihomoCore>,
-    sender: &mpsc::UnboundedSender<UiEvent>,
+    sender: &mpsc::Sender<UiEvent>,
     busy: &Arc<AtomicBool>,
 ) {
     if busy.swap(true, Ordering::SeqCst) {
@@ -517,13 +531,31 @@ fn spawn_conns_refresh(
     tokio::spawn(async move {
         let conns = core.get_connections().await;
         busy.store(false, Ordering::SeqCst);
-        let _ = sender.send(UiEvent::Conns(conns));
+        let _ = sender.send(UiEvent::Conns(conns)).await;
+    });
+}
+
+fn spawn_conn_summary_refresh(
+    core: &Arc<MihomoCore>,
+    sender: &mpsc::Sender<UiEvent>,
+    busy: &Arc<AtomicBool>,
+) {
+    if busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let core = core.clone();
+    let sender = sender.clone();
+    let busy = busy.clone();
+    tokio::spawn(async move {
+        let summary = core.get_connections_summary().await;
+        busy.store(false, Ordering::SeqCst);
+        let _ = sender.send(UiEvent::ConnsSummary(summary)).await;
     });
 }
 
 fn spawn_nodes_refresh(
     core: &Arc<MihomoCore>,
-    sender: &mpsc::UnboundedSender<UiEvent>,
+    sender: &mpsc::Sender<UiEvent>,
     busy: &Arc<AtomicBool>,
 ) -> bool {
     if busy.swap(true, Ordering::SeqCst) {
@@ -535,7 +567,7 @@ fn spawn_nodes_refresh(
     tokio::spawn(async move {
         let nodes = core.list_nodes().await;
         busy.store(false, Ordering::SeqCst);
-        let _ = sender.send(UiEvent::Nodes(nodes));
+        let _ = sender.send(UiEvent::Nodes(nodes)).await;
     });
     true
 }
@@ -543,7 +575,7 @@ fn spawn_nodes_refresh(
 fn spawn_lan_detect(
     port: u16,
     program: Option<std::path::PathBuf>,
-    sender: &mpsc::UnboundedSender<UiEvent>,
+    sender: &mpsc::Sender<UiEvent>,
 ) {
     let sender = sender.clone();
     tokio::spawn(async move {
@@ -551,8 +583,13 @@ fn spawn_lan_detect(
             tokio::task::spawn_blocking(move || crate::lan::detect(port, program.as_deref()))
                 .await
                 .unwrap_or_default();
-        let _ = sender.send(UiEvent::Lan(snapshot));
+        let _ = sender.send(UiEvent::Lan(snapshot)).await;
     });
+}
+
+fn subscription_progress_signature() -> String {
+    let progress = crate::subscription_progress::read(&paths::runtime_dir());
+    serde_json::to_string(&progress).unwrap_or_default()
 }
 
 pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResult<()> {
@@ -582,19 +619,21 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         );
     }
 
-    let (sender, mut receiver) = mpsc::unbounded_channel::<UiEvent>();
+    let (sender, mut receiver) = mpsc::channel::<UiEvent>(UI_EVENT_QUEUE_CAPACITY);
     let key_sender = sender.clone();
     std::thread::spawn(move || loop {
         match event::poll(Duration::from_millis(80)) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(key)) => {
                     if key.kind != KeyEventKind::Release
-                        && key_sender.send(UiEvent::Key(key)).is_err()
+                        && key_sender.blocking_send(UiEvent::Key(key)).is_err()
                     {
                         break;
                     }
                 }
-                Ok(Event::Resize(_, _)) if key_sender.send(UiEvent::Resize).is_err() => break,
+                Ok(Event::Resize(_, _)) if key_sender.blocking_send(UiEvent::Resize).is_err() => {
+                    break;
+                }
                 _ => {}
             },
             Ok(false) => {}
@@ -604,20 +643,51 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let mut core_events = core.subscribe();
     let forward_sender = sender.clone();
     tokio::spawn(async move {
+        let mut pending_logs: VecDeque<LogEntry> = VecDeque::new();
+        let mut flush = tokio::time::interval(LOG_BATCH_INTERVAL);
+        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        flush.tick().await;
         loop {
-            match core_events.recv().await {
-                Ok(event) => {
-                    if forward_sender.send(UiEvent::Core(event)).is_err() {
-                        break;
+            tokio::select! {
+                event = core_events.recv() => match event {
+                    Ok(CoreEvent::Log(entry)) => {
+                        if pending_logs.len() >= MAX_LOG_LINES {
+                            pending_logs.pop_front();
+                        }
+                        pending_logs.push_back(entry);
+                    }
+                    Ok(event) => {
+                        if !pending_logs.is_empty() {
+                            let batch: Vec<LogEntry> = pending_logs.drain(..).collect();
+                            if let Err(TrySendError::Closed(_)) =
+                                forward_sender.try_send(UiEvent::Logs(batch))
+                            {
+                                break;
+                            }
+                        }
+                        if forward_sender.send(UiEvent::Core(event)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                _ = flush.tick() => {
+                    if !pending_logs.is_empty() {
+                        let batch: Vec<LogEntry> = pending_logs.drain(..).collect();
+                        if let Err(TrySendError::Closed(_)) =
+                            forward_sender.try_send(UiEvent::Logs(batch))
+                        {
+                            break;
+                        }
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
             }
         }
     });
 
     let conns_busy = Arc::new(AtomicBool::new(false));
+    let conns_summary_busy = Arc::new(AtomicBool::new(false));
     let nodes_busy = Arc::new(AtomicBool::new(false));
     let node_test_busy = Arc::new(AtomicBool::new(false));
     let control_busy = Arc::new(AtomicBool::new(false));
@@ -651,11 +721,14 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let mut nodes_refresh_pending = false;
     let mut lan_pending = false;
     let mut external_logs_tick = 0u32;
+    let mut last_delay_progress_sig = app.core.delay_test_progress_signature();
     let mut schedule_snapshot = {
         let store = lock_store(&app.store);
         (
             store.subscription_next_refresh_at(),
             store.delay_next_test_at(),
+            store.subscription_last_completed_at(),
+            subscription_progress_signature(),
         )
     };
     let shutdown = crate::cli::shutdown_signal();
@@ -724,7 +797,9 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                 }
                             };
                             busy.store(false, Ordering::SeqCst);
-                            let _ = sender.send(UiEvent::Background(generation, result));
+                            let _ = sender
+                                .send(UiEvent::Background(generation, result))
+                                .await;
                         });
                     }
                 } else if crate::daemon::take_request(&paths::reload_request_path(), owner).is_some() {
@@ -761,14 +836,50 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                 }
                             };
                             busy.store(false, Ordering::SeqCst);
-                            let _ = sender.send(UiEvent::Background(generation, result));
+                            let _ = sender
+                                .send(UiEvent::Background(generation, result))
+                                .await;
+                        });
+                    }
+                } else if let Some(request) = crate::daemon::take_switch_request(owner) {
+                    if !control_busy.swap(true, Ordering::SeqCst) {
+                        let core = core.clone();
+                        let store = app.store.clone();
+                        let sender = sender.clone();
+                        let busy = control_busy.clone();
+                        let action_lock = app.action_lock.clone();
+                        let generation = app.background_generation();
+                        tokio::spawn(async move {
+                            let outcome: AppResult<()> = async {
+                                let _guard = action_lock.lock().await;
+                                crate::service::handle_switch_request(&core, &store, &request).await
+                            }
+                            .await;
+                            let result = match outcome {
+                                Ok(()) => {
+                                    let mut result = control_result(
+                                        ToastLevel::Info,
+                                        "外部核心切换请求已处理".to_string(),
+                                        true,
+                                        true,
+                                    );
+                                    result.core_kind_changed = true;
+                                    result
+                                }
+                                Err(error) => control_result(
+                                    ToastLevel::Error,
+                                    error.message,
+                                    true,
+                                    false,
+                                ),
+                            };
+                            busy.store(false, Ordering::SeqCst);
+                            let _ = sender
+                                .send(UiEvent::Background(generation, result))
+                                .await;
                         });
                     }
                 }
-            }
-            if app.poll_store_changes() {
-                dirty = true;
-                nodes_refresh_pending = true;
             }
             if app.platform_info_pending {
                 app.platform_info_pending = false;
@@ -813,13 +924,32 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
             if app.view != last_view {
                 let entered_nodes = app.view == View::Nodes;
                 last_view = app.view;
-                if entered_nodes && node_test_at.is_none() {
-                    node_test_pending = true;
+                if entered_nodes {
+                    nodes_refresh_pending = true;
+                    if node_test_at.is_none() {
+                        node_test_pending = true;
+                    }
                 }
-                if matches!(app.view, View::Overview | View::Connections)
-                    && app.status.state == CoreState::Running
-                {
-                    spawn_conns_refresh(&core, &sender, &conns_busy);
+                if app.status.state == CoreState::Running {
+                    match app.view {
+                        View::Overview => {
+                            spawn_conn_summary_refresh(&core, &sender, &conns_summary_busy);
+                        }
+                        View::Connections => {
+                            spawn_conns_refresh(&core, &sender, &conns_busy);
+                        }
+                        _ => {}
+                    }
+                }
+                if app.view == View::Overview {
+                    let log_epoch = core.sync_log_epoch();
+                    if log_epoch != app.log_epoch {
+                        app.log_epoch = log_epoch;
+                        app.logs.clear();
+                    }
+                    if core.external_running() {
+                        app.logs = core.tail_log_file(200).into_iter().collect();
+                    }
                 }
             }
             let running = app.status.state == CoreState::Running;
@@ -828,6 +958,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 delay_schedule_initialized = true;
             } else if !delay_schedule_initialized {
                 crate::service::scheduler::write_delay_schedule(&app.store, None);
+                let _ = crate::delay_progress::remove(&paths::runtime_dir());
                 delay_schedule_initialized = true;
             }
             let refresh_minutes = app.refresh_minutes().max(1);
@@ -841,6 +972,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 node_test_pending = false;
                 if last_running {
                     crate::service::scheduler::write_delay_schedule(&app.store, None);
+                    let _ = crate::delay_progress::remove(&paths::runtime_dir());
                     schedule_snapshot.1 = None;
                     dirty = true;
                 }
@@ -862,7 +994,14 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
             if running && owns_core {
                 let due = node_test_pending
                     || node_test_at.is_some_and(|at| tokio::time::Instant::now() >= at);
-                if due {
+                if due
+                    && spawn_node_test(
+                        app.core.clone(),
+                        &sender,
+                        &node_test_busy,
+                        i64::from(refresh_minutes) * 60,
+                    )
+                {
                     node_test_pending = false;
                     node_test_at = Some(
                         tokio::time::Instant::now()
@@ -875,25 +1014,26 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                     );
                     schedule_snapshot.1 = Some(next);
                     dirty = true;
-                    let _ = spawn_node_test(
-                        app.core.clone(),
-                        &sender,
-                        &node_test_busy,
-                        i64::from(refresh_minutes) * 60,
-                    );
                 }
             } else if running && !owns_core {
                 node_test_pending = false;
                 node_test_at = None;
             }
-            if running && owns_core {
-                let due = {
+            let subscription_active = running && owns_core;
+            let subscription_due = {
+                let mut state = subscription_scheduler
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                state.due(&app.store, subscription_active)
+            };
+            if subscription_due {
+                let lease = {
                     let mut state = subscription_scheduler
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    state.due(&app.store)
+                    state.try_begin(&app.store)
                 };
-                if due {
+                if let Some(lease) = lease {
                     schedule_snapshot.0 = {
                         let store = lock_store(&app.store);
                         store.subscription_next_refresh_at()
@@ -904,22 +1044,26 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         app.store.clone(),
                         app.action_lock.clone(),
                     );
+                    let store = app.store.clone();
                     let scheduler = subscription_scheduler.clone();
                     let sender = sender.clone();
                     let generation = app.background_generation();
                     tokio::spawn(async move {
+                        let _lease = lease;
                         let result = future.await;
                         {
                             let mut state = scheduler
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner());
                             if result.subscription_refresh_failed {
-                                state.failure();
+                                state.failure(&store);
                             } else {
                                 state.success();
                             }
                         }
-                        let _ = sender.send(UiEvent::Background(generation, result));
+                        let _ = sender
+                            .send(UiEvent::Background(generation, result))
+                            .await;
                     });
                 }
             }
@@ -950,16 +1094,43 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                             dirty = true;
                         }
                         Some(UiEvent::Core(event)) => {
+                            let affects_view = match &event {
+                                CoreEvent::Traffic { .. } | CoreEvent::Log(_) => {
+                                    app.view == View::Overview
+                                }
+                                _ => true,
+                            };
                             app.apply_event(event);
-                            dirty = true;
+                            if affects_view {
+                                dirty = true;
+                            }
+                        }
+                        Some(UiEvent::Logs(entries)) => {
+                            app.apply_logs(entries);
+                            if app.view == View::Overview {
+                                dirty = true;
+                            }
                         }
                         Some(UiEvent::Conns(conns)) => {
+                            let affects_view =
+                                matches!(app.view, View::Overview | View::Connections);
                             app.apply_conns(conns);
-                            dirty = true;
+                            if affects_view {
+                                dirty = true;
+                            }
+                        }
+                        Some(UiEvent::ConnsSummary(summary)) => {
+                            app.apply_conn_summary(summary);
+                            if app.view == View::Overview {
+                                dirty = true;
+                            }
                         }
                         Some(UiEvent::Nodes(nodes)) => {
+                            let affects_view = matches!(app.view, View::Overview | View::Nodes);
                             app.apply_nodes(nodes);
-                            dirty = true;
+                            if affects_view {
+                                dirty = true;
+                            }
                         }
                         Some(UiEvent::Lan(snapshot)) => {
                             lan_pending = false;
@@ -981,7 +1152,19 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                 let refresh = result.refresh;
                                 app.apply_background(result);
                                 if refresh {
-                                    spawn_conns_refresh(&core, &sender, &conns_busy);
+                                    match app.view {
+                                        View::Overview => {
+                                            spawn_conn_summary_refresh(
+                                                &core,
+                                                &sender,
+                                                &conns_summary_busy,
+                                            );
+                                        }
+                                        View::Connections => {
+                                            spawn_conns_refresh(&core, &sender, &conns_busy);
+                                        }
+                                        _ => {}
+                                    }
                                     if !spawn_nodes_refresh(&core, &sender, &nodes_busy) {
                                         nodes_refresh_pending = true;
                                     }
@@ -992,6 +1175,10 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         Some(UiEvent::Background(generation, result)) => {
                             if generation != app.background_generation() {
                                 let mut changed = false;
+                                if result.core_kind_changed {
+                                    app.handle_core_kind_changed();
+                                    changed = true;
+                                }
                                 if result.core_version.is_some() {
                                     app.core_version_pending = true;
                                     changed = true;
@@ -1024,9 +1211,25 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                 continue;
                             }
                             let refresh = result.refresh;
+                            let core_kind_changed = result.core_kind_changed;
                             app.apply_background(result);
+                            if core_kind_changed {
+                                app.handle_core_kind_changed();
+                            }
                             if refresh {
-                                spawn_conns_refresh(&core, &sender, &conns_busy);
+                                match app.view {
+                                    View::Overview => {
+                                        spawn_conn_summary_refresh(
+                                            &core,
+                                            &sender,
+                                            &conns_summary_busy,
+                                        );
+                                    }
+                                    View::Connections => {
+                                        spawn_conns_refresh(&core, &sender, &conns_busy);
+                                    }
+                                    _ => {}
+                                }
                                 if !spawn_nodes_refresh(&core, &sender, &nodes_busy) {
                                     nodes_refresh_pending = true;
                                 }
@@ -1044,25 +1247,35 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                     }
                 }
                 _ = fast_ticker.tick() => {
-                    let next_schedule_snapshot = {
-                        let store = lock_store(&app.store);
-                        (
-                            store.subscription_next_refresh_at(),
-                            store.delay_next_test_at(),
-                        )
-                    };
-                    if next_schedule_snapshot != schedule_snapshot {
-                        schedule_snapshot = next_schedule_snapshot;
+                    if app.poll_store_changes() {
                         dirty = true;
+                        nodes_refresh_pending = true;
                     }
-                    let log_epoch = core.sync_log_epoch();
-                    if log_epoch != app.log_epoch {
-                        app.log_epoch = log_epoch;
-                        app.logs.clear();
-                        if core.external_running() {
-                            app.logs = core.tail_log_file(200).into_iter().collect();
+                    if app.view == View::Subscription {
+                        let next_schedule_snapshot = {
+                            let store = lock_store(&app.store);
+                            (
+                                store.subscription_next_refresh_at(),
+                                store.delay_next_test_at(),
+                                store.subscription_last_completed_at(),
+                                subscription_progress_signature(),
+                            )
+                        };
+                        if next_schedule_snapshot != schedule_snapshot {
+                            schedule_snapshot = next_schedule_snapshot;
+                            dirty = true;
                         }
-                        dirty = true;
+                    }
+                    if app.view == View::Overview {
+                        let log_epoch = core.sync_log_epoch();
+                        if log_epoch != app.log_epoch {
+                            app.log_epoch = log_epoch;
+                            app.logs.clear();
+                            if core.external_running() {
+                                app.logs = core.tail_log_file(200).into_iter().collect();
+                            }
+                            dirty = true;
+                        }
                     }
                     if app.sync_external_status(core.status()) {
                         dirty = true;
@@ -1071,13 +1284,33 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                             core.detach_live_monitor();
                             app.logs.clear();
                         } else if core.external_running() {
-                            app.logs = core.tail_log_file(200).into_iter().collect();
+                            if app.view == View::Overview {
+                                app.logs = core.tail_log_file(200).into_iter().collect();
+                            }
                         }
                     }
                     if app.status.running {
                         core.attach_live_monitor();
                     }
-                    if core.external_running() {
+                    if matches!(app.view, View::Overview | View::Subscription | View::Nodes) {
+                        let progress = core.delay_test_progress();
+                        let progress_sig = serde_json::to_string(&progress).unwrap_or_default();
+                        if progress_sig != last_delay_progress_sig {
+                            last_delay_progress_sig = progress_sig;
+                            if matches!(app.view, View::Subscription | View::Nodes) {
+                                dirty = true;
+                            }
+                            if matches!(app.view, View::Overview | View::Nodes) {
+                                nodes_refresh_pending = true;
+                            }
+                        }
+                        if progress.testing && app.status.state == CoreState::Running {
+                            if matches!(app.view, View::Overview | View::Nodes) {
+                                nodes_refresh_pending = true;
+                            }
+                        }
+                    }
+                    if core.external_running() && app.view == View::Overview {
                         external_logs_tick = external_logs_tick.wrapping_add(1);
                         if external_logs_tick % 5 == 0 {
                             app.logs = core.tail_log_file(200).into_iter().collect();
@@ -1086,10 +1319,16 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                     } else {
                         external_logs_tick = 0;
                     }
-                    if app.status.state == CoreState::Running
-                        && matches!(app.view, View::Overview | View::Connections)
-                    {
-                        spawn_conns_refresh(&core, &sender, &conns_busy);
+                    if app.status.state == CoreState::Running {
+                        match app.view {
+                            View::Overview => {
+                                spawn_conn_summary_refresh(&core, &sender, &conns_summary_busy);
+                            }
+                            View::Connections => {
+                                spawn_conns_refresh(&core, &sender, &conns_busy);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }

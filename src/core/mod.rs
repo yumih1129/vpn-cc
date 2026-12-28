@@ -231,35 +231,70 @@ async fn run_tun_cleanup_command(
     program: &str,
     args: &[&str],
     timeout: Duration,
-) -> bool {
+) -> Result<(), String> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(windows)]
     {
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    matches!(
-        tokio::time::timeout(timeout, command.status()).await,
-        Ok(Ok(status)) if status.success()
-    )
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| format!("{program} 执行超时（{} 秒）", timeout.as_secs()))?
+        .map_err(|error| format!("{program} 启动失败：{error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else if !stdout.is_empty() {
+        stdout
+    } else {
+        format!("退出码 {}", output.status.code().unwrap_or(-1))
+    };
+    Err(format!("{program} 清理失败：{detail}"))
 }
 
-async fn cleanup_tun_interface(reason: &str) -> bool {
+async fn cleanup_tun_interface_detail(reason: &str) -> Result<(), String> {
     let _ = reason;
     let interface = tun_interface_name();
     #[cfg(windows)]
     {
         let script = format!(
-            "$adapter = Get-NetAdapter -Name '{interface}' -ErrorAction SilentlyContinue\nif ($null -eq $adapter) {{ exit 0 }}\n$adapter | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue\nStart-Sleep -Milliseconds 200\nif (Get-NetAdapter -Name '{interface}' -ErrorAction SilentlyContinue) {{ exit 1 }}\nexit 0"
+            r#"$ErrorActionPreference = 'Stop'
+$name = '{interface}'
+function Get-Target {{ @(Get-NetAdapter -Name $name -ErrorAction SilentlyContinue) | Select-Object -First 1 }}
+$adapter = Get-Target
+if ($null -eq $adapter) {{ exit 0 }}
+try {{ $adapter | Remove-NetAdapter -Confirm:$false -ErrorAction Stop }}
+catch {{
+  try {{ $adapter | Disable-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue }} catch {{}}
+  try {{ Remove-NetAdapter -Name $name -Confirm:$false -ErrorAction SilentlyContinue }} catch {{}}
+}}
+$deadline = (Get-Date).AddSeconds(4)
+while ((Get-Date) -lt $deadline) {{
+  $left = Get-Target
+  if ($null -eq $left) {{ exit 0 }}
+  try {{ $left | Remove-NetAdapter -Confirm:$false -ErrorAction SilentlyContinue }} catch {{}}
+  Start-Sleep -Milliseconds 150
+}}
+$left = Get-Target
+if ($null -eq $left) {{ exit 0 }}
+[Console]::Error.WriteLine("未能移除网络适配器 $name（可能仍被占用或无权限）")
+exit 1
+"#
         );
         return run_tun_cleanup_command(
             "powershell.exe",
             &["-NoProfile", "-NonInteractive", "-Command", &script],
-            Duration::from_secs(8),
+            Duration::from_secs(15),
         )
         .await;
     }
@@ -278,11 +313,22 @@ async fn cleanup_tun_interface(reason: &str) -> bool {
         return run_tun_cleanup_command("sh", &["-c", &script], Duration::from_secs(5)).await;
     }
     #[allow(unreachable_code)]
-    false
+    Err("当前平台不支持清理 TUN 网络接口".to_string())
+}
+
+async fn cleanup_tun_interface(reason: &str) -> bool {
+    match cleanup_tun_interface_detail(reason).await {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("[vpn-cc] TUN 清理失败（{reason}）：{error}");
+            false
+        }
+    }
 }
 
 const MAX_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024;
+const MAX_PENDING_LOGS: usize = 1000;
 const PROBE_URL: &str = "http://www.gstatic.com/generate_204";
 const XRAY_PROBE_BATCH: usize = 64;
 #[cfg(windows)]
@@ -383,6 +429,23 @@ impl Default for Connections {
             connection_history: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionSummary {
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct CoreSwitchResult {
+    pub kind: CoreKind,
+    pub previous_kind: CoreKind,
+    pub was_running: bool,
+    pub switched: bool,
+    pub started: bool,
+    pub fallback_to_system_proxy: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -842,7 +905,13 @@ fn delay_state_path(runtime_dir: &Path) -> PathBuf {
 struct DelayRecord {
     tested_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    success_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delay: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alive: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -857,7 +926,10 @@ impl From<StoredDelayRecord> for DelayRecord {
         match value {
             StoredDelayRecord::Legacy(tested_at) => Self {
                 tested_at,
+                success_at: None,
                 fingerprint: None,
+                delay: None,
+                alive: None,
             },
             StoredDelayRecord::Record(record) => record,
         }
@@ -904,16 +976,131 @@ fn merge_delay_record(
 ) {
     match entries.get_mut(&name) {
         Some(existing) => {
+            let newer_or_equal = record.tested_at >= existing.tested_at;
             if record.tested_at > existing.tested_at {
                 existing.tested_at = record.tested_at;
             }
             if record.fingerprint.is_some() {
                 existing.fingerprint = record.fingerprint;
             }
+            if record.success_at.is_some()
+                && record.success_at > existing.success_at.or(Some(i64::MIN))
+            {
+                existing.success_at = record.success_at;
+            }
+            if newer_or_equal && (record.delay.is_some() || record.alive.is_some()) {
+                existing.delay = record.delay;
+                existing.alive = record.alive;
+            }
         }
         None => {
             entries.insert(name, record);
         }
+    }
+}
+
+fn record_has_result(record: &DelayRecord) -> bool {
+    record.delay.is_some() || record.alive.is_some()
+}
+
+fn record_success_at(record: &DelayRecord) -> Option<i64> {
+    if record.alive == Some(false) {
+        record.success_at
+    } else {
+        record.success_at.or(Some(record.tested_at))
+    }
+}
+
+fn apply_delay_record(
+    delays: &mut HashMap<String, (Option<u32>, bool)>,
+    name: &str,
+    record: &DelayRecord,
+) {
+    if let Some(alive) = record.alive {
+        delays.insert(
+            name.to_string(),
+            (record.delay.filter(|delay| *delay > 0), alive),
+        );
+    } else if let Some(delay) = record.delay {
+        delays.insert(name.to_string(), (Some(delay), true));
+    }
+}
+
+struct DelayTestRound {
+    started_ts: i64,
+    progress: crate::delay_progress::DelayTestProgress,
+    pending: Vec<TestResult>,
+    last_flush: Instant,
+}
+
+impl DelayTestRound {
+    fn start(core: &MihomoCore, trigger: &str, total: usize) -> Self {
+        let started_at = crate::store::now_iso();
+        let run_id = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        );
+        let progress = crate::delay_progress::DelayTestProgress {
+            testing: true,
+            run_id: Some(run_id),
+            trigger: Some(trigger.to_string()),
+            started_at: Some(started_at.clone()),
+            finished_at: None,
+            total: total.min(u32::MAX as usize) as u32,
+            completed: 0,
+            alive: 0,
+            failed: 0,
+            updated_at: Some(started_at),
+        };
+        core.start_delay_progress(&progress);
+        Self {
+            started_ts: chrono::Local::now().timestamp(),
+            progress,
+            pending: Vec::new(),
+            last_flush: Instant::now(),
+        }
+    }
+
+    fn record(&mut self, core: &MihomoCore, result: TestResult) {
+        self.progress.completed = self.progress.completed.saturating_add(1);
+        if result.alive {
+            self.progress.alive = self.progress.alive.saturating_add(1);
+        } else {
+            self.progress.failed = self.progress.failed.saturating_add(1);
+        }
+        self.pending.push(result);
+        let finished = self.progress.completed >= self.progress.total;
+        self.flush(core, finished);
+    }
+
+    fn flush(&mut self, core: &MihomoCore, force: bool) {
+        if self.pending.is_empty() && !force {
+            return;
+        }
+        if !force && self.last_flush.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        if !self.pending.is_empty() {
+            core.persist_delay_results_at(&self.pending, self.started_ts);
+            self.pending.clear();
+        }
+        self.last_flush = Instant::now();
+        self.progress.updated_at = Some(crate::store::now_iso());
+        core.write_delay_progress(&self.progress);
+        core.emit_nodes_throttled(force);
+    }
+
+    fn finish(mut self, core: &MihomoCore) {
+        self.flush(core, true);
+        self.progress.testing = false;
+        self.progress.finished_at = Some(crate::store::now_iso());
+        self.progress.updated_at = Some(crate::store::now_iso());
+        core.write_delay_progress(&self.progress);
+        core.emit_nodes_throttled(true);
     }
 }
 
@@ -1011,6 +1198,7 @@ pub struct MihomoCore {
     log_gate: Mutex<()>,
     system_proxy: SystemProxyManager,
     events: broadcast::Sender<CoreEvent>,
+    node_emit_gate: Mutex<Option<Instant>>,
     controller_port: u16,
     runtime_dir: PathBuf,
     session_path: PathBuf,
@@ -1043,6 +1231,7 @@ impl MihomoCore {
             log_gate: Mutex::new(()),
             system_proxy: SystemProxyManager::new(Platform::current(), paths::backup_path()),
             events,
+            node_emit_gate: Mutex::new(None),
             controller_port: options.controller_port,
             runtime_dir,
             session_path,
@@ -1130,6 +1319,20 @@ impl MihomoCore {
             .into_iter()
             .next()
             .unwrap_or_else(|| paths::core_dir().join(kind.file_name()))
+    }
+
+    pub fn has_live_core_process(&self) -> bool {
+        if self.status().state != CoreState::Stopped {
+            return true;
+        }
+        if self.live_session().is_some() {
+            return true;
+        }
+        let inner = self.lock();
+        inner.pid.is_some_and(|pid| {
+            Self::process_instance_matches(pid, inner.process_start.as_deref())
+                && process_is_running(pid)
+        })
     }
 
     pub fn status(&self) -> CoreStatus {
@@ -1267,24 +1470,40 @@ impl MihomoCore {
         });
     }
 
-    pub fn add_process_log(&self, line: &str, stream_level: &str) {
+    fn process_log_entry(&self, line: &str, stream_level: &str) -> Option<LogEntry> {
         record_tun_interface_from_log(line);
         let parsed = logparse::parse_line(line, stream_level);
         if parsed.message.starts_with("from ") {
             if let Some(access) = logparse::parse_xray_access(&parsed.message) {
                 if self.is_xray_internal_access(&access) {
-                    return;
+                    return None;
                 }
             }
             self.record_xray_access(&parsed.message, &parsed.timestamp);
         }
-        self.push_log(LogEntry {
+        Some(LogEntry {
             timestamp: parsed.timestamp,
             level: parsed.level,
             message: truncate_chars(&redact(&parsed.message), LOG_MESSAGE_LIMIT),
             chain: parsed.chain.map(|chain| chain.to_string()),
             epoch: 0,
-        });
+        })
+    }
+
+    pub fn add_process_log(&self, line: &str, stream_level: &str) {
+        if let Some(entry) = self.process_log_entry(line, stream_level) {
+            self.push_log(entry);
+        }
+    }
+
+    pub fn add_process_logs(&self, lines: &[String], stream_level: &str) {
+        let entries: Vec<LogEntry> = lines
+            .iter()
+            .filter_map(|line| self.process_log_entry(line, stream_level))
+            .collect();
+        if !entries.is_empty() {
+            self.push_logs(entries);
+        }
     }
 
     fn xray_conn_ttl(&self) -> Duration {
@@ -1456,6 +1675,9 @@ impl MihomoCore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let first = pending.is_empty();
+        if pending.len() >= MAX_PENDING_LOGS {
+            pending.pop_front();
+        }
         pending.push_back(entry);
         if first {
             eprintln!("[vpn-cc] 运行日志暂存待重试：{reason}");
@@ -1491,7 +1713,14 @@ impl MihomoCore {
         }
     }
 
-    fn push_log(&self, mut entry: LogEntry) {
+    fn push_log(&self, entry: LogEntry) {
+        self.push_logs(vec![entry]);
+    }
+
+    fn push_logs(&self, mut entries: Vec<LogEntry>) {
+        if entries.is_empty() {
+            return;
+        }
         let _gate = self.lock_log_gate();
         let mut committed = Vec::new();
         match acquire_log_lock(&self.runtime_dir) {
@@ -1500,30 +1729,41 @@ impl MihomoCore {
                 self.sync_epoch_locked(shared_epoch);
                 let epoch = self.log_epoch();
                 self.flush_pending_locked(epoch, &mut committed);
-                entry.epoch = epoch;
+                for entry in &mut entries {
+                    entry.epoch = epoch;
+                }
                 let has_pending = !self
                     .pending_logs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .is_empty();
                 if has_pending {
-                    self.enqueue_pending_log(entry, "前置日志写入失败");
+                    for entry in entries {
+                        self.enqueue_pending_log(entry, "前置日志写入失败");
+                    }
                 } else {
-                    match self.append_log_file(&entry) {
+                    match self.append_log_entries(&entries) {
                         Ok(()) => {
-                            self.push_memory_log(entry.clone());
-                            committed.push(entry);
+                            for entry in entries {
+                                self.push_memory_log(entry.clone());
+                                committed.push(entry);
+                            }
                         }
                         Err(error) => {
-                            self.enqueue_pending_log(entry, &error.message);
+                            for entry in entries {
+                                self.enqueue_pending_log(entry, &error.message);
+                            }
                         }
                     }
                 }
                 drop(lock);
             }
             Err(error) => {
-                entry.epoch = read_shared_log_epoch(&self.runtime_dir);
-                self.enqueue_pending_log(entry, &error.message);
+                let epoch = read_shared_log_epoch(&self.runtime_dir);
+                for mut entry in entries {
+                    entry.epoch = epoch;
+                    self.enqueue_pending_log(entry, &error.message);
+                }
             }
         }
         for entry in committed {
@@ -1579,7 +1819,14 @@ impl MihomoCore {
     }
 
     fn append_log_file(&self, entry: &LogEntry) -> AppResult<()> {
-        use std::io::Write;
+        self.append_log_entries(std::slice::from_ref(entry))
+    }
+
+    fn append_log_entries(&self, entries: &[LogEntry]) -> AppResult<()> {
+        use std::io::{BufWriter, Write};
+        if entries.is_empty() {
+            return Ok(());
+        }
         let path = self.logs_file_path();
         if let Ok(meta) = std::fs::metadata(&path) {
             if meta.len() > MAX_LOG_FILE_BYTES {
@@ -1588,7 +1835,7 @@ impl MihomoCore {
                 let _ = std::fs::rename(&path, &rotated);
             }
         }
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)?;
@@ -1596,8 +1843,12 @@ impl MihomoCore {
         if fresh {
             crate::config::mihomo::restrict_file(&path);
         }
-        let line = format!("{}\t{}\t{}\n", entry.timestamp, entry.level, entry.message);
-        file.write_all(line.as_bytes())?;
+        let mut writer = BufWriter::new(file);
+        for entry in entries {
+            let line = format!("{}\t{}\t{}\n", entry.timestamp, entry.level, entry.message);
+            writer.write_all(line.as_bytes())?;
+        }
+        writer.flush()?;
         Ok(())
     }
 
@@ -3255,7 +3506,7 @@ impl MihomoCore {
         }
         let _transition = self.transition_lock.lock().await;
         let _stop = self.stop_lock.lock().await;
-        self.stop_locked().await
+        self.stop_locked(true).await
     }
 
     fn begin_stop_transition(self: &Arc<Self>) -> StopTransitionGuard {
@@ -3264,7 +3515,7 @@ impl MihomoCore {
         StopTransitionGuard { core: self.clone() }
     }
 
-    async fn stop_locked(self: &Arc<Self>) -> AppResult<()> {
+    async fn stop_locked(self: &Arc<Self>, reset_capture_mode: bool) -> AppResult<()> {
         let _stop_transition = self.begin_stop_transition();
         let _controller_guard = self.controller_gate.write().await;
         self.cancel_traffic_and_wait().await;
@@ -3335,7 +3586,7 @@ impl MihomoCore {
         let tun_restored = self
             .cleanup_tun_after_stop("停止后清理 TUN 残留", was_tun)
             .await;
-        let mode_reset_error = if was_tun && tun_restored {
+        let mode_reset_error = if reset_capture_mode && was_tun && tun_restored {
             self.reset_tun_capture_mode().err()
         } else {
             None
@@ -3427,21 +3678,29 @@ impl MihomoCore {
     }
 
     pub(crate) async fn cleanup_tun_for_exit_strict(&self) -> AppResult<()> {
+        let mut last_error = None;
         for attempt in 0..3 {
             let reason = if attempt == 0 {
                 "退出前还原隧道网络配置"
             } else {
                 "退出前重试还原隧道网络配置"
             };
-            if cleanup_tun_interface(reason).await {
-                clear_tun_state();
-                return Ok(());
+            match cleanup_tun_interface_detail(reason).await {
+                Ok(()) => {
+                    clear_tun_state();
+                    return Ok(());
+                }
+                Err(error) => last_error = Some(error),
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        Err(AppError::internal(
-            "隧道网络配置还原失败：无法确认 TUN 接口已清理",
-        ))
+        let suffix = last_error
+            .filter(|error| !error.is_empty())
+            .map(|error| format!("（{error}）"))
+            .unwrap_or_default();
+        Err(AppError::internal(format!(
+            "隧道网络配置还原失败：无法确认 TUN 接口已清理{suffix}"
+        )))
     }
 
     fn reset_tun_capture_mode(&self) -> AppResult<()> {
@@ -4013,7 +4272,7 @@ impl MihomoCore {
         }
         {
             let _stop = self.stop_lock.lock().await;
-            if let Err(error) = self.stop_locked().await {
+            if let Err(error) = self.stop_locked(false).await {
                 let state = if self.status().state == CoreState::Stopped {
                     "核心已停止"
                 } else {
@@ -4036,6 +4295,269 @@ impl MihomoCore {
             "核心重启失败，核心已停止，当前设置已保留（未自动回滚）：{}",
             error.message
         ))
+    }
+
+    async fn start_with_tun_fallback(self: &Arc<Self>) -> AppResult<bool> {
+        match self.start_internal(true).await {
+            Ok(()) => Ok(false),
+            Err(first_error) => {
+                let capture_mode = lock_store(&self.store).settings().capture_mode;
+                if capture_mode != CaptureMode::Tun {
+                    return Err(first_error);
+                }
+                if let Err(error) = lock_store(&self.store).set_capture_mode(CaptureMode::SystemProxy)
+                {
+                    return Err(AppError::conflict(format!(
+                        "{}；回退系统代理失败：{}",
+                        first_error.message, error.message
+                    )));
+                }
+                match self.start_internal(true).await {
+                    Ok(()) => {
+                        self.add_log(
+                            &format!(
+                                "TUN 模式启动失败，已回退为系统代理启动核心：{}",
+                                first_error.message
+                            ),
+                            "warn",
+                        );
+                        Ok(true)
+                    }
+                    Err(second_error) => Err(AppError::conflict(format!(
+                        "{}；回退系统代理后启动仍失败：{}",
+                        first_error.message, second_error.message
+                    ))),
+                }
+            }
+        }
+    }
+
+    pub async fn switch_kind(
+        self: &Arc<Self>,
+        kind: CoreKind,
+    ) -> AppResult<CoreSwitchResult> {
+        let requested_previous = lock_store(&self.store).settings().core_type;
+        if requested_previous == kind {
+            return Ok(CoreSwitchResult {
+                kind,
+                previous_kind: requested_previous,
+                was_running: self.is_running(),
+                switched: false,
+                started: false,
+                fallback_to_system_proxy: false,
+            });
+        }
+        lock_store(&self.store).validate_core_kind(kind)?;
+        let _transition = self.transition_lock.lock().await;
+        Self::ensure_restart_ready(&self.lock())?;
+        let previous_kind = lock_store(&self.store).settings().core_type;
+        if previous_kind == kind {
+            return Ok(CoreSwitchResult {
+                kind,
+                previous_kind,
+                was_running: self.is_running(),
+                switched: false,
+                started: false,
+                fallback_to_system_proxy: false,
+            });
+        }
+        let was_running = self.is_running();
+        let _install_locks = crate::install::acquire_all_core_install_locks().map_err(|error| {
+            AppError::conflict(format!("无法切换核心类型：{}", error.message))
+        })?;
+        if let Some(session) = self.foreign_session() {
+            if let Err(error) = self.resolve_core_path_for(kind) {
+                return Err(AppError::conflict(format!(
+                    "目标核心未就绪，未切换核心类型：{}",
+                    error.message
+                )));
+            }
+            let owner_start = self.session_owner_start(&session);
+            return match self
+                .request_switch_kind(session.owner_pid, owner_start, kind)
+                .await
+            {
+                Ok(result) => {
+                    let _ = lock_store(&self.store).reload();
+                    if result.ok {
+                        self.clear_delays();
+                        Ok(CoreSwitchResult {
+                            kind: result
+                                .kind
+                                .as_deref()
+                                .and_then(CoreKind::from_label)
+                                .unwrap_or(kind),
+                            previous_kind: result
+                                .previous_kind
+                                .as_deref()
+                                .and_then(CoreKind::from_label)
+                                .unwrap_or(previous_kind),
+                            was_running: result.was_running,
+                            switched: result.switched,
+                            started: result.started,
+                            fallback_to_system_proxy: result.fallback_to_system_proxy,
+                        })
+                    } else {
+                        let _ = lock_store(&self.store).reload();
+                        Err(AppError::conflict(if result.message.is_empty() {
+                            "托管进程切换核心类型失败".to_string()
+                        } else {
+                            format!("托管进程切换核心类型失败：{}", result.message)
+                        }))
+                    }
+                }
+                Err(error) => {
+                    let _ = lock_store(&self.store).reload();
+                    Err(AppError::conflict(format!(
+                        "切换核心类型失败：{}",
+                        error.message
+                    )))
+                }
+            };
+        }
+        let previous_settings = lock_store(&self.store).settings().clone();
+        if !was_running {
+            lock_store(&self.store).set_core_kind(kind)?;
+            self.clear_delays();
+            return Ok(CoreSwitchResult {
+                kind,
+                previous_kind,
+                was_running: false,
+                switched: true,
+                started: false,
+                fallback_to_system_proxy: false,
+            });
+        }
+        if let Err(error) = self.resolve_core_path_for(kind) {
+            return Err(AppError::conflict(format!(
+                "目标核心未就绪，未切换核心类型：{}",
+                error.message
+            )));
+        }
+        let previous_was_tun = previous_settings.capture_mode == CaptureMode::Tun;
+        {
+            let _stop = self.stop_lock.lock().await;
+            if let Err(error) = self.stop_locked(true).await {
+                let state = if self.status().state == CoreState::Stopped {
+                    "原核心已停止"
+                } else {
+                    "原核心状态可能未完全停止"
+                };
+                return Err(AppError::conflict(format!(
+                    "停止原核心失败，未切换核心类型，{state}：{}",
+                    error.message
+                )));
+            }
+        }
+        let set_kind_result = lock_store(&self.store).set_core_kind(kind);
+        if let Err(error) = set_kind_result {
+            let rollback_store =
+                lock_store(&self.store).restore_settings_snapshot(previous_settings);
+            let rollback_start: AppResult<()> = match rollback_store {
+                Ok(()) => self.start_with_tun_fallback().await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            return Err(match rollback_start {
+                Ok(()) => AppError::conflict(format!(
+                    "切换核心类型失败：{}；已恢复启动原核心",
+                    error.message
+                )),
+                Err(rollback_error) => AppError::internal(format!(
+                    "切换核心类型失败：{}；原核心恢复启动失败：{}",
+                    error.message, rollback_error.message
+                )),
+            });
+        }
+        let mut fallback_to_system_proxy = false;
+        if previous_was_tun {
+            if let Err(error) =
+                lock_store(&self.store).set_capture_mode(CaptureMode::Tun)
+            {
+                self.add_log(
+                    &format!("恢复 TUN 模式失败，已回退为系统代理：{}", error.message),
+                    "warn",
+                );
+                fallback_to_system_proxy = true;
+            }
+        }
+        self.clear_delays();
+        match self.start_with_tun_fallback().await {
+            Ok(fell_back) => Ok(CoreSwitchResult {
+                kind,
+                previous_kind,
+                was_running: true,
+                switched: true,
+                started: true,
+                fallback_to_system_proxy: fallback_to_system_proxy || fell_back,
+            }),
+            Err(start_error) => {
+                let rollback_store =
+                    lock_store(&self.store).restore_settings_snapshot(previous_settings);
+                let rollback_start: AppResult<bool> = match rollback_store {
+                    Ok(()) => self.start_with_tun_fallback().await,
+                    Err(error) => Err(error),
+                };
+                Err(match rollback_start {
+                    Ok(fell_back) => {
+                        let suffix = if fell_back {
+                            "（TUN 回退为系统代理）"
+                        } else {
+                            ""
+                        };
+                        AppError::conflict(format!(
+                            "新核心 {} 启动失败：{}；已回滚到 {} 并恢复启动原核心{}",
+                            kind.label(),
+                            start_error.message,
+                            previous_kind.label(),
+                            suffix
+                        ))
+                    }
+                    Err(rollback_error) => AppError::internal(format!(
+                        "新核心 {} 启动失败：{}；回滚到 {} 失败：{}；当前核心已停止",
+                        kind.label(),
+                        start_error.message,
+                        previous_kind.label(),
+                        rollback_error.message
+                    )),
+                })
+            }
+        }
+    }
+
+    async fn request_switch_kind(
+        self: &Arc<Self>,
+        owner: u32,
+        owner_process_start: Option<String>,
+        kind: CoreKind,
+    ) -> AppResult<crate::daemon::CoreSwitchResultFile> {
+        if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+            return Err(AppError::conflict(format!(
+                "无法确认托管进程（PID {owner}）实例身份，已拒绝自动切换核心类型"
+            )));
+        }
+        let request = crate::daemon::write_switch_request(owner, kind.label())?;
+        let token = request.token.clone();
+        let deadline = Instant::now() + crate::daemon::SWITCH_TIMEOUT;
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(result) = crate::daemon::read_switch_result(&token) {
+                crate::daemon::clear_switch_result(&token);
+                crate::daemon::remove_switch_request(&request);
+                return Ok(result);
+            }
+            if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        crate::daemon::remove_switch_request(&request);
+        crate::daemon::clear_switch_result(&token);
+        Err(AppError::conflict(format!(
+            "托管进程在 {} 秒内未完成核心类型切换，请稍后重试或手动停止后切换",
+            crate::daemon::SWITCH_TIMEOUT.as_secs()
+        )))
     }
 
     async fn request_reload(
@@ -4088,7 +4610,7 @@ impl MihomoCore {
         }
         let port = self.runtime_port();
         if !self.is_busy() {
-            let result = self.stop_locked().await;
+            let result = self.stop_locked(true).await;
             if result.is_ok() && self.system_proxy.status().enabled {
                 return Err(AppError::internal(
                     "本地代理已停止，但系统代理未能确认还原，请手动检查系统代理设置",
@@ -4331,6 +4853,7 @@ impl MihomoCore {
     }
 
     pub async fn list_nodes(&self) -> Vec<PublicNode> {
+        self.hydrate_delays_from_persisted();
         let (proxies, selected_node) = {
             let store = lock_store(&self.store);
             (
@@ -4500,17 +5023,49 @@ impl MihomoCore {
         Ok(())
     }
 
-    pub async fn test_node(&self, name: &str) -> AppResult<TestResult> {
-        self.ensure_running().await?;
-        let result = self.test_node_ready(name).await?;
-        self.persist_delay_results(std::slice::from_ref(&result));
-        Ok(result)
+    async fn acquire_delay_test_lock(&self) -> AppResult<RuntimeFileLockGuard> {
+        let path = self.runtime_dir.join("delay-test.lock");
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        loop {
+            if let Some(guard) = crate::runtime_lock::try_acquire_runtime_file_lock(&path)? {
+                return Ok(guard);
+            }
+            if !self.is_running() {
+                return Err(AppError::conflict("核心当前未运行，已取消延迟检测"));
+            }
+            if Instant::now() >= deadline {
+                return Err(AppError::conflict("等待延迟检测锁超时，请稍后重试"));
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
-    async fn test_node_ready(&self, name: &str) -> AppResult<TestResult> {
+    pub async fn test_node(self: &Arc<Self>, name: &str) -> AppResult<TestResult> {
+        self.ensure_running().await?;
+        let _guard = self.acquire_delay_test_lock().await?;
+        match self.test_node_ready(name).await {
+            Ok(result) => {
+                self.persist_delay_results(std::slice::from_ref(&result));
+                Ok(result)
+            }
+            Err(error) => {
+                let failure = TestResult {
+                    name: name.to_string(),
+                    delay: None,
+                    alive: false,
+                };
+                self.persist_delay_results(std::slice::from_ref(&failure));
+                Err(error)
+            }
+        }
+    }
+
+    async fn test_node_ready(self: &Arc<Self>, name: &str) -> AppResult<TestResult> {
         self.ensure_node(name)?;
         if self.core_kind() == CoreKind::Xray {
-            let results = self.probe_xray_nodes(&[name.to_string()]).await?;
+            let results = self
+                .probe_xray_nodes(&[name.to_string()], "manual")
+                .await?;
             return match results.into_iter().next() {
                 Some(result) if result.alive => Ok(result),
                 _ => Err(AppError::bad_gateway("节点连接超时")),
@@ -4520,7 +5075,6 @@ impl MihomoCore {
         let runtime_name = tags
             .tag(name)
             .ok_or_else(|| AppError::not_found("节点不存在或已被订阅更新移除"))?;
-        let fingerprint = self.current_proxy_fingerprint(name);
         let controller = self.controller()?;
         let encoded: String =
             url::form_urlencoded::byte_serialize(runtime_name.as_bytes()).collect();
@@ -4538,15 +5092,6 @@ impl MihomoCore {
                     inner
                         .delays
                         .insert(name.to_string(), (Some(delay), true));
-                    if let Some(fingerprint) = fingerprint {
-                        inner.delay_tested_at.insert(
-                            name.to_string(),
-                            DelayRecord {
-                                tested_at: chrono::Local::now().timestamp(),
-                                fingerprint: Some(fingerprint),
-                            },
-                        );
-                    }
                 }
                 Ok(TestResult {
                     name: name.to_string(),
@@ -4563,6 +5108,7 @@ impl MihomoCore {
 
     pub async fn test_all(self: &Arc<Self>) -> AppResult<Vec<TestResult>> {
         self.ensure_running().await?;
+        let _guard = self.acquire_delay_test_lock().await?;
         let names: Vec<String> = {
             let store = lock_store(&self.store);
             store
@@ -4572,11 +5118,16 @@ impl MihomoCore {
                 .map(|proxy| proxy.name.clone())
                 .collect()
         };
-        self.test_names(names).await
+        self.test_names(names, "manual").await
     }
 
-    pub async fn test_due_all(self: &Arc<Self>, interval_secs: i64) -> AppResult<Vec<TestResult>> {
+    pub async fn test_due_all_triggered(
+        self: &Arc<Self>,
+        interval_secs: i64,
+        trigger: &str,
+    ) -> AppResult<Vec<TestResult>> {
         self.ensure_running().await?;
+        let _guard = self.acquire_delay_test_lock().await?;
         let all_names: Vec<String> = {
             let store = lock_store(&self.store);
             store
@@ -4589,44 +5140,118 @@ impl MihomoCore {
         let tested_at = self.load_delay_tested_at();
         let now = chrono::Local::now().timestamp();
         let interval_secs = interval_secs.max(1);
+        let threshold = interval_secs.saturating_sub(2).max(1);
         let names: Vec<String> = all_names
             .into_iter()
             .filter(|name| {
                 tested_at
                     .get(name)
-                    .is_none_or(|at| now.saturating_sub(*at) >= interval_secs)
+                    .is_none_or(|at| now.saturating_sub(*at) >= threshold)
             })
             .collect();
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        self.test_names(names).await
+        self.test_names(names, trigger).await
     }
 
-    async fn test_names(self: &Arc<Self>, names: Vec<String>) -> AppResult<Vec<TestResult>> {
-        let results: Vec<TestResult> = if self.core_kind() == CoreKind::Xray {
-            self.probe_xray_nodes(&names).await?
-        } else {
-            let stream = futures_util::stream::iter(names.into_iter().map(|name| {
-                let core = self.clone();
-                async move {
-                    match core.test_node_ready(&name).await {
-                        Ok(result) => result,
-                        Err(_) => TestResult {
-                            name,
-                            delay: None,
-                            alive: false,
-                        },
-                    }
+    async fn test_names(
+        self: &Arc<Self>,
+        names: Vec<String>,
+        trigger: &str,
+    ) -> AppResult<Vec<TestResult>> {
+        if self.core_kind() == CoreKind::Xray {
+            return self.probe_xray_nodes(&names, trigger).await;
+        }
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut round = DelayTestRound::start(self, trigger, names.len());
+        let mut results: Vec<TestResult> = Vec::with_capacity(names.len());
+        let stream = futures_util::stream::iter(names.into_iter().map(|name| {
+            let core = self.clone();
+            async move {
+                match core.test_node_ready(&name).await {
+                    Ok(result) => result,
+                    Err(_) => TestResult {
+                        name,
+                        delay: None,
+                        alive: false,
+                    },
                 }
-            }))
-            .buffer_unordered(TEST_CONCURRENCY);
-            stream.collect().await
-        };
-        self.persist_delay_results(&results);
-        let nodes = self.list_nodes().await;
-        let _ = self.events.send(CoreEvent::Nodes(nodes));
+            }
+        }))
+        .buffer_unordered(TEST_CONCURRENCY);
+        tokio::pin!(stream);
+        while let Some(result) = stream.next().await {
+            results.push(result.clone());
+            round.record(self, result);
+        }
+        round.finish(self);
         Ok(results)
+    }
+
+    fn start_delay_progress(&self, progress: &crate::delay_progress::DelayTestProgress) {
+        match crate::delay_progress::start_run(&self.runtime_dir, progress) {
+            Ok(true) | Ok(false) => {}
+            Err(error) => eprintln!("[vpn-cc] 保存延迟检测进度失败：{}", error.message),
+        }
+    }
+
+    fn write_delay_progress(&self, progress: &crate::delay_progress::DelayTestProgress) {
+        if let Err(error) = crate::delay_progress::update_run(&self.runtime_dir, progress) {
+            eprintln!("[vpn-cc] 保存延迟检测进度失败：{}", error.message);
+        }
+    }
+
+    pub fn delay_test_progress(&self) -> crate::delay_progress::DelayTestProgress {
+        crate::delay_progress::read(&self.runtime_dir)
+    }
+
+    pub fn delay_test_progress_signature(&self) -> String {
+        let progress = self.delay_test_progress();
+        serde_json::to_string(&progress).unwrap_or_default()
+    }
+
+    fn public_nodes_snapshot(&self) -> Vec<PublicNode> {
+        self.hydrate_delays_from_persisted();
+        let (proxies, selected_node) = {
+            let store = lock_store(&self.store);
+            (
+                store.settings().proxies.clone(),
+                store.settings().selected_node.clone(),
+            )
+        };
+        let mut nodes: Vec<PublicNode> = proxies
+            .iter()
+            .map(|proxy| public_proxy(proxy, &selected_node))
+            .collect();
+        let inner = self.lock();
+        for node in nodes.iter_mut() {
+            if let Some((delay, alive)) = inner.delays.get(&node.name) {
+                node.delay = *delay;
+                node.alive = Some(*alive);
+            }
+        }
+        nodes
+    }
+
+    fn emit_nodes_throttled(&self, force: bool) {
+        {
+            let mut gate = self
+                .node_emit_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            if !force
+                && gate.is_some_and(|last| now.duration_since(last) < Duration::from_millis(250))
+            {
+                return;
+            }
+            *gate = Some(now);
+        }
+        let nodes = self.public_nodes_snapshot();
+        let _ = self.events.send(CoreEvent::Nodes(nodes));
     }
 
     fn current_proxy_fingerprints(&self) -> HashMap<String, String> {
@@ -4639,16 +5264,6 @@ impl MihomoCore {
             .collect()
     }
 
-    fn current_proxy_fingerprint(&self, name: &str) -> Option<String> {
-        let store = lock_store(&self.store);
-        store
-            .settings()
-            .proxies
-            .iter()
-            .find(|proxy| proxy.name == name)
-            .map(proxy_fingerprint)
-    }
-
     fn load_delay_tested_at(&self) -> HashMap<String, i64> {
         let current = self.current_proxy_fingerprints();
         let _guard = match acquire_delay_state_lock(&self.runtime_dir) {
@@ -4659,7 +5274,9 @@ impl MihomoCore {
                 return inner
                     .delay_tested_at
                     .iter()
-                    .map(|(name, record)| (name.clone(), record.tested_at))
+                    .filter_map(|(name, record)| {
+                        record_success_at(record).map(|at| (name.clone(), at))
+                    })
                     .collect();
             }
         };
@@ -4675,24 +5292,63 @@ impl MihomoCore {
         let mut inner = self.lock();
         prune_delay_entries(&mut inner.delay_tested_at, &current);
         for (name, record) in persisted {
+            let apply = inner
+                .delay_tested_at
+                .get(&name)
+                .is_none_or(|existing| record.tested_at >= existing.tested_at);
+            if apply && record_has_result(&record) {
+                apply_delay_record(&mut inner.delays, &name, &record);
+            }
             merge_delay_record(&mut inner.delay_tested_at, name, record);
         }
         inner
             .delay_tested_at
             .iter()
-            .map(|(name, record)| (name.clone(), record.tested_at))
+            .filter_map(|(name, record)| record_success_at(record).map(|at| (name.clone(), at)))
             .collect()
     }
 
-    fn persist_delay_results(&self, results: &[TestResult]) {
+    fn hydrate_delays_from_persisted(&self) {
         let current = self.current_proxy_fingerprints();
-        let now = chrono::Local::now().timestamp();
-        let updates: HashMap<String, i64> = results
+        let persisted = read_delay_state(&self.runtime_dir);
+        if persisted.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        prune_delay_entries(&mut inner.delay_tested_at, &current);
+        for (name, mut record) in persisted {
+            let Some(fingerprint) = current.get(&name) else {
+                continue;
+            };
+            match record.fingerprint.as_deref() {
+                Some(existing) if existing != fingerprint => continue,
+                None => record.fingerprint = Some(fingerprint.clone()),
+                Some(_) => {}
+            }
+            if !record_has_result(&record) {
+                continue;
+            }
+            let apply = inner
+                .delay_tested_at
+                .get(&name)
+                .is_none_or(|existing| record.tested_at >= existing.tested_at);
+            if apply {
+                apply_delay_record(&mut inner.delays, &name, &record);
+            }
+            merge_delay_record(&mut inner.delay_tested_at, name, record);
+        }
+    }
+
+    fn persist_delay_results(&self, results: &[TestResult]) {
+        self.persist_delay_results_at(results, chrono::Local::now().timestamp());
+    }
+
+    fn persist_delay_results_at(&self, results: &[TestResult], tested_at: i64) {
+        let current = self.current_proxy_fingerprints();
+        let updates: HashMap<String, (Option<u32>, bool)> = results
             .iter()
-            .filter(|result| {
-                result.alive && result.delay.is_some() && current.contains_key(&result.name)
-            })
-            .map(|result| (result.name.clone(), now))
+            .filter(|result| current.contains_key(&result.name))
+            .map(|result| (result.name.clone(), (result.delay, result.alive)))
             .collect();
         if updates.is_empty() {
             return;
@@ -4719,33 +5375,55 @@ impl MihomoCore {
                     merge_delay_record(&mut persisted, name.clone(), record);
                 }
             }
-            for (name, tested_at) in &updates {
+            for (name, (delay, alive)) in &updates {
                 let Some(fingerprint) = current.get(name) else {
                     continue;
                 };
-                match persisted.get_mut(name) {
-                    Some(entry) => {
-                        if *tested_at > entry.tested_at {
-                            entry.tested_at = *tested_at;
-                        }
-                        entry.fingerprint = Some(fingerprint.clone());
-                    }
-                    None => {
-                        persisted.insert(
-                            name.clone(),
-                            DelayRecord {
-                                tested_at: *tested_at,
-                                fingerprint: Some(fingerprint.clone()),
-                            },
-                        );
-                    }
+                if persisted
+                    .get(name)
+                    .is_some_and(|entry| entry.tested_at > tested_at)
+                {
+                    continue;
                 }
+                let success = *alive && delay.is_some();
+                let previous_success = persisted
+                    .get(name)
+                    .and_then(record_success_at)
+                    .or_else(|| {
+                        let inner = self.lock();
+                        inner
+                            .delay_tested_at
+                            .get(name)
+                            .and_then(record_success_at)
+                    });
+                let success_at = if success {
+                    Some(tested_at)
+                } else {
+                    previous_success
+                };
+                persisted.insert(
+                    name.clone(),
+                    DelayRecord {
+                        tested_at,
+                        success_at,
+                        fingerprint: Some(fingerprint.clone()),
+                        delay: *delay,
+                        alive: Some(*alive),
+                    },
+                );
             }
             crate::store::atomic_write_json_compact(&delay_state_path(&self.runtime_dir), &persisted)?;
             let mut inner = self.lock();
             prune_delay_entries(&mut inner.delay_tested_at, &current);
-            for (name, record) in persisted {
-                merge_delay_record(&mut inner.delay_tested_at, name, record);
+            for (name, record) in &persisted {
+                let apply = inner
+                    .delay_tested_at
+                    .get(name)
+                    .is_none_or(|existing| record.tested_at >= existing.tested_at);
+                if apply && record_has_result(record) {
+                    apply_delay_record(&mut inner.delays, name, record);
+                }
+                merge_delay_record(&mut inner.delay_tested_at, name.clone(), record.clone());
             }
             Ok(())
         })();
@@ -4772,6 +5450,12 @@ impl MihomoCore {
                 "warn",
             );
         }
+        if let Err(error) = crate::delay_progress::remove(&self.runtime_dir) {
+            self.add_log(
+                &format!("清理延迟检测进度失败：{}", error.message),
+                "warn",
+            );
+        }
     }
 
     pub fn clear_delays(&self) {
@@ -4783,9 +5467,14 @@ impl MihomoCore {
         if let Ok(_guard) = acquire_delay_state_lock(&self.runtime_dir) {
             let _ = std::fs::remove_file(delay_state_path(&self.runtime_dir));
         }
+        let _ = crate::delay_progress::remove(&self.runtime_dir);
     }
 
-    async fn probe_xray_nodes(&self, names: &[String]) -> AppResult<Vec<TestResult>> {
+    async fn probe_xray_nodes(
+        self: &Arc<Self>,
+        names: &[String],
+        trigger: &str,
+    ) -> AppResult<Vec<TestResult>> {
         let proxies: Vec<crate::config::Proxy> = {
             let store = lock_store(&self.store);
             let all = &store.settings().proxies;
@@ -4798,18 +5487,22 @@ impl MihomoCore {
             return Ok(Vec::new());
         }
         let executable = self.resolve_core_path()?;
-        let mut results: Vec<TestResult> = Vec::with_capacity(proxies.len());
+        let total = proxies.len();
+        let mut round = DelayTestRound::start(self, trigger, total);
+        let mut results: Vec<TestResult> = Vec::with_capacity(total);
         let mut pending: Vec<crate::config::Proxy> = Vec::new();
         for proxy in proxies {
             if crate::config::xray::supports_proxy(&proxy) {
                 pending.push(proxy);
             } else {
                 self.lock().delays.insert(proxy.name.clone(), (None, false));
-                results.push(TestResult {
+                let result = TestResult {
                     name: proxy.name,
                     delay: None,
                     alive: false,
-                });
+                };
+                results.push(result.clone());
+                round.record(self, result);
             }
         }
         let mut index = 0usize;
@@ -4817,44 +5510,40 @@ impl MihomoCore {
             let end = (index + XRAY_PROBE_BATCH).min(pending.len());
             let batch: Vec<crate::config::Proxy> = pending[index..end].to_vec();
             index = end;
-            let values = match self.xray_probe_batch(&executable, &batch).await {
-                Ok(values) => values,
-                Err(error) => {
-                    self.add_log(&format!("xray 端到端测速不可用：{}", error.message), "warn");
-                    for proxy in &pending[index - batch.len()..] {
-                        self.lock().delays.insert(proxy.name.clone(), (None, false));
-                        results.push(TestResult {
-                            name: proxy.name.clone(),
-                            delay: None,
-                            alive: false,
-                        });
+            let probe_result = self
+                .xray_probe_batch(&executable, &batch, |offset, delay| {
+                    let proxy = &batch[offset];
+                    {
+                        let mut inner = self.lock();
+                        inner
+                            .delays
+                            .insert(proxy.name.clone(), (delay, delay.is_some()));
                     }
-                    break;
+                    let result = TestResult {
+                        name: proxy.name.clone(),
+                        delay,
+                        alive: delay.is_some(),
+                    };
+                    results.push(result.clone());
+                    round.record(self, result);
+                })
+                .await;
+            if let Err(error) = probe_result {
+                self.add_log(&format!("xray 端到端测速不可用：{}", error.message), "warn");
+                for proxy in &pending[index - batch.len()..] {
+                    self.lock().delays.insert(proxy.name.clone(), (None, false));
+                    let result = TestResult {
+                        name: proxy.name.clone(),
+                        delay: None,
+                        alive: false,
+                    };
+                    results.push(result.clone());
+                    round.record(self, result);
                 }
-            };
-            for (proxy, delay) in batch.iter().zip(values) {
-                {
-                    let mut inner = self.lock();
-                    if delay.is_some() {
-                        inner.delay_tested_at.insert(
-                            proxy.name.clone(),
-                            DelayRecord {
-                                tested_at: chrono::Local::now().timestamp(),
-                                fingerprint: Some(proxy_fingerprint(proxy)),
-                            },
-                        );
-                    }
-                    inner
-                        .delays
-                        .insert(proxy.name.clone(), (delay, delay.is_some()));
-                }
-                results.push(TestResult {
-                    name: proxy.name.clone(),
-                    delay,
-                    alive: delay.is_some(),
-                });
+                break;
             }
         }
+        round.finish(self);
         Ok(results)
     }
 
@@ -4862,6 +5551,7 @@ impl MihomoCore {
         &self,
         executable: &Path,
         proxies: &[crate::config::Proxy],
+        mut on_result: impl FnMut(usize, Option<u32>) + Send,
     ) -> AppResult<Vec<Option<u32>>> {
         let ports = allocate_ports(proxies.len())?;
         let schema = XraySchema::from_version(
@@ -4909,17 +5599,17 @@ impl MihomoCore {
         }
         let mut values: Vec<Option<u32>> = vec![None; proxies.len()];
         let targets: Vec<(usize, u16)> = ports.iter().enumerate().map(|(i, p)| (i, *p)).collect();
-        let probes =
+        let mut probes =
             futures_util::stream::iter(targets.into_iter().map(|(index, port)| async move {
                 let delay = probe_through_proxy(port, Duration::from_secs(5)).await.ok();
                 (index, delay)
             }))
             .buffer_unordered(TEST_CONCURRENCY);
-        let collected: Vec<(usize, Option<u32>)> = probes.collect().await;
-        for (index, delay) in collected {
+        while let Some((index, delay)) = probes.next().await {
             if let Some(slot) = values.get_mut(index) {
                 *slot = delay;
             }
+            on_result(index, delay);
         }
         let _ = instance.child.start_kill();
         let _ = instance.child.wait().await;
@@ -5029,6 +5719,116 @@ impl MihomoCore {
         result
     }
 
+    fn accumulate_proxy_totals(&self, rows: &[ConnectionRow]) -> (u64, u64) {
+        let mut inner = self.lock();
+        let proxied: HashSet<&str> = rows
+            .iter()
+            .filter(|row| via_proxy(&row.chains))
+            .map(|row| row.id.as_str())
+            .collect();
+        for row in rows.iter().filter(|row| proxied.contains(row.id.as_str())) {
+            let seen = inner.proxy_seen.entry(row.id.clone()).or_insert((0, 0));
+            let upload_delta = row.upload.saturating_sub(seen.0);
+            let download_delta = row.download.saturating_sub(seen.1);
+            seen.0 = seen.0.max(row.upload);
+            seen.1 = seen.1.max(row.download);
+            inner.proxy_upload_total = inner.proxy_upload_total.saturating_add(upload_delta);
+            inner.proxy_download_total =
+                inner.proxy_download_total.saturating_add(download_delta);
+        }
+        inner
+            .proxy_seen
+            .retain(|id, _| proxied.contains(id.as_str()));
+        (inner.proxy_upload_total, inner.proxy_download_total)
+    }
+
+    fn xray_connections_summary(&self) -> ConnectionSummary {
+        let ttl = self.xray_conn_ttl();
+        let now = Instant::now();
+        if self.lock().pid.is_none() {
+            let snapshot = self.read_xray_snapshot();
+            return ConnectionSummary {
+                upload_total: snapshot.upload_total,
+                download_total: snapshot.download_total,
+                count: snapshot.connections.len(),
+            };
+        }
+        let inner = self.lock();
+        let count = inner
+            .xray_conns
+            .iter()
+            .filter(|conn| now.duration_since(conn.at) <= ttl)
+            .count();
+        ConnectionSummary {
+            upload_total: inner.xray_upload_total,
+            download_total: inner.xray_download_total,
+            count,
+        }
+    }
+
+    fn accumulate_proxy_items(&self, items: &[serde_json::Value]) -> (u64, u64) {
+        let mut inner = self.lock();
+        let proxied: HashSet<&str> = items
+            .iter()
+            .filter(|item| item_chains_via_proxy(item))
+            .filter_map(|item| item.get("id").and_then(|value| value.as_str()))
+            .collect();
+        for item in items.iter().filter(|item| {
+            item_chains_via_proxy(item)
+                && item
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|id| proxied.contains(id))
+        }) {
+            let Some(id) = item.get("id").and_then(|value| value.as_str()) else {
+                continue;
+            };
+            let upload = item.get("upload").and_then(|value| value.as_u64()).unwrap_or(0);
+            let download = item
+                .get("download")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            let seen = inner.proxy_seen.entry(id.to_string()).or_insert((0, 0));
+            let upload_delta = upload.saturating_sub(seen.0);
+            let download_delta = download.saturating_sub(seen.1);
+            seen.0 = seen.0.max(upload);
+            seen.1 = seen.1.max(download);
+            inner.proxy_upload_total = inner.proxy_upload_total.saturating_add(upload_delta);
+            inner.proxy_download_total =
+                inner.proxy_download_total.saturating_add(download_delta);
+        }
+        inner
+            .proxy_seen
+            .retain(|id, _| proxied.contains(id.as_str()));
+        (inner.proxy_upload_total, inner.proxy_download_total)
+    }
+
+    pub async fn get_connections_summary(&self) -> ConnectionSummary {
+        if !self.is_running() {
+            return ConnectionSummary::default();
+        }
+        if self.core_kind() == CoreKind::Xray {
+            return self.xray_connections_summary();
+        }
+        let Ok(controller) = self.controller() else {
+            return ConnectionSummary::default();
+        };
+        let Ok(data) = controller.get("/connections", Duration::from_secs(6)).await else {
+            return ConnectionSummary::default();
+        };
+        let items = data
+            .get("connections")
+            .and_then(|value| value.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let (upload_total, download_total) = self.accumulate_proxy_items(items);
+        ConnectionSummary {
+            upload_total,
+            download_total,
+            count: items.len(),
+        }
+    }
+
     pub async fn get_connections(&self) -> Connections {
         if !self.is_running() {
             return Connections::default();
@@ -5064,28 +5864,7 @@ impl MihomoCore {
                 }
             }
         }
-        let (upload_total, download_total) = {
-            let mut inner = self.lock();
-            let proxied: HashSet<&str> = rows
-                .iter()
-                .filter(|row| via_proxy(&row.chains))
-                .map(|row| row.id.as_str())
-                .collect();
-            for row in rows.iter().filter(|row| proxied.contains(row.id.as_str())) {
-                let seen = inner.proxy_seen.entry(row.id.clone()).or_insert((0, 0));
-                let upload_delta = row.upload.saturating_sub(seen.0);
-                let download_delta = row.download.saturating_sub(seen.1);
-                seen.0 = seen.0.max(row.upload);
-                seen.1 = seen.1.max(row.download);
-                inner.proxy_upload_total = inner.proxy_upload_total.saturating_add(upload_delta);
-                inner.proxy_download_total =
-                    inner.proxy_download_total.saturating_add(download_delta);
-            }
-            inner
-                .proxy_seen
-                .retain(|id, _| proxied.contains(id.as_str()));
-            (inner.proxy_upload_total, inner.proxy_download_total)
-        };
+        let (upload_total, download_total) = self.accumulate_proxy_totals(&rows);
         sort_connections(&mut rows);
         let connections = rows.into_iter().take(MAX_CONNECTIONS).collect();
         Connections {
@@ -5299,6 +6078,26 @@ fn via_proxy(chains: &[String]) -> bool {
                 "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
             )
         })
+}
+
+fn item_chains_via_proxy(item: &serde_json::Value) -> bool {
+    let Some(chains) = item.get("chains").and_then(|value| value.as_array()) else {
+        return false;
+    };
+    let mut any = false;
+    for value in chains {
+        let Some(name) = value.as_str() else {
+            continue;
+        };
+        any = true;
+        if matches!(
+            name,
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+        ) {
+            return false;
+        }
+    }
+    any
 }
 
 fn sort_connections(rows: &mut [ConnectionRow]) {
@@ -5696,7 +6495,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vpn-cc-core-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建临时目录");
-        let store = Arc::new(Mutex::new(Store::in_directory(&dir).expect("加载设置")));
+        let store = Arc::new(Mutex::new(Store::load(None, Some(dir.as_path())).expect("加载设置")));
         let core = MihomoCore::new(
             store,
             CoreOptions {
@@ -5716,12 +6515,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         let store = Arc::new(Mutex::new(
-            Store::in_directory(&dir).expect("加载设置"),
+            Store::load(None, Some(dir.as_path())).expect("加载设置"),
         ));
         lock_store(&store)
             .set_capture_mode(CaptureMode::Tun)
             .expect("写入 TUN 模式");
-        let mut external = Store::in_directory(&dir).expect("外部加载设置");
+        let mut external = Store::load(None, Some(dir.as_path())).expect("外部加载设置");
         external
             .set_capture_mode(CaptureMode::SystemProxy)
             .expect("外部还原为系统代理");
@@ -5734,7 +6533,7 @@ mod tests {
         );
         core.reset_tun_capture_mode().expect("外部已还原时不应冲突");
         assert_eq!(
-            Store::in_directory(&dir)
+            Store::load(None, Some(dir.as_path()))
                 .expect("重新加载设置")
                 .settings()
                 .capture_mode,
@@ -5750,21 +6549,30 @@ mod tests {
                 "A".to_string(),
                 DelayRecord {
                     tested_at: 1,
+                    success_at: None,
                     fingerprint: Some("old".to_string()),
+                    delay: None,
+                    alive: None,
                 },
             ),
             (
                 "B".to_string(),
                 DelayRecord {
                     tested_at: 2,
+                    success_at: None,
                     fingerprint: Some("fp-b".to_string()),
+                    delay: None,
+                    alive: None,
                 },
             ),
             (
                 "C".to_string(),
                 DelayRecord {
                     tested_at: 3,
+                    success_at: None,
                     fingerprint: None,
+                    delay: None,
+                    alive: None,
                 },
             ),
         ]);

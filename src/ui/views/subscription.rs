@@ -528,6 +528,7 @@ fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
             store.delay_next_test_at(),
         )
     };
+    let progress = app.core.delay_test_progress();
     let mut spans: Vec<Span> = vec![Span::raw(" ")];
     for (index, (value, label)) in [
         (15u32, "15 分钟"),
@@ -542,9 +543,26 @@ fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
         }
         spans.push(chip_span(theme, current == value, label));
     }
+    let progress_line = if progress.testing {
+        format!(
+            " 正在检测：{}/{}（可用 {}，失败 {}）",
+            progress.completed, progress.total, progress.alive, progress.failed
+        )
+    } else if let Some(finished_at) = progress.finished_at.as_deref() {
+        format!(" 上次完成：{}", format_next_refresh_at(Some(finished_at)))
+    } else {
+        String::new()
+    };
     let lines = vec![
         Line::from(spans),
-        Line::from(""),
+        Line::from(Span::styled(
+            progress_line,
+            Style::default().fg(if progress.testing {
+                theme.accent
+            } else {
+                theme.muted
+            }),
+        )),
         Line::from(Span::styled(
             format!(
                 " 下次检测时间：{}",
@@ -589,11 +607,12 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
     if inner.height == 0 {
         return;
     }
-    let (current, next_refresh) = {
+    let (current, next_refresh, last_completed) = {
         let store = lock_store(&app.store);
         (
             store.settings().subscription_refresh_hours,
             store.subscription_next_refresh_at(),
+            store.subscription_last_completed_at(),
         )
     };
     let compact = inner.width < 47;
@@ -630,9 +649,27 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
             spans.push(chip_span(theme, selected, label));
         }
     }
+    let progress = crate::subscription_progress::read(&crate::paths::runtime_dir());
+    let status_line = if progress.refreshing {
+        Line::from(Span::styled(
+            format!(
+                " 正在刷新：{}/{}（成功 {}，失败 {}）",
+                progress.completed, progress.total, progress.succeeded, progress.failed
+            ),
+            Style::default().fg(theme.accent),
+        ))
+    } else {
+        Line::from(Span::styled(
+            format!(
+                " 上次完成：{}",
+                format_next_refresh_at(last_completed.as_deref())
+            ),
+            Style::default().fg(theme.muted),
+        ))
+    };
     let lines = vec![
         Line::from(spans),
-        Line::from(""),
+        status_line,
         Line::from(Span::styled(
             format!(
                 " 下次刷新时间：{}",

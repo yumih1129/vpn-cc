@@ -68,17 +68,6 @@ fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-pub fn supported_rule_kinds() -> &'static [&'static str] {
-    crate::config::rule_support(CoreKind::SingBox)
-}
-
-pub fn unsupported_rule_kinds(rules: &[String]) -> Vec<(String, usize)> {
-    crate::config::check_rules(CoreKind::SingBox, rules)
-        .into_iter()
-        .map(|issue| (issue.kind, issue.count))
-        .collect()
-}
-
 fn opt_str(proxy: &Proxy, key: &str) -> Option<String> {
     proxy.options.get(key).and_then(|value| match value {
         Value::String(text) if !text.is_empty() => Some(text.clone()),
@@ -1133,10 +1122,6 @@ fn build_dns(dns: &DnsOptions, rule_set_tags: &[String], schema: SingBoxSchema) 
 
 pub fn supports_proxy(proxy: &Proxy) -> bool {
     build_outbound(proxy, "probe").is_some()
-}
-
-pub fn create_singbox_config(proxies: &[Proxy], options: &SingBoxOptions) -> AppResult<Value> {
-    create_singbox_config_with_runtime_dir(Path::new("."), proxies, options)
 }
 
 pub fn create_singbox_config_with_runtime_dir(

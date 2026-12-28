@@ -184,6 +184,10 @@ export function CoreView({
 
   const coreRunning = status.core.running
   const coreLocked = status.core.state !== 'stopped' || status.core.busy
+  const coreKindLocked =
+    status.core.busy ||
+    status.core.state === 'starting' ||
+    status.core.state === 'stopping'
   const coreActionDisabled =
     coreBusy !== null ||
     status.core.busy ||
@@ -578,7 +582,7 @@ export function CoreView({
   const mirrorModeBusy = MIRROR_MODES.some((mode) => isBusy(`mirror-mode-${mode.value}`))
 
   const cycleCoreKind = (delta: 1 | -1) => {
-    if (coreSwitchBusy || coreLocked || coreList.length === 0) return
+    if (coreSwitchBusy || coreKindLocked || coreList.length === 0) return
     const current = Math.max(
       0,
       coreList.findIndex((core) => core.kind === config.coreType),
@@ -740,6 +744,7 @@ export function CoreView({
     config.mirrorMode,
     connected,
     coreActionDisabled,
+    coreKindLocked,
     coreList,
     coreLocked,
     data.jobs,
@@ -776,7 +781,7 @@ export function CoreView({
                     key={core.kind}
                     size="sm"
                     variant={selected ? 'default' : 'outline'}
-                    disabled={coreLocked || coreSwitchBusy}
+                    disabled={coreKindLocked || coreSwitchBusy}
                     onClick={() => {
                       if (selected) return
                       void run(`use-${core.kind}`, () => api.useCore(core.kind))
@@ -820,7 +825,7 @@ export function CoreView({
           </div>
           {coreRunning && (
             <p className="text-xs text-muted-foreground">
-              核心运行中，切换核心类型、修改核心目录与监听端口前请先停止核心。
+              核心运行中，切换核心类型会先停止当前核心，再启动新核心；修改核心目录与监听端口前请先停止核心。
             </p>
           )}
         </CardContent>
@@ -1279,7 +1284,7 @@ export function CoreView({
                                 size="icon"
                                 variant="ghost"
                                 className={cn(core.active && 'text-emerald-500 disabled:opacity-100')}
-                                disabled={rowUseBusy || coreLocked || core.active}
+                                disabled={rowUseBusy || coreKindLocked || coreSwitchBusy || core.active}
                                 onClick={() =>
                                   void run(`use-${core.kind}`, () => api.useCore(core.kind))
                                 }

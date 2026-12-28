@@ -122,11 +122,13 @@ export const api = {
   clearLogs: () => post<{ ok: boolean; message?: string }>('/logs/clear'),
   startCore: () => post('/core/start'),
   stopCore: () =>
-    post<{ ok: boolean; state?: string; proxyRestored?: boolean; message?: string }>(
-      '/core/stop',
-      undefined,
-      { allowOkFalse: true },
-    ),
+    post<{
+      ok: boolean
+      state?: string
+      coreStopped?: boolean
+      proxyRestored?: boolean
+      message?: string
+    }>('/core/stop', undefined, { allowOkFalse: true }),
   exitWeb: () =>
     post<{ ok: boolean; message?: string; core?: any }>('/web/exit'),
   confirmExitWeb: () => post<{ ok: boolean; message?: string }>('/web/exit/confirm'),

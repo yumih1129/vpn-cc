@@ -8,13 +8,16 @@ use ratatui::widgets::TableState;
 
 use crate::config::{CaptureMode, ProxyMode, PublicNode};
 use crate::core::asset::{self, AssetStatus};
-use crate::core::{Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry, MihomoCore};
+use crate::core::{
+    ConnectionSummary, Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry,
+    MihomoCore,
+};
 use crate::editor;
 use crate::error::AppResult;
 use crate::paths;
 use crate::platform_info::PlatformInfo;
 use crate::store::{lock_store, Store, SubscriptionEntry, MAX_SUBSCRIPTIONS};
-use crate::subscription::fetch_subscription;
+use crate::subscription::{fetch_subscription_with_policy, SubscriptionFetchPolicy};
 use crate::ui::theme::Theme;
 
 pub const TRAFFIC_SAMPLES: usize = 60;
@@ -81,13 +84,6 @@ impl View {
 
     pub fn previous(self) -> View {
         View::from_index((self.index() + View::ALL.len() - 1) % View::ALL.len())
-    }
-
-    pub fn from_shortcut(digit: char) -> Option<View> {
-        digit
-            .to_digit(10)
-            .filter(|number| *number >= 1)
-            .and_then(|number| View::ALL.get(number as usize - 1).copied())
     }
 }
 
@@ -380,6 +376,7 @@ pub struct BackgroundResult {
     pub install_failed: Option<(InstallTarget, String)>,
     pub update_versions: Option<UpdateCheckOutcome>,
     pub rules_saved: bool,
+    pub core_kind_changed: bool,
 }
 
 pub type BackgroundFuture = Pin<Box<dyn Future<Output = BackgroundResult> + Send>>;
@@ -416,6 +413,7 @@ pub struct App {
     pub status_filter: StatusFilter,
     pub sort: SortMode,
     pub conns: Connections,
+    pub conn_summary: ConnectionSummary,
     pub conn_selected: usize,
     pub conn_table: TableState,
     pub logs: VecDeque<LogEntry>,
@@ -495,6 +493,7 @@ impl App {
             status_filter: StatusFilter::All,
             sort: SortMode::Default,
             conns: Connections::default(),
+            conn_summary: ConnectionSummary::default(),
             conn_selected: 0,
             conn_table: TableState::default(),
             logs: VecDeque::new(),
@@ -577,6 +576,12 @@ impl App {
         self.clamp_selection();
     }
 
+    pub fn handle_core_kind_changed(&mut self) {
+        self.reset_core_runtime_state();
+        self.reload_core_stamp();
+        self.invalidate_lan();
+    }
+
     pub fn sync_external_status(&mut self, status: CoreStatus) -> bool {
         let changed =
             runtime_state_changed(self.status.state, self.status.pid, status.state, status.pid)
@@ -601,6 +606,7 @@ impl App {
 
     fn clear_runtime_activity(&mut self) {
         self.conns = Connections::default();
+        self.conn_summary = ConnectionSummary::default();
         self.conn_selected = 0;
         self.current_up = 0;
         self.current_down = 0;
@@ -840,6 +846,11 @@ impl App {
         if !self.status.running {
             return;
         }
+        self.conn_summary = ConnectionSummary {
+            upload_total: conns.upload_total,
+            download_total: conns.download_total,
+            count: conns.connections.len(),
+        };
         self.conns = conns;
         if self.conns.connections.is_empty() {
             self.conn_selected = 0;
@@ -848,11 +859,23 @@ impl App {
         }
     }
 
+    pub fn apply_conn_summary(&mut self, summary: ConnectionSummary) {
+        if !self.status.running {
+            return;
+        }
+        self.conn_summary = summary;
+    }
+
     pub async fn sync_core(&mut self) {
         self.status = self.core.status();
         self.core_available = self.core.resolve_core_path().is_ok();
         self.nodes = self.core.list_nodes().await;
         self.conns = self.core.get_connections().await;
+        self.conn_summary = ConnectionSummary {
+            upload_total: self.conns.upload_total,
+            download_total: self.conns.download_total,
+            count: self.conns.connections.len(),
+        };
         self.clamp_selection();
     }
 
@@ -1144,19 +1167,27 @@ impl App {
                 self.nodes = nodes;
                 self.clamp_selection();
             }
-            CoreEvent::Log(entry) => {
-                if entry.epoch > self.log_epoch {
-                    self.log_epoch = entry.epoch;
-                    self.logs.clear();
-                }
-                if entry.epoch < self.log_epoch {
-                    return;
-                }
-                self.logs.push_front(entry);
-                while self.logs.len() > MAX_LOG_LINES {
-                    self.logs.pop_back();
-                }
-            }
+            CoreEvent::Log(entry) => self.apply_log_entry(entry),
+        }
+    }
+
+    fn apply_log_entry(&mut self, entry: LogEntry) {
+        if entry.epoch > self.log_epoch {
+            self.log_epoch = entry.epoch;
+            self.logs.clear();
+        }
+        if entry.epoch < self.log_epoch {
+            return;
+        }
+        self.logs.push_front(entry);
+        while self.logs.len() > MAX_LOG_LINES {
+            self.logs.pop_back();
+        }
+    }
+
+    pub fn apply_logs(&mut self, entries: Vec<LogEntry>) {
+        for entry in entries {
+            self.apply_log_entry(entry);
         }
     }
 
@@ -1905,9 +1936,6 @@ impl App {
             }
             KeyCode::Up | KeyCode::Char('k') => self.core_focus = self.core_focus.previous(),
             KeyCode::Left | KeyCode::Right if self.core_focus == CoreField::Kind => {
-                if self.core_locked("切换核心类型") {
-                    return Vec::new();
-                }
                 let current = self.current_core_kind();
                 let next = if key.code == KeyCode::Left {
                     current.previous()
@@ -1918,9 +1946,6 @@ impl App {
             }
             KeyCode::Enter => match self.core_focus {
                 CoreField::Kind => {
-                    if self.core_locked("切换核心类型") {
-                        return Vec::new();
-                    }
                     return vec![AppCommand::SetCoreKind(self.current_core_kind().next())];
                 }
                 CoreField::Dir => {
@@ -2586,8 +2611,7 @@ impl App {
             };
         }
         let _settings_guard = match &command {
-            AppCommand::SetCoreKind(_)
-            | AppCommand::SetProxyPort(_)
+            AppCommand::SetProxyPort(_)
             | AppCommand::SetCoreDir(_)
             | AppCommand::SetStorageField { .. }
             | AppCommand::SetRefreshMinutes(_)
@@ -2812,51 +2836,31 @@ impl App {
                 )));
             }
             AppCommand::SetCoreKind(kind) => {
-                if self.core_change_blocked("切换核心类型") || self.core_locked("切换核心类型")
-                {
-                    return Ok(CommandOutcome::Done);
-                }
-                let _install_lock = match acquire_all_core_install_guard("切换核心类型") {
-                    Ok(lock) => lock,
-                    Err(message) => {
-                        self.push_toast(ToastLevel::Error, message);
+                let guard = match self.action_lock.clone().try_lock_owned() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        self.push_toast(
+                            ToastLevel::Info,
+                            "核心或配置操作正在进行中，请稍后重试".to_string(),
+                        );
                         return Ok(CommandOutcome::Done);
                     }
                 };
-                let result = {
-                    let mut store = lock_store(&self.store);
-                    store.set_core_kind(kind).map_err(|error| error.message)
-                };
-                drop(_install_lock);
-                match result {
-                    Ok(()) => {
-                        self.core.clear_delays();
-                        self.invalidate_lan();
-                        self.reset_core_runtime_state();
-                        self.reload_core_stamp();
-                        let expected = self.core.core_file_target(kind);
-                        let file_status = asset::core_file(&expected);
-                        if file_status.is_ready() {
-                            self.push_toast(
-                                ToastLevel::Success,
-                                format!("已切换核心类型：{}", kind.label()),
-                            );
-                        } else {
-                            self.push_toast(
-                                ToastLevel::Info,
-                                format!(
-                                    "已切换核心类型：{}；核心文件{} {}，请自行下载后放入 {}，或执行 vpn-cc core install {}",
-                                    kind.label(),
-                                    file_status.label(),
-                                    kind.file_name(),
-                                    paths::core_dir().display(),
-                                    kind.label()
-                                ),
-                            );
-                        }
-                    }
-                    Err(message) => self.push_toast(ToastLevel::Error, message),
+                if self.core_change_blocked("切换核心类型") {
+                    return Ok(CommandOutcome::Done);
                 }
+                self.push_toast(
+                    ToastLevel::Info,
+                    format!(
+                        "正在切换核心类型：{}（先停止原核心，再启动新核心）",
+                        kind.label()
+                    ),
+                );
+                return Ok(CommandOutcome::Background(background_switch_core_kind(
+                    core,
+                    kind,
+                    guard,
+                )));
             }
             AppCommand::SetProxyPort(port) => {
                 if let Err(error) = crate::service::ControlService::validate_proxy_port(
@@ -3101,6 +3105,7 @@ fn background_result(
         install_failed: None,
         update_versions: None,
         rules_saved: false,
+        core_kind_changed: false,
     }
 }
 
@@ -3160,6 +3165,7 @@ pub fn background_probe_version(core: Arc<MihomoCore>) -> BackgroundFuture {
             install_failed: None,
             update_versions: None,
             rules_saved: false,
+            core_kind_changed: false,
         }
     })
 }
@@ -3179,6 +3185,7 @@ pub fn background_detect_platform() -> BackgroundFuture {
             install_failed: None,
             update_versions: None,
             rules_saved: false,
+            core_kind_changed: false,
         }
     })
 }
@@ -3198,6 +3205,7 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
             install_failed: None,
             update_versions: None,
             rules_saved: false,
+            core_kind_changed: false,
         }
     })
 }
@@ -3257,6 +3265,7 @@ pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
                 failed_latest,
             }),
             rules_saved: false,
+            core_kind_changed: false,
         }
     })
 }
@@ -3309,6 +3318,50 @@ pub fn background_geo(
                 false,
             ),
         }
+    })
+}
+
+fn background_switch_core_kind(
+    core: Arc<MihomoCore>,
+    kind: CoreKind,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        let _guard = guard;
+        let outcome = match core.switch_kind(kind).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let mut result = background_result(ToastLevel::Error, error.message, true);
+                result.core_kind_changed = true;
+                return result;
+            }
+        };
+        let expected = core.core_file_target(kind);
+        let file_status = asset::core_file(&expected);
+        let message = if !outcome.switched {
+            format!("当前已是核心类型：{}", kind.label())
+        } else if outcome.started {
+            if outcome.fallback_to_system_proxy {
+                format!(
+                    "已切换核心类型并启动：{}（TUN 启动失败，已回退为系统代理）",
+                    kind.label()
+                )
+            } else {
+                format!("已切换核心类型并启动：{}", kind.label())
+            }
+        } else if file_status.is_ready() {
+            format!("已切换核心类型：{}", kind.label())
+        } else {
+            format!(
+                "已切换核心类型：{}；核心文件{} {}，请安装核心",
+                kind.label(),
+                file_status.label(),
+                expected.display()
+            )
+        };
+        let mut result = background_result(ToastLevel::Success, message, true);
+        result.core_kind_changed = true;
+        result
     })
 }
 
@@ -3606,15 +3659,22 @@ fn background_refresh_subscription(
     action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundFuture {
     Box::pin(async move {
-        apply_subscription(
+        let result = apply_subscription(
             core,
-            store,
+            store.clone(),
             url,
             SubscriptionAction::Refresh,
             None,
             action_lock,
         )
-        .await
+        .await;
+        if result.settings_saved
+            && result.level != ToastLevel::Error
+            && !result.subscription_refresh_failed
+        {
+            crate::service::scheduler::record_subscription_refresh_completed(&store);
+        }
+        result
     })
 }
 
@@ -3643,6 +3703,10 @@ pub(crate) fn background_refresh_all_subscriptions(
         let mut succeeded = 0usize;
         let mut failed = 0usize;
         let mut any_settings_saved = false;
+        let mut progress = crate::subscription_progress::RefreshProgressTracker::start(
+            &crate::paths::runtime_dir(),
+            urls.len(),
+        );
         for url in urls {
             let result = apply_subscription(
                 core.clone(),
@@ -3661,9 +3725,15 @@ pub(crate) fn background_refresh_all_subscriptions(
                 && !result.subscription_refresh_failed
             {
                 succeeded += 1;
+                progress.record(true);
             } else {
                 failed += 1;
+                progress.record(false);
             }
+        }
+        progress.finish();
+        if failed == 0 {
+            crate::service::scheduler::record_subscription_refresh_completed(&store);
         }
         let message = if failed == 0 {
             format!("全部刷新完成：成功 {succeeded} 条")
@@ -3681,7 +3751,7 @@ pub(crate) fn background_refresh_all_subscriptions(
         };
         let mut out = background_result_saved(level, message, any_settings_saved);
         out.refresh = any_settings_saved;
-        out.subscription_refresh_failed = failed > 0 && succeeded == 0;
+        out.subscription_refresh_failed = failed > 0;
         out
     })
 }
@@ -3841,12 +3911,8 @@ async fn apply_subscription(
     replacing: Option<String>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundResult {
-    let proxy_port = if core.is_running() {
-        Some(core.status().mixed_port)
-    } else {
-        None
-    };
-    let result = match fetch_subscription(&url, proxy_port).await {
+    let policy = SubscriptionFetchPolicy::for_core(&core, &store);
+    let result = match fetch_subscription_with_policy(&url, &policy).await {
         Ok(result) => result,
         Err(error) => {
             let mut failed = background_result(ToastLevel::Error, error.message, false);
@@ -4091,7 +4157,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vpn-cc-app-status-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建临时目录");
-        let store = Arc::new(Mutex::new(Store::in_directory(&dir).expect("加载设置")));
+        let store = Arc::new(Mutex::new(Store::load(None, Some(dir.as_path())).expect("加载设置")));
         let core = MihomoCore::new(
             store.clone(),
             crate::core::CoreOptions {

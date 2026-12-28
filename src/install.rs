@@ -326,13 +326,6 @@ pub fn normalize_mirror_prefix(raw: &str) -> Result<String, String> {
     }
 }
 
-pub fn legacy_mirrors() -> Vec<String> {
-    LEGACY_MIRROR_PREFIXES
-        .iter()
-        .map(|prefix| prefix.to_string())
-        .collect()
-}
-
 pub fn is_prior_default_mirrors(mirrors: &[String]) -> bool {
     let legacy: Vec<String> = LEGACY_MIRROR_PREFIXES
         .iter()
@@ -773,13 +766,6 @@ pub async fn refresh_latest_version_result(kind: CoreKind) -> Result<String, Str
             forget_latest_version(kind);
             Err(error.message)
         }
-    }
-}
-
-pub async fn refresh_latest_version(kind: CoreKind) -> String {
-    match refresh_latest_version_result(kind).await {
-        Ok(tag) => tag,
-        Err(_) => fallback_version(kind).to_string(),
     }
 }
 
@@ -1321,11 +1307,6 @@ pub fn core_install_in_progress() -> bool {
         };
         install_lock_holder_active(&parse_install_lock_holder(&raw), install_lock_age(&path))
     })
-}
-
-pub async fn install_core(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
-    let _lock = acquire_core_install_lock(kind)?;
-    install_core_locked(kind, force).await
 }
 
 pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResult<PathBuf> {
@@ -2664,7 +2645,12 @@ mod tests {
                 "https://ghfile.geekertao.top/".to_string(),
             ]
         );
-        assert!(is_prior_default_mirrors(&legacy_mirrors()));
+        let legacy = vec![
+            "https://gh-proxy.com/".to_string(),
+            "https://gh-proxy.net/".to_string(),
+            "https://ghfile.geekertao.top/".to_string(),
+        ];
+        assert!(is_prior_default_mirrors(&legacy));
         assert!(is_prior_default_mirrors(&[
             "https://gh-proxy.com/".to_string(),
             "https://ghfast.top/".to_string(),
@@ -2682,8 +2668,8 @@ mod tests {
             normalize_mirror_prefix("https://hub.gitmirror.com/{url}").as_deref(),
             Ok("https://hub.gitmirror.com/")
         );
-        assert_ne!(default_mirrors(), legacy_mirrors());
-        assert_eq!(legacy_mirrors()[1], "https://gh-proxy.net/");
+        assert_ne!(default_mirrors(), legacy);
+        assert_eq!(legacy[1], "https://gh-proxy.net/");
     }
 
     #[test]

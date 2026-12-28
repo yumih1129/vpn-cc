@@ -1,7 +1,8 @@
 use std::fs;
 
 use vpn_cc::config::ProxyMode;
-use vpn_cc::store::{Store, SETTINGS_VERSION};
+use vpn_cc::core::CoreKind;
+use vpn_cc::store::{subscription_config_fingerprint, Settings, Store, SETTINGS_VERSION};
 use vpn_cc::subscription::parse_subscription;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -450,6 +451,66 @@ fn reload_recomputes_schedule_when_external_refresh_hours_changes() {
         + chrono::Duration::hours(12);
     assert_eq!(actual.timestamp_millis(), expected.timestamp_millis());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_fingerprint_uses_effective_runtime_content_per_core() {
+    let mut mihomo = Settings::default();
+    mihomo.core_type = CoreKind::Mihomo;
+    mihomo.profile_yaml = Some("dns:\n  enable: true\nproxies:\n  - name: A\n".to_string());
+    let base = subscription_config_fingerprint(&mihomo);
+    mihomo.profile_yaml = Some(
+        "# comment\ndns:\n  enable: true\nproxies:\n  - name: A\n".to_string(),
+    );
+    assert_eq!(
+        base,
+        subscription_config_fingerprint(&mihomo),
+        "Mihomo 仅注释或格式变化不应触发重启"
+    );
+    mihomo.profile_yaml = Some("dns:\n  enable: false\nproxies:\n  - name: A\n".to_string());
+    assert_ne!(
+        base,
+        subscription_config_fingerprint(&mihomo),
+        "Mihomo 有效配置变化应触发重启"
+    );
+
+    for kind in [CoreKind::Xray, CoreKind::SingBox] {
+        let mut settings = Settings::default();
+        settings.core_type = kind;
+        settings.profile_yaml = Some(
+            "proxy-groups:\n  - name: PROXY\n    type: select\n".to_string(),
+        );
+        let base = subscription_config_fingerprint(&settings);
+        settings.profile_yaml = Some(
+            "proxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [A, B]\n"
+                .to_string(),
+        );
+        assert_eq!(
+            base,
+            subscription_config_fingerprint(&settings),
+            "{:?} 忽略未被运行配置使用的分组内容变化",
+            kind
+        );
+        settings.profile_yaml = Some(
+            "proxy-groups:\n  - name: OTHER\n    type: select\n".to_string(),
+        );
+        assert_ne!(
+            base,
+            subscription_config_fingerprint(&settings),
+            "{:?} 规则适配依赖的分组名变化应触发重启",
+            kind
+        );
+        settings.profile_yaml = Some(
+            "proxy-groups:\n  - name: PROXY\n    type: select\n".to_string(),
+        );
+        settings.rules = vec!["MATCH,DIRECT".to_string()];
+        assert_ne!(
+            base,
+            subscription_config_fingerprint(&settings),
+            "{:?} 有效规则变化应触发重启",
+            kind
+        );
+    }
 }
 
 #[test]

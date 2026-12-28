@@ -134,20 +134,35 @@ impl Drop for RuntimeFileLockGuard {
     }
 }
 
-pub fn acquire_runtime_file_lock(
-    path: &Path,
-    timeout_message: &str,
-) -> AppResult<RuntimeFileLockGuard> {
+fn open_lock_file(path: &Path) -> AppResult<std::fs::File> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.is_dir() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let file = std::fs::OpenOptions::new()
+    Ok(std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(path)?)
+}
+
+pub fn try_acquire_runtime_file_lock(
+    path: &Path,
+) -> AppResult<Option<RuntimeFileLockGuard>> {
+    let file = open_lock_file(path)?;
+    if file_lock::try_lock(&file)? {
+        Ok(Some(RuntimeFileLockGuard { file }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn acquire_runtime_file_lock(
+    path: &Path,
+    timeout_message: &str,
+) -> AppResult<RuntimeFileLockGuard> {
+    let file = open_lock_file(path)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut delay = Duration::from_millis(1);
     loop {

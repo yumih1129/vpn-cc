@@ -174,21 +174,21 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
     }
     let status = &app.status;
     let state_color = match status.state {
-        CoreState::Running => theme.success,
-        CoreState::Starting | CoreState::Stopping => theme.warn,
+        CoreState::Running => theme.status_running,
+        CoreState::Starting | CoreState::Stopping => theme.status_transition,
         CoreState::Stopped => theme.muted,
     };
     let mode_color = match status.proxy_mode {
-        ProxyMode::Rule => theme.accent,
-        ProxyMode::Global => theme.warn,
+        ProxyMode::Rule => theme.mode_rule,
+        ProxyMode::Global => theme.mode_global,
     };
     let capture_mode = {
         let store = crate::store::lock_store(&app.store);
         store.settings().capture_mode
     };
     let capture_color = match capture_mode {
-        crate::config::CaptureMode::Tun => theme.accent,
-        crate::config::CaptureMode::SystemProxy => theme.warn,
+        crate::config::CaptureMode::Tun => theme.capture_tun,
+        crate::config::CaptureMode::SystemProxy => theme.capture_system_proxy,
     };
     let lines = vec![
         Line::from(vec![
@@ -218,7 +218,7 @@ fn status_panel(frame: &mut Frame, area: Rect, app: &App) {
         ]),
         Line::from(vec![
             Span::styled(" 本地代理：", Style::default().fg(theme.muted)),
-            Span::styled(status.proxy_address.clone(), Style::default().fg(theme.fg)),
+            Span::styled(status.proxy_address.clone(), Style::default().fg(theme.fg_soft)),
         ]),
     ];
     frame.render_widget(Paragraph::new(lines), inner);

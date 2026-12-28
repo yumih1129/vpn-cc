@@ -580,7 +580,9 @@ export default function App() {
     let unauthorized = false
     try {
       const result = await api.stopCore()
-      if (result?.ok === false || result?.proxyRestored === false) {
+      if (result?.coreStopped === false) {
+        toast.error(result.message ?? '核心停止失败：核心进程仍在运行')
+      } else if (result?.ok === false || result?.proxyRestored === false) {
         toast.warning(result.message ?? '核心已停止，但系统代理未还原，请手动检查系统代理设置')
       } else if (!connectedRef.current && result?.message) {
         toast.success(result.message)
@@ -1269,6 +1271,16 @@ function handleEvent(
       break
     case 'config':
       setData((prev) => (prev ? { ...prev, config: payload } : prev))
+      break
+    case 'delay-progress':
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              config: { ...prev.config, delayTestProgress: payload },
+            }
+          : prev,
+      )
       break
     case 'cores':
       setData((prev) => (prev ? { ...prev, cores: payload } : prev))

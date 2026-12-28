@@ -43,17 +43,6 @@ pub struct XrayOptions {
     pub schema: XraySchema,
 }
 
-pub fn supported_rule_kinds() -> &'static [&'static str] {
-    crate::config::rule_support(CoreKind::Xray)
-}
-
-pub fn unsupported_rule_kinds(rules: &[String]) -> Vec<(String, usize)> {
-    crate::config::check_rules(CoreKind::Xray, rules)
-        .into_iter()
-        .map(|issue| (issue.kind, issue.count))
-        .collect()
-}
-
 pub fn has_no_resolve_rules(rules: &[String]) -> bool {
     rules
         .iter()

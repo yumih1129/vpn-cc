@@ -121,17 +121,6 @@ pub fn insert_char(text: &mut String, cursor: &mut usize, value: char) {
     *cursor = position + 1;
 }
 
-/// 在光标处插入字符串
-pub fn insert_str(text: &mut String, cursor: &mut usize, value: &str) {
-    if value.is_empty() {
-        return;
-    }
-    let position = clamp_cursor(text, *cursor);
-    let byte = byte_index(text, position);
-    text.insert_str(byte, value);
-    *cursor = position + value.chars().count();
-}
-
 /// 删除光标前一个字符，跨行时合并两行
 pub fn delete_backward(text: &mut String, cursor: &mut usize) -> bool {
     let position = clamp_cursor(text, *cursor);

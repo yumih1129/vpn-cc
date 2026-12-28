@@ -574,6 +574,9 @@ fn serialize_event(event: ServiceEvent) -> (&'static str, Option<String>) {
         ServiceEvent::Config(data) => ("config", serde_json::to_string(&data).ok()),
         ServiceEvent::Cores(data) => ("cores", serde_json::to_string(&data).ok()),
         ServiceEvent::Nodes(data) => ("nodes", serde_json::to_string(&data).ok()),
+        ServiceEvent::DelayProgress(data) => {
+            ("delay-progress", serde_json::to_string(&data).ok())
+        }
         ServiceEvent::Connections(data) => ("connections", serde_json::to_string(&data).ok()),
         ServiceEvent::Logs(data) => ("logs", serde_json::to_string(&data).ok()),
         ServiceEvent::Traffic(data) => ("traffic", serde_json::to_string(&data).ok()),
@@ -1330,14 +1333,9 @@ pub async fn run_web_server(
                         }
                     }
                 }
-                if crate::daemon::take_request(&paths::reload_request_path(), owner).is_some() {
-                    let busy = control_task.lock().ok().is_some_and(|slot| slot.is_some());
-                    if busy {
-                        crate::cli::requeue_control_request_if_empty(
-                            &paths::reload_request_path(),
-                            owner,
-                        );
-                    } else {
+                let reload_busy = control_task.lock().ok().is_some_and(|slot| slot.is_some());
+                if !reload_busy {
+                    if crate::daemon::take_request(&paths::reload_request_path(), owner).is_some() {
                         let patrol_service = patrol_service.clone();
                         let handle = tokio::spawn(async move {
                             if let Err(error) = patrol_service.handle_external_reload().await {
@@ -1349,6 +1347,18 @@ pub async fn run_web_server(
                                 } else {
                                     eprintln!("[vpn-cc] 处理重载请求失败：{}", error.message);
                                 }
+                            }
+                        });
+                        if let Ok(mut slot) = control_task.lock() {
+                            *slot = Some((PatrolTaskKind::Reload, handle));
+                        }
+                    } else if let Some(request) = crate::daemon::take_switch_request(owner) {
+                        let patrol_service = patrol_service.clone();
+                        let handle = tokio::spawn(async move {
+                            if let Err(error) =
+                                patrol_service.handle_control_switch_request(&request).await
+                            {
+                                eprintln!("[vpn-cc] 处理核心切换请求失败：{}", error.message);
                             }
                         });
                         if let Ok(mut slot) = control_task.lock() {

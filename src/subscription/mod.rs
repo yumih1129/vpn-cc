@@ -39,6 +39,114 @@ pub struct SubResult {
     pub traffic: Option<SubscriptionTraffic>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ipv4Cidr {
+    network: u32,
+    prefix: u32,
+}
+
+impl Ipv4Cidr {
+    fn parse(raw: &str) -> Option<Self> {
+        let (ip, prefix) = raw.trim().split_once('/')?;
+        let address = ip.trim().parse::<std::net::Ipv4Addr>().ok()?;
+        let prefix = prefix.trim().parse::<u32>().ok()?;
+        if prefix > 32 {
+            return None;
+        }
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        Some(Self {
+            network: u32::from(address) & mask,
+            prefix,
+        })
+    }
+
+    fn contains(self, address: std::net::Ipv4Addr) -> bool {
+        let mask = if self.prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefix)
+        };
+        (u32::from(address) & mask) == self.network
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SubscriptionFetchPolicy {
+    pub proxy_port: Option<u16>,
+    fake_ip_ranges: Vec<Ipv4Cidr>,
+}
+
+impl SubscriptionFetchPolicy {
+    pub fn new(proxy_port: Option<u16>) -> Self {
+        Self {
+            proxy_port,
+            fake_ip_ranges: Vec::new(),
+        }
+    }
+
+    pub fn for_core(
+        core: &std::sync::Arc<crate::core::MihomoCore>,
+        store: &std::sync::Arc<std::sync::Mutex<crate::store::Store>>,
+    ) -> Self {
+        let status = core.status();
+        let running = core.is_running();
+        let proxy_port = running.then(|| status.mixed_port);
+        let fake_ip_ranges = if running
+            && status.capture_mode == crate::config::CaptureMode::Tun
+            && core.core_kind() == crate::core::CoreKind::Mihomo
+        {
+            let guard = crate::store::lock_store(store);
+            fake_ip_ranges_from_profile(guard.settings().profile_yaml.as_deref())
+        } else {
+            Vec::new()
+        };
+        Self {
+            proxy_port,
+            fake_ip_ranges,
+        }
+    }
+}
+
+fn fake_ip_ranges_from_profile(profile_yaml: Option<&str>) -> Vec<Ipv4Cidr> {
+    let Some(yaml) = profile_yaml else {
+        return Vec::new();
+    };
+    let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
+        return Vec::new();
+    };
+    let Some(dns) = root
+        .as_mapping()
+        .and_then(|mapping| mapping.get(serde_yaml::Value::String("dns".to_string())))
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Vec::new();
+    };
+    let mode = dns
+        .get(serde_yaml::Value::String("enhanced-mode".to_string()))
+        .and_then(serde_yaml::Value::as_str);
+    if !mode.is_some_and(|value| value.eq_ignore_ascii_case("fake-ip")) {
+        return Vec::new();
+    }
+    let range = dns
+        .get(serde_yaml::Value::String("fake-ip-range".to_string()))
+        .and_then(serde_yaml::Value::as_str)
+        .unwrap_or("198.18.0.1/16");
+    Ipv4Cidr::parse(range).into_iter().collect()
+}
+
+fn is_blocked_resolved_ip(ip: std::net::IpAddr, fake_ip_ranges: &[Ipv4Cidr]) -> bool {
+    if let std::net::IpAddr::V4(v4) = ip {
+        if fake_ip_ranges.iter().any(|range| range.contains(v4)) {
+            return false;
+        }
+    }
+    is_blocked_ip(ip)
+}
+
 pub(crate) fn sanitize_reason(reason: &str) -> String {
     let cleaned: String = reason
         .chars()
@@ -395,7 +503,10 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-async fn resolve_public_host(parsed: &url::Url) -> AppResult<Vec<std::net::SocketAddr>> {
+async fn resolve_public_host(
+    parsed: &url::Url,
+    fake_ip_ranges: &[Ipv4Cidr],
+) -> AppResult<Vec<std::net::SocketAddr>> {
     let Some(host) = parsed.host_str() else {
         return Err(AppError::bad_request("订阅地址缺少主机名"));
     };
@@ -424,7 +535,10 @@ async fn resolve_public_host(parsed: &url::Url) -> AppResult<Vec<std::net::Socke
     if addrs.is_empty() {
         return Err(AppError::bad_gateway("订阅地址域名解析失败或超时"));
     }
-    if addrs.iter().any(|addr| is_blocked_ip(addr.ip())) {
+    if addrs
+        .iter()
+        .any(|addr| is_blocked_resolved_ip(addr.ip(), fake_ip_ranges))
+    {
         return Err(AppError::bad_request("订阅地址解析到本机或内网地址"));
     }
     Ok(addrs)
@@ -473,6 +587,7 @@ fn proxy_fallback_allowed(parsed: &url::Url) -> bool {
 
 async fn fetch_response(
     proxy_port: Option<u16>,
+    fake_ip_ranges: &[Ipv4Cidr],
     mut parsed: url::Url,
 ) -> AppResult<reqwest::Response> {
     if proxy_port.is_some() && !proxy_fallback_allowed(&parsed) {
@@ -487,7 +602,7 @@ async fn fetch_response(
                 "代理回退重定向目标必须为公网 IP 字面量",
             ));
         }
-        let addrs = resolve_public_host(&parsed).await?;
+        let addrs = resolve_public_host(&parsed, fake_ip_ranges).await?;
         let stripped = parsed.host_str().unwrap_or("").trim_matches(['[', ']']);
         let is_ip = stripped.parse::<std::net::IpAddr>().is_ok();
         let pinned_host = (!is_ip).then(|| parsed.host_str().unwrap_or("").to_string());
@@ -546,8 +661,12 @@ async fn fetch_response(
     Ok(response)
 }
 
-async fn fetch_with_client(proxy_port: Option<u16>, parsed: url::Url) -> AppResult<SubResult> {
-    let mut response = fetch_response(proxy_port, parsed).await?;
+async fn fetch_with_client(
+    proxy_port: Option<u16>,
+    fake_ip_ranges: &[Ipv4Cidr],
+    parsed: url::Url,
+) -> AppResult<SubResult> {
+    let mut response = fetch_response(proxy_port, fake_ip_ranges, parsed).await?;
     let traffic = userinfo::from_headers(response.headers(), crate::store::now_iso());
     if let Some(length) = response.content_length() {
         if length as usize > MAX_SUBSCRIPTION_BYTES {
@@ -585,9 +704,10 @@ async fn fetch_with_client(proxy_port: Option<u16>, parsed: url::Url) -> AppResu
 
 async fn fetch_userinfo_with_client(
     proxy_port: Option<u16>,
+    fake_ip_ranges: &[Ipv4Cidr],
     parsed: url::Url,
 ) -> AppResult<Option<SubscriptionTraffic>> {
-    let response = fetch_response(proxy_port, parsed).await?;
+    let response = fetch_response(proxy_port, fake_ip_ranges, parsed).await?;
     Ok(userinfo::from_headers(
         response.headers(),
         crate::store::now_iso(),
@@ -638,19 +758,27 @@ fn proxy_fallback_decision(parsed: &url::Url, direct_error: &AppError) -> ProxyF
 }
 
 pub async fn fetch_subscription(url: &str, proxy_port: Option<u16>) -> AppResult<SubResult> {
+    fetch_subscription_with_policy(url, &SubscriptionFetchPolicy::new(proxy_port)).await
+}
+
+pub async fn fetch_subscription_with_policy(
+    url: &str,
+    policy: &SubscriptionFetchPolicy,
+) -> AppResult<SubResult> {
     let parsed = parse_subscription_url(url)?;
-    let direct_error = match fetch_with_client(None, parsed.clone()).await {
-        Ok(result) => return Ok(result),
-        Err(error) => error,
-    };
-    let Some(port) = proxy_port else {
+    let direct_error =
+        match fetch_with_client(None, &policy.fake_ip_ranges, parsed.clone()).await {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+    let Some(port) = policy.proxy_port else {
         return Err(direct_error);
     };
     match proxy_fallback_decision(&parsed, &direct_error) {
         ProxyFallbackDecision::Block(error) => return Err(error),
         ProxyFallbackDecision::Retry => {}
     }
-    match fetch_with_client(Some(port), parsed).await {
+    match fetch_with_client(Some(port), &[], parsed).await {
         Ok(result) => Ok(result),
         Err(proxy_error) => Err(combine_fallback_error(&direct_error, &proxy_error)),
     }
@@ -660,19 +788,32 @@ pub async fn fetch_subscription_userinfo(
     url: &str,
     proxy_port: Option<u16>,
 ) -> AppResult<Option<SubscriptionTraffic>> {
+    fetch_subscription_userinfo_with_policy(url, &SubscriptionFetchPolicy::new(proxy_port)).await
+}
+
+pub async fn fetch_subscription_userinfo_with_policy(
+    url: &str,
+    policy: &SubscriptionFetchPolicy,
+) -> AppResult<Option<SubscriptionTraffic>> {
     let parsed = parse_subscription_url(url)?;
-    let direct_error = match fetch_userinfo_with_client(None, parsed.clone()).await {
+    let direct_error = match fetch_userinfo_with_client(
+        None,
+        &policy.fake_ip_ranges,
+        parsed.clone(),
+    )
+    .await
+    {
         Ok(traffic) => return Ok(traffic),
         Err(error) => error,
     };
-    let Some(port) = proxy_port else {
+    let Some(port) = policy.proxy_port else {
         return Err(direct_error);
     };
     match proxy_fallback_decision(&parsed, &direct_error) {
         ProxyFallbackDecision::Block(error) => return Err(error),
         ProxyFallbackDecision::Retry => {}
     }
-    match fetch_userinfo_with_client(Some(port), parsed).await {
+    match fetch_userinfo_with_client(Some(port), &[], parsed).await {
         Ok(traffic) => Ok(traffic),
         Err(proxy_error) => Err(combine_fallback_error(&direct_error, &proxy_error)),
     }
@@ -757,6 +898,39 @@ mod tests {
                 "不应阻断公网地址：{address}"
             );
         }
+    }
+
+    #[test]
+    fn fake_ip_profile_ranges_allow_only_fake_ip_domains() {
+        let profile = "dns:\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n";
+        let ranges = fake_ip_ranges_from_profile(Some(profile));
+        assert_eq!(ranges.len(), 1);
+        assert!(!is_blocked_resolved_ip(
+            "198.18.0.21".parse().unwrap(),
+            &ranges
+        ));
+        assert!(is_blocked_resolved_ip("198.18.0.21".parse().unwrap(), &[]));
+        for blocked in ["192.168.1.10", "10.0.0.1", "127.0.0.1", "169.254.1.1"] {
+            assert!(
+                is_blocked_resolved_ip(blocked.parse().unwrap(), &ranges),
+                "真实内网或本机地址仍应阻断：{blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn fake_ip_policy_requires_fake_ip_dns_profile() {
+        assert!(fake_ip_ranges_from_profile(None).is_empty());
+        assert!(fake_ip_ranges_from_profile(Some("dns:\n  enhanced-mode: redir-host\n")).is_empty());
+        let ranges = fake_ip_ranges_from_profile(Some("dns:\n  enhanced-mode: fake-ip\n"));
+        assert_eq!(ranges.len(), 1);
+        assert!(ranges[0].contains("198.18.0.1".parse().unwrap()));
+        assert!(!ranges[0].contains("198.19.0.1".parse().unwrap()));
+        let custom = fake_ip_ranges_from_profile(Some(
+            "dns:\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.19.0.1/16\n",
+        ));
+        assert_eq!(custom.len(), 1);
+        assert!(custom[0].contains("198.19.0.22".parse().unwrap()));
     }
 
     #[test]

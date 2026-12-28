@@ -29,9 +29,21 @@ fn metrics(frame: &mut Frame, area: Rect, app: &App) {
     let columns = Layout::horizontal([Constraint::Ratio(1, 4); 4]).split(area);
     let alive = app.nodes.iter().filter(|node| node.alive == Some(true)).count();
     let items: [(&str, String, ratatui::style::Color); 3] = [
-        ("下载总量", widgets::format_bytes(app.conns.download_total), theme.accent),
-        ("上传总量", widgets::format_bytes(app.conns.upload_total), theme.success),
-        ("活动连接", app.conns.connections.len().to_string(), theme.warn),
+        (
+            "下载总量",
+            widgets::format_bytes(app.conn_summary.download_total),
+            theme.accent,
+        ),
+        (
+            "上传总量",
+            widgets::format_bytes(app.conn_summary.upload_total),
+            theme.upload,
+        ),
+        (
+            "活动连接",
+            app.conn_summary.count.to_string(),
+            theme.warn,
+        ),
     ];
     let value_span = |text: String, color: ratatui::style::Color| {
         Span::styled(
@@ -90,7 +102,7 @@ fn chart(frame: &mut Frame, area: Rect, app: &App) {
         "上行速率",
         &app.traffic_up,
         app.current_up,
-        theme.success,
+        theme.upload,
     );
 }
 
@@ -138,13 +150,9 @@ fn rate_box(
 
 fn node_block(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
-    let kind = {
+    let (kind, origin) = {
         let store = lock_store(&app.store);
-        store.settings().core_type
-    };
-    let origin = {
-        let store = lock_store(&app.store);
-        store.summary().origin
+        (store.settings().core_type, store.summary().origin)
     };
     let version = if app.status.version.is_empty() {
         "—".to_string()

@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::config::mihomo::{restrict_dir, restrict_file};
 use crate::error::AppResult;
@@ -25,49 +25,6 @@ pub struct InitReport {
     pub initialized: bool,
     pub root: PathBuf,
     pub data_dir: PathBuf,
-}
-
-pub fn initialize_layout(root: &Path, data_dir: &Path) -> AppResult<InitReport> {
-    let marker = data_dir.join(MARKER_FILE);
-    let initialized = marker.is_file();
-    let bin_dir = root.join("bin");
-    let core_dir = root.join("core");
-    let config_dir = root.join("config");
-    let runtime_dir = data_dir.join("runtime");
-    let logs_dir = data_dir.join("logs");
-    for dir in [&bin_dir, &core_dir, &config_dir, data_dir, &runtime_dir, &logs_dir] {
-        fs::create_dir_all(dir)?;
-        restrict_dir(dir);
-    }
-    crate::core::geo::cleanup_stale_temp_files(&runtime_dir);
-    if initialized {
-        return Ok(InitReport {
-            initialized: false,
-            root: root.to_path_buf(),
-            data_dir: data_dir.to_path_buf(),
-        });
-    }
-
-    let config_file = config_dir.join(".env");
-    if !config_file.is_file() {
-        crate::store::atomic_write_text(&config_file, CONFIG_TEMPLATE, true)?;
-        restrict_file(&config_file);
-    }
-
-    let settings_path = data_dir.join("settings.json");
-    if !settings_path.is_file() {
-        atomic_write_json(&settings_path, &Settings::default())?;
-    }
-
-    let marker_body = format!("version=1\ninitializedAt={}\n", now_iso());
-    crate::store::atomic_write_text(&marker, &marker_body, true)?;
-    restrict_file(&marker);
-
-    Ok(InitReport {
-        initialized: true,
-        root: root.to_path_buf(),
-        data_dir: data_dir.to_path_buf(),
-    })
 }
 
 pub fn ensure_initialized() -> AppResult<InitReport> {

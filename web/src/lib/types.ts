@@ -150,6 +150,29 @@ export interface StatusSnapshot {
   time: string
 }
 
+export interface DelayTestProgress {
+  testing: boolean
+  trigger?: string | null
+  startedAt?: string | null
+  finishedAt?: string | null
+  total: number
+  completed: number
+  alive: number
+  failed: number
+  updatedAt?: string | null
+}
+
+export interface SubscriptionRefreshProgress {
+  refreshing: boolean
+  startedAt?: string | null
+  finishedAt?: string | null
+  total: number
+  completed: number
+  succeeded: number
+  failed: number
+  updatedAt?: string | null
+}
+
 export interface DnsOptions {
   enabled: boolean
   domestic: string[]
@@ -170,7 +193,10 @@ export interface ConfigSnapshot {
   subscriptionRefreshHours: number
   subscriptionRefreshHourOptions: number[]
   subscriptionNextRefreshAt: string | null
+  subscriptionLastCompletedAt: string | null
+  subscriptionRefreshProgress: SubscriptionRefreshProgress
   nextDelayTestAt: string | null
+  delayTestProgress: DelayTestProgress
   xrayConnMinutes: number
   coreType: string
   coreTypeLabel: string
