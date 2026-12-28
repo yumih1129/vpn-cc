@@ -140,11 +140,13 @@ fn open_lock_file(path: &Path) -> AppResult<std::fs::File> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    Ok(std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .open(path)?)
+        .open(path)?;
+    crate::paths::apply_helper_owner(path);
+    Ok(file)
 }
 
 pub fn try_acquire_runtime_file_lock(
@@ -174,5 +176,25 @@ pub fn acquire_runtime_file_lock(
         }
         std::thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(10));
+    }
+}
+
+pub async fn acquire_runtime_file_lock_async(
+    path: &Path,
+    timeout: Duration,
+    timeout_message: &str,
+) -> AppResult<RuntimeFileLockGuard> {
+    let file = open_lock_file(path)?;
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(1);
+    loop {
+        if file_lock::try_lock(&file)? {
+            return Ok(RuntimeFileLockGuard { file });
+        }
+        if Instant::now() >= deadline {
+            return Err(AppError::conflict(timeout_message));
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_millis(20));
     }
 }

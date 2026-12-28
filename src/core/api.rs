@@ -66,6 +66,11 @@ impl Controller {
         self.send(request, timeout).await
     }
 
+    pub async fn delete(&self, path: &str, timeout: Duration) -> AppResult<Value> {
+        let request = self.client.delete(format!("{}{}", self.base, path));
+        self.send(request, timeout).await
+    }
+
     async fn send(&self, request: reqwest::RequestBuilder, timeout: Duration) -> AppResult<Value> {
         if let Some((epoch, expected)) = &self.controller_epoch {
             if epoch.load(Ordering::SeqCst) != *expected {
@@ -114,9 +119,14 @@ impl Controller {
         if status.as_u16() == 204 {
             return Ok(Value::Null);
         }
-        response
-            .json::<Value>()
+        let body = response
+            .text()
             .await
+            .map_err(|error| AppError::bad_gateway(format!("核心 API 响应读取失败：{error}")))?;
+        if body.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str::<Value>(&body)
             .map_err(|error| AppError::bad_gateway(format!("核心 API 响应无效：{error}")))
     }
 }

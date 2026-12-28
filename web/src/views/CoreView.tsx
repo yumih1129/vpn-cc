@@ -17,10 +17,12 @@ import {
   RefreshCw,
   RotateCcw,
   Server,
+  Trash2,
   Upload,
   Wifi,
   X,
 } from 'lucide-react'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CoreUploadDialog, type UploadTarget } from '@/components/core-upload-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -159,6 +161,10 @@ export function CoreView({
   const [probes, setProbes] = useState<MirrorProbe[] | null>(null)
   const [selectedTargets, setSelectedTargets] = useState<string[]>([])
   const [uploadTarget, setUploadTarget] = useState<UploadTarget | null>(null)
+  const [confirmMirror, setConfirmMirror] = useState<{
+    mirror: string
+    index: number
+  } | null>(null)
   const [storageDrafts, setStorageDrafts] = useState<Record<StorageKey, string>>(
     () => storageDraftsFromInfo(status.storage),
   )
@@ -181,7 +187,6 @@ export function CoreView({
   useEffect(() => {
     if (!editing.current.port) setPort(String(config.mixedPort))
   }, [config.mixedPort])
-
   const coreRunning = status.core.running
   const coreLocked = status.core.state !== 'stopped' || status.core.busy
   const coreKindLocked =
@@ -462,6 +467,17 @@ export function CoreView({
         setProbes(null)
       }
     })()
+  }
+  const confirmRemoveMirror = async () => {
+    if (!confirmMirror) return
+    const target = confirmMirror
+    const result = await run(`mirror-remove-${target.index}`, () =>
+      api.removeMirror(target.mirror),
+    )
+    if (result) {
+      setProbes(null)
+      setConfirmMirror(null)
+    }
   }
   const checkUpdates = async () => {
     const result = await run('check-updates', () => api.checkUpdates(), { silentSuccess: true })
@@ -1100,16 +1116,18 @@ export function CoreView({
                           <Button
                             size="icon-sm"
                             variant="ghost"
+                            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                             disabled={isBusy(`mirror-remove-${route.index}`)}
-                            onClick={async () => {
-                              const result = await run(`mirror-remove-${route.index}`, () =>
-                                api.removeMirror(route.mirror),
-                              )
-                              if (result) setProbes(null)
-                            }}
-                            aria-label="删除镜像"
+                            onClick={() =>
+                              setConfirmMirror({
+                                mirror: route.mirror,
+                                index: route.index,
+                              })
+                            }
+                            aria-label="删除镜像线路"
+                            title="删除镜像线路"
                           >
-                            <X className="h-3.5 w-3.5" />
+                            <Trash2 className="h-3.5 w-3.5" />
                           </Button>
                         ) : (
                           <span className="text-muted-foreground">—</span>
@@ -1241,7 +1259,7 @@ export function CoreView({
                       <TableCell className="text-center">
                         <div className="flex items-center justify-center gap-1">
                           <Button
-                            size="icon"
+                            size="icon-sm"
                             variant="ghost"
                             disabled={rowUploadBusy}
                             onClick={() =>
@@ -1252,48 +1270,55 @@ export function CoreView({
                               })
                             }
                             aria-label={`上传 ${core.label}`}
-                            title="上传/替换本地文件"
+                            title={`上传/替换 ${core.label}`}
                           >
-                            <Upload />
+                            <Upload className="h-3.5 w-3.5" />
                           </Button>
                           {downloading ? (
                             <>
                               <Button
-                                size="icon"
-                                variant="ghost"
-                                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                disabled={rowCancelBusy}
-                                onClick={() => cancelCoreDownload(core.kind, job)}
-                                aria-label="取消下载"
-                              >
-                                <X />
-                              </Button>
-                              <Button
-                                size="icon"
+                                size="icon-sm"
                                 variant="ghost"
                                 disabled={rowRefreshBusy}
                                 onClick={() => refreshCoreDownload(core.kind)}
                                 aria-label={`刷新下载 ${core.label}`}
+                                title={`刷新下载 ${core.label}`}
                               >
-                                <RefreshCw />
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                disabled={rowCancelBusy}
+                                onClick={() => cancelCoreDownload(core.kind, job)}
+                                aria-label={`取消下载 ${core.label}`}
+                                title={`取消下载 ${core.label}`}
+                              >
+                                <X className="h-3.5 w-3.5" />
                               </Button>
                             </>
                           ) : (
                             <>
                               <Button
-                                size="icon"
+                                size="icon-sm"
                                 variant="ghost"
                                 className={cn(core.active && 'text-emerald-500 disabled:opacity-100')}
                                 disabled={rowUseBusy || coreKindLocked || coreSwitchBusy || core.active}
                                 onClick={() =>
                                   void run(`use-${core.kind}`, () => api.useCore(core.kind))
                                 }
-                                aria-label={core.active ? '当前核心' : `切换到 ${core.label}`}
+                                aria-label={core.active ? `当前核心 ${core.label}` : `切换到 ${core.label}`}
+                                title={core.active ? `当前核心 ${core.label}` : `切换到 ${core.label}`}
                               >
-                                {core.active ? <CheckCircle2 /> : <ArrowRightLeft />}
+                                {core.active ? (
+                                  <Check className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ArrowRightLeft className="h-3.5 w-3.5" />
+                                )}
                               </Button>
                               <Button
-                                size="icon"
+                                size="icon-sm"
                                 variant={core.updateAvailable ? 'default' : 'ghost'}
                                 disabled={rowInstallBusy || (core.active && coreLocked)}
                                 onClick={() =>
@@ -1305,9 +1330,9 @@ export function CoreView({
                                 {core.status === 'not_ready' ||
                                 core.status === 'invalid' ||
                                 core.updateAvailable ? (
-                                  <CloudDownload />
+                                  <CloudDownload className="h-3.5 w-3.5" />
                                 ) : (
-                                  <RotateCcw />
+                                  <RotateCcw className="h-3.5 w-3.5" />
                                 )}
                               </Button>
                             </>
@@ -1359,7 +1384,7 @@ export function CoreView({
                   <TableCell className="text-center">
                     <div className="flex items-center justify-center gap-1">
                       <Button
-                        size="icon"
+                        size="icon-sm"
                         variant="ghost"
                         disabled={uploadBusyFor('geo')}
                         onClick={() =>
@@ -1368,33 +1393,35 @@ export function CoreView({
                         aria-label="上传 Geo 数据"
                         title="上传/替换本地 Geo 数据"
                       >
-                        <Upload />
+                        <Upload className="h-3.5 w-3.5" />
                       </Button>
                       {displayGeoStatus === 'downloading' ? (
                         <>
                           <Button
-                            size="icon"
-                            variant="ghost"
-                            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                            disabled={isBusy(`cancel-${geoJob?.id ?? 'geo'}`)}
-                            onClick={() => cancelCoreDownload('geo', geoJob)}
-                            aria-label="取消下载"
-                          >
-                            <X />
-                          </Button>
-                          <Button
-                            size="icon"
+                            size="icon-sm"
                             variant="ghost"
                             disabled={isBusy('refresh-geo')}
                             onClick={() => refreshCoreDownload('geo')}
                             aria-label="刷新下载 Geo 数据"
+                            title="刷新下载 Geo 数据"
                           >
-                            <RefreshCw />
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                            disabled={isBusy(`cancel-${geoJob?.id ?? 'geo'}`)}
+                            onClick={() => cancelCoreDownload('geo', geoJob)}
+                            aria-label="取消下载 Geo 数据"
+                            title="取消下载 Geo 数据"
+                          >
+                            <X className="h-3.5 w-3.5" />
                           </Button>
                         </>
                       ) : (
                         <Button
-                          size="icon"
+                          size="icon-sm"
                           variant="ghost"
                           disabled={isBusy('install-geo')}
                           onClick={() => startGeoInstall(geoReady)}
@@ -1403,11 +1430,16 @@ export function CoreView({
                               ? '下载 Geo 数据'
                               : '重新下载 Geo 数据'
                           }
+                          title={
+                            displayGeoStatus === 'not_ready'
+                              ? '下载 Geo 数据'
+                              : '重新下载 Geo 数据'
+                          }
                         >
                           {displayGeoStatus === 'not_ready' ? (
-                            <CloudDownload />
+                            <CloudDownload className="h-3.5 w-3.5" />
                           ) : (
-                            <RotateCcw />
+                            <RotateCcw className="h-3.5 w-3.5" />
                           )}
                         </Button>
                       )}
@@ -1499,6 +1531,18 @@ export function CoreView({
           </div>
         </CardContent>
       </Card>
+      <ConfirmDialog
+        open={confirmMirror !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmMirror(null)
+        }}
+        title="删除镜像线路？"
+        description="删除后将从下载线路列表中移除该自定义镜像，此操作不可撤销。"
+        confirmLabel="删除镜像"
+        destructive
+        busy={confirmMirror !== null && isBusy(`mirror-remove-${confirmMirror.index}`)}
+        onConfirm={() => void confirmRemoveMirror()}
+      />
       <CoreUploadDialog
         open={uploadTarget !== null}
         onOpenChange={(open) => {

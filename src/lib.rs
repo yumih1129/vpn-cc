@@ -9,6 +9,7 @@ pub mod delay_progress;
 pub mod delay_schedule;
 pub mod editor;
 pub mod error;
+pub mod failover;
 pub mod helper;
 pub mod install;
 pub mod lan;

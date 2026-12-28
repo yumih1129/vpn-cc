@@ -10,12 +10,12 @@ use crate::ui::layout::display_width;
 use crate::ui::widgets::{self, table};
 
 const TABLE_WIDTHS: [Constraint; 6] = [
-    Constraint::Percentage(31),
+    Constraint::Percentage(29),
     Constraint::Percentage(8),
     Constraint::Percentage(29),
     Constraint::Percentage(12),
     Constraint::Percentage(10),
-    Constraint::Percentage(10),
+    Constraint::Percentage(12),
 ];
 const OTHER_FILTERS_WIDTH: usize = 15 + 14 + 12 + 3;
 
@@ -44,8 +44,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 (_, Some(false)) => "超时".to_string(),
                 _ => "—".to_string(),
             };
-            let status = if node.selected {
-                "当前出口"
+            let status = if node.default && node.selected {
+                "默认 当前"
+            } else if node.backup && node.selected {
+                "备用 当前"
+            } else if node.default {
+                "默认"
+            } else if node.backup {
+                "备用"
+            } else if node.selected {
+                "当前"
             } else if node.alive == Some(true) {
                 "可用"
             } else if node.alive == Some(false) {
@@ -55,6 +63,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             };
             let style = if node.selected {
                 Style::default().fg(theme.success)
+            } else if node.backup {
+                Style::default().fg(theme.warn)
             } else {
                 Style::default().fg(theme.fg)
             };
@@ -78,7 +88,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .collect();
 
     let progress = app.core.delay_test_progress();
-    let title = if progress.testing {
+    let title = if app.failover.both_unavailable {
+        " 节点列表 · 默认与备用节点均不可用 ".to_string()
+    } else if app.failover.switch_failed {
+        " 节点列表 · 节点切换失败 ".to_string()
+    } else if app.failover.migration_failed {
+        " 节点列表 · 连接迁移失败 ".to_string()
+    } else if app.failover.notice.is_some() {
+        " 节点列表 · 节点检测提示 ".to_string()
+    } else if progress.testing {
         format!(
             " 节点列表 · 测速中 {}/{}（可用 {}） ",
             progress.completed, progress.total, progress.alive
@@ -91,7 +109,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .block(
             Block::bordered()
                 .title(title)
-                .border_style(Style::default().fg(theme.border))
+                .border_style(Style::default().fg(if app.failover.has_alert() {
+                    theme.danger
+                } else {
+                    theme.border
+                }))
                 .style(Style::default().bg(theme.surface)),
         )
         .row_highlight_style(

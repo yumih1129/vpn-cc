@@ -67,6 +67,60 @@ fn defaults_and_persistence_round_trip() {
 }
 
 #[test]
+fn health_check_url_persists_and_rejects_invalid_values() {
+    let dir = temp_dir("store-health-url");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    assert_eq!(
+        store.settings().health_check_url,
+        vpn_cc::config::DEFAULT_HEALTH_CHECK_URL
+    );
+    assert!(store.set_health_check_url("ftp://example.com/health").is_err());
+    assert!(store.set_health_check_url("not-a-url").is_err());
+    let normalized = store
+        .set_health_check_url("  https://example.com/health  ")
+        .expect("保存健康检查地址");
+    assert_eq!(normalized, "https://example.com/health");
+    let reloaded = Store::in_directory(&dir).expect("重新加载设置");
+    assert_eq!(
+        reloaded.settings().health_check_url,
+        "https://example.com/health"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backup_node_persists_and_clears_when_removed() {
+    let dir = temp_dir("store-backup");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    let both = parse_subscription(
+        "trojan://pass@a.example.com:443#NodeA\ntrojan://pass@b.example.com:443#NodeB",
+    )
+    .expect("解析订阅");
+    store
+        .set_subscription("https://example.com/sub", &both)
+        .expect("保存订阅");
+    store.set_selected_node("NodeA").expect("设置默认节点");
+    store.set_backup_node("NodeB").expect("设置备用节点");
+    assert_eq!(store.settings().backup_node, "NodeB");
+    let reloaded = Store::load(None, Some(&dir)).expect("重新加载");
+    assert_eq!(reloaded.settings().backup_node, "NodeB");
+    let error = store.set_backup_node("NodeA").expect_err("默认节点不能设为备用");
+    assert!(error.message.contains("默认节点"));
+    store
+        .set_node_roles("NodeB", "NodeA")
+        .expect("默认与备用互换");
+    assert_eq!(store.settings().selected_node, "NodeB");
+    assert_eq!(store.settings().backup_node, "NodeA");
+    let only_b =
+        parse_subscription("trojan://pass@b.example.com:443#NodeB").expect("解析新订阅");
+    assert!(store
+        .refresh_subscription_if_current("https://example.com/sub", &only_b)
+        .expect("刷新订阅"));
+    assert_eq!(store.settings().backup_node, "");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn future_version_normalizes_in_memory_without_persisting_migrations() {
     let dir = temp_dir("future-version");
     let original = serde_json::json!({

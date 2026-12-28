@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/illustrations/banner.svg" alt="VPN-CC 本地代理控制台" width="100%">
   <p>
-    <img alt="version" src="https://img.shields.io/badge/version-0.2.8-38bdf8?style=flat-square">
+    <img alt="version" src="https://img.shields.io/badge/version-0.2.9-38bdf8?style=flat-square">
     <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
     <img alt="rust" src="https://img.shields.io/badge/rust-1.88%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
@@ -76,24 +76,24 @@
 
 | 平台 | 下载文件 |
 | --- | --- |
-| macOS（Apple Silicon） | `vpn-cc-0.2.8-macos-arm64` |
+| macOS（Apple Silicon） | `vpn-cc-0.2.9-macos-arm64` |
 | macOS（图标版 `.app`） | `vpn-cc.app.zip` |
-| Linux x64 | `vpn-cc-0.2.8-linux-x64` |
-| Windows x64 | `vpn-cc-0.2.8-windows-x64.exe` |
+| Linux x64 | `vpn-cc-0.2.9-linux-x64` |
+| Windows x64 | `vpn-cc-0.2.9-windows-x64.exe` |
 
 版本号与 `Cargo.toml` 一致，文件命名格式为 `vpn-cc-<版本>-<平台>-<架构>`。
 
 macOS / Linux 赋予执行权限后运行；Windows 保持 `vpn-cc.exe` 原名直接运行。建议恢复默认名称 `vpn-cc`，与下文命令一致：
 
 ```bash
-chmod +x vpn-cc-0.2.8-macos-arm64
-mv vpn-cc-0.2.8-macos-arm64 vpn-cc
+chmod +x vpn-cc-0.2.9-macos-arm64
+mv vpn-cc-0.2.9-macos-arm64 vpn-cc
 ./vpn-cc
 ```
 
 - **macOS 图标版**：下载 `vpn-cc.app.zip`，解压后双击 `vpn-cc.app` 打开浏览器 Web 控制台，不在 Dock 显示图标。
 - **默认名称**：`vpn-cc` / `vpn-cc.exe` 可正常执行 `cli remove`。
-- **带后缀文件名**：功能不变，`--version` 仍显示 `vpn-cc 0.2.8`；仅 `--help` 的 `Usage:` 显示实际文件名，Windows `cli install` 按 exe 文件名注册命令。
+- **带后缀文件名**：功能不变，`--version` 仍显示 `vpn-cc 0.2.9`；仅 `--help` 的 `Usage:` 显示实际文件名，Windows `cli install` 按 exe 文件名注册命令。
 
 ### 三步上手
 
@@ -329,6 +329,7 @@ vpn-cc storage open                        # 打开可执行文件所在目录
 - 导入会校验协议字段、VMess / VLESS UUID、YAML `network` 白名单与 WireGuard 密钥 / 地址；非法节点记入 `skipped` 并跳过。保留名节点会分配无冲突运行时 tag。
 - 订阅直连固定已校验 DNS；域名订阅直连失败后不使用本地代理回退，避免 SSRF 与 DNS 重绑定；公网 IP 字面量订阅可在直连失败后使用本地代理回退。
 - 每条订阅记录唯一 ID（雪花算法）；刷新订阅或执行 `vpn-cc subscription info --refresh` 时解析 `Subscription-Userinfo` 响应头（兼容对象存储 meta 前缀、`totl` 错拼、无到期时间、`total=0` 不限量与毫秒/微秒时间戳），无响应头时保留上次成功数据。`subscription info` 返回订阅 ID、地址、当前状态、更新时间、流量获取时间、上/下行、已用、总量、剩余、使用比例、到期时间与剩余天数；`subscription list` 同步展示剩余流量与到期时间。
+- 节点支持「默认 / 备用 / 当前」三态：Web 发节点列表操作列提供「备用」按钮，Web 与 TUI 代理节点界面统一使用 `b` 键将选中节点设为备用；默认节点与备用节点不允许相同，切换默认节点时若与备用节点重合则两者角色互换。核心运行且由当前入口托管时，按核心类型周期探测默认与备用节点（Mihomo 每 5 秒、sing-box 每 10 秒、Xray 每 20 秒，默认/备用并行探测，单次超时 4 秒；Xray 探测实例基础设施异常时保留上一轮状态并退避重试，不计为节点不可用）：默认节点故障/超时且备用可用时切换到备用节点，当前标签动态移到备用节点（Mihomo 生成默认优先/备用优先两个原生 fallback 策略组，通过外层 PROXY 选择组切换优先级模式并校验运行态，内部组名纳入节点保留名避免冲突；profile 规则与 `sub-rules` 中直接指向默认/备用节点的目标改写为 PROXY，自定义策略组保留原有结构并将组内默认/备用成员映射为 PROXY，保留 `DIRECT`、`REJECT` 等自定义选择语义，故障切换不重启核心，调整默认/备用成员时重载核心；sing-box 通过运行时接口切换、校验运行态且不重启核心；Xray 重启核心生效），切换后（含手动切换默认节点）关闭旧连接以迁移流量入口，Mihomo 与新版 sing-box 支持关闭连接接口时直接关闭全部连接，旧版 sing-box 不支持时改用重启核心迁移连接，其他核心不支持时降级为提示，连接迁移失败时记录告警并在下一探测周期重试；备选生效期间若备用节点再次故障，则探测默认节点可用时切回默认，默认仍不可用则记录告警并在 Web / TUI 提示默认与备用节点均不可用；备用为当前状态在核心重启后保持；核心切换类型探测产生的默认/备用节点不可用提示在后续周期对称保留，直至对应节点恢复或角色调整；重启型切换区分停止与启动失败并校验实际运行态，连续失败后保留告警并后台按 30 秒间隔尝试恢复核心；节点切换失败时记录失败原因、进入可见告警并自动重试（Xray 重启失败按 2 / 4 / 8 秒重试核心切换，当前核心仍在运行时重试重启而非误判成功），探测提交前通过跨进程提交锁串行化并校验设置、状态快照与监控周期代次，用户操作或生命周期变化时放弃旧周期结果；切换核心类型后探测默认与备用节点，按当前核心协议规范化当前角色，存在不可用节点时记录日志并在 Web / TUI 提示（CLI 输出 `nodeNotice`）；备用节点标记时按当前核心校验协议支持；探测地址默认 `http://www.gstatic.com/generate_204`，可通过 `vpn-cc config health-check-url`、Web/TUI「订阅管理」中的「探测地址」卡片（与订阅地址一致的内联编辑方式，Enter 保存 / Esc 取消）或配置项修改为其他合法 HTTP/HTTPS 地址，统一用于原生 fallback、故障切换探测与节点延迟检测；保存后即时生效，运行中的核心自动重载配置，失败时提示重启核心；备用为当前状态持久化到 `data/runtime/failover-state.json`，核心重启后保持当前节点。
 - 订阅管理提供两个独立周期配置：「延迟检测」周期（15 / 30 / 60 分钟）仅检测最近成功更新时间已超过周期或尚未成功的节点，修改周期后从当前时间重新计算下一次检测，各节点最近成功检测时间（含节点配置指纹，节点配置变化自动失效）及最近一次延迟值与可用状态持久化到 `data/runtime/node-delay-state.json` 并在 Web / TUI / CLI 之间共享；检测过程中将运行态（是否检测中、轮次标识、开始 / 完成时间、总数、已完成数、可用 / 失败数）写入 `data/runtime/delay-test-progress.json`，检测轮次通过 `data/runtime/delay-test.lock` 跨进程串行化，进度超过 60 秒无更新自动失效；Web 与 TUI 实时展示进度，Web 通过节点与进度事件增量刷新，守护模式下其他进程通过共享状态每 1–2 秒同步刷新；「定时刷新」周期（关闭 / 6 / 12 / 24 小时 / 每天 03:00，默认关闭）仅在核心运行且由当前 Web / TUI / CLI 入口托管核心时触发，按周期执行订阅列表全量刷新（当前订阅同步节点、规则与流量信息，其余订阅同步更新节点列表、跳过节点、流量与更新时间），并在 Geo 数据未就绪时后台触发 Geo 下载；「每天 03:00」按本机本地时间每日 03:00 触发，滚动周期按当前时间顺延，错过每日 03:00 后重新启动不再立即补刷，直接推进到下一个本地 03:00；三端共用同一份配置数据，修改周期后滚动模式从当前时间重新计时、每日模式定位到下一个本地 03:00，定时刷新触发开始即写入下一次触发时间，失败按短间隔重试，成功或重试耗尽后按当前周期或下一个本地 03:00 顺延；下次触发时间持久化到 `data/runtime/subscription-schedule.json`，缺失或设置文件中的定时刷新周期、订阅列表或订阅更新时间发生变化时按全部订阅最新更新时间补算，关闭定时刷新或订阅列表清空时清理；延迟检测的下次检测时间持久化到 `data/runtime/delay-test-schedule.json`，启动时恢复已保存的计划（未到期不提前触发），核心启动、周期变更与检测触发后更新，忙碌无法启动检测时保留到期状态并等待锁释放后执行、不再静默推进下一次时间，核心停止时清理；各节点成功时间记录为本轮检测开始时间并按周期判断到期，避免整轮结果完成时间晚于下一次触发时间导致空跑；Web 与 TUI 均展示「下次检测时间：yyyy-MM-dd HH:mm:ss」及检测进度；TUI 每秒检测调度文件变化，仅在时间内容变化时触发重绘；全量刷新期间当前订阅被切换或删除时仅取消该订阅的配置应用、单个订阅被删除时跳过，不覆盖新状态；每条订阅刷新时同步更新其自身节点列表与跳过节点记录；Geo 下载失败作为警告不触发刷新重试；订阅配置未变化时不重启核心；订阅列表支持行刷新（当前订阅完整应用节点与规则，非当前订阅更新节点列表、跳过节点、流量与更新时间）与全部刷新（逐条刷新并汇总成功 / 失败），Web 与 TUI 均展示「下次刷新时间：yyyy-MM-dd HH:mm:ss」。
 
 ### 系统代理与备份
@@ -374,10 +375,10 @@ bash scripts/linux/package.sh      # Linux  → dist/vpn-cc
 - 产物写入 `dist/` 临时文件，完成权限 / 签名处理后原子替换；前端资源嵌入单一可执行文件。
 
 ```bash
-bash scripts/macos/package.sh vpn-cc-0.2.8-macos-arm64
-bash scripts/linux/package.sh vpn-cc-0.2.8-linux-x64
-.\scripts\windows\package.ps1 -Name vpn-cc-0.2.8-windows-x64
-scripts\windows\package.cmd vpn-cc-0.2.8-windows-x64
+bash scripts/macos/package.sh vpn-cc-0.2.9-macos-arm64
+bash scripts/linux/package.sh vpn-cc-0.2.9-linux-x64
+.\scripts\windows\package.ps1 -Name vpn-cc-0.2.9-windows-x64
+scripts\windows\package.cmd vpn-cc-0.2.9-windows-x64
 ```
 
 图标版打包保留裸单文件，并额外生成图标产物：
@@ -393,7 +394,7 @@ scripts\windows\package-icon.cmd        # Windows cmd 转发入口
 - macOS Helper 安装位置：`/Library/PrivilegedHelperTools/com.relayscope.vpn-cc.tun-helper` 与 `/Library/LaunchDaemons/com.relayscope.vpn-cc.tun-helper.plist`，通过 `/var/run/com.relayscope.vpn-cc.tun-helper.sock` 按需触发，空闲不保留进程。
 - Linux 图标包执行 `bash install.sh` 安装到当前用户目录（`~/.local/share/vpn-cc`、`~/.local/share/applications`、`~/.local/share/icons/hicolor`、`~/.local/bin/vpn-cc`）。
 
-上传 Release 时使用上述附件名，也可用 `gh release upload v0.2.8 dist/vpn-cc#vpn-cc-0.2.8-macos-arm64` 改名。GitHub Release 上传 `.app` 请使用 `vpn-cc.app.zip`。
+上传 Release 时使用上述附件名，也可用 `gh release upload v0.2.9 dist/vpn-cc#vpn-cc-0.2.9-macos-arm64` 改名。GitHub Release 上传 `.app` 请使用 `vpn-cc.app.zip`。
 
 开发 Web 界面：
 

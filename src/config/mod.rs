@@ -43,6 +43,29 @@ pub const DEFAULT_DNS_DOMESTIC: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
 pub const DEFAULT_DNS_FOREIGN: [&str; 2] =
     ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"];
 pub const MAX_DNS_SERVERS: usize = 4;
+pub const DEFAULT_HEALTH_CHECK_URL: &str = "http://www.gstatic.com/generate_204";
+
+pub fn normalize_health_check_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("探测地址不能为空"));
+    }
+    if trimmed.chars().count() > 2048 || trimmed.chars().any(char::is_control) {
+        return Err(AppError::bad_request("探测地址无效或过长"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::bad_request("探测地址无效"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::bad_request("探测地址仅支持 http / https"));
+    }
+    if parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(AppError::bad_request("探测地址缺少有效主机或不支持认证信息"));
+    }
+    Ok(trimmed.to_string())
+}
 
 const MIHOMO_RULE_KINDS: [&str; 21] = [
     "DOMAIN",
@@ -459,6 +482,10 @@ pub struct PublicNode {
     pub network: String,
     pub tls: bool,
     pub selected: bool,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub backup: bool,
     pub delay: Option<u32>,
     pub alive: Option<bool>,
 }
@@ -472,6 +499,8 @@ pub fn public_proxy(proxy: &Proxy, selected_node: &str) -> PublicNode {
         network: proxy.network(),
         tls: proxy.is_tls(),
         selected: proxy.name == selected_node,
+        default: false,
+        backup: false,
         delay: None,
         alive: None,
     }
@@ -1014,6 +1043,8 @@ impl NodeTags {
             "FREEDOM",
             "BLACKHOLE",
             "DNS",
+            "VPNCC-AUTO-DEFAULT",
+            "VPNCC-AUTO-BACKUP",
         ];
         let reserved_upper: Vec<String> = reserved
             .iter()

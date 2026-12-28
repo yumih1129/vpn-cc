@@ -329,7 +329,6 @@ async fn cleanup_tun_interface(reason: &str) -> bool {
 const MAX_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024;
 const MAX_PENDING_LOGS: usize = 1000;
-const PROBE_URL: &str = "http://www.gstatic.com/generate_204";
 const XRAY_PROBE_BATCH: usize = 64;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -438,6 +437,12 @@ pub struct ConnectionSummary {
     pub count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectionMigrationOutcome {
+    Completed,
+    Unsupported,
+}
+
 #[derive(Clone, Debug)]
 pub struct CoreSwitchResult {
     pub kind: CoreKind,
@@ -537,6 +542,9 @@ struct CoreInner {
     kill_tx: Option<oneshot::Sender<()>>,
     traffic_cancel: Option<watch::Sender<bool>>,
     traffic_task: Option<tokio::task::JoinHandle<()>>,
+    failover_cancel: Option<watch::Sender<bool>>,
+    failover_task: Option<tokio::task::JoinHandle<()>>,
+    failover_generation: u64,
     live_monitor_key: Option<String>,
     proxy_seen: HashMap<String, (u64, u64)>,
     proxy_upload_total: u64,
@@ -854,6 +862,9 @@ impl Default for CoreInner {
             kill_tx: None,
             traffic_cancel: None,
             traffic_task: None,
+            failover_cancel: None,
+            failover_task: None,
+            failover_generation: 0,
             live_monitor_key: None,
             proxy_seen: HashMap::new(),
             proxy_upload_total: 0,
@@ -1191,6 +1202,7 @@ pub struct MihomoCore {
     exit_cleanup_lock: tokio::sync::Mutex<()>,
     stop_lock: tokio::sync::Mutex<()>,
     transition_lock: tokio::sync::Mutex<()>,
+    failover_commit: tokio::sync::Mutex<()>,
     logs: Mutex<VecDeque<LogEntry>>,
     pending_logs: Mutex<VecDeque<LogEntry>>,
     last_tail_logs: Mutex<Vec<LogEntry>>,
@@ -1224,6 +1236,7 @@ impl MihomoCore {
             exit_cleanup_lock: tokio::sync::Mutex::new(()),
             stop_lock: tokio::sync::Mutex::new(()),
             transition_lock: tokio::sync::Mutex::new(()),
+            failover_commit: tokio::sync::Mutex::new(()),
             logs: Mutex::new(VecDeque::new()),
             pending_logs: Mutex::new(VecDeque::new()),
             last_tail_logs: Mutex::new(Vec::new()),
@@ -1271,6 +1284,14 @@ impl MihomoCore {
 
     pub fn store(&self) -> Arc<Mutex<Store>> {
         self.store.clone()
+    }
+
+    pub(crate) fn failover_commit_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.failover_commit
+    }
+
+    pub(crate) fn failover_generation(&self) -> u64 {
+        self.lock().failover_generation
     }
 
     pub async fn detect_version(self: &Arc<Self>) -> Option<String> {
@@ -2272,6 +2293,12 @@ impl MihomoCore {
             && lock_store(&self.store).settings().capture_mode == CaptureMode::Tun
     }
 
+    fn health_check_url(&self) -> String {
+        let store = lock_store(&self.store);
+        crate::config::normalize_health_check_url(&store.settings().health_check_url)
+            .unwrap_or_else(|_| crate::config::DEFAULT_HEALTH_CHECK_URL.to_string())
+    }
+
     fn controller(&self) -> AppResult<Controller> {
         let owned = {
             let inner = self.lock();
@@ -2482,10 +2509,29 @@ impl MihomoCore {
         }
         self.ensure_start_generation(generation)?;
         self.clear_xray_snapshot();
-        let settings = lock_store(&self.store).settings().clone();
+        let (settings, settings_path) = {
+            let guard = lock_store(&self.store);
+            (guard.settings().clone(), guard.file_path().to_path_buf())
+        };
         let kind = settings.core_type;
         let proxies = settings.proxies.clone();
-        let selected = settings.selected_node.clone();
+        let default_node = settings.selected_node.clone();
+        let backup_node = settings.backup_node.clone();
+        let failover_state = crate::failover::read_state(&settings_path);
+        let active_from_state = failover_state
+            .active_node
+            .as_deref()
+            .filter(|name| *name == default_node || *name == backup_node)
+            .map(str::to_string)
+            .unwrap_or_else(|| default_node.clone());
+        let prefer_backup = !backup_node.is_empty()
+            && backup_node != default_node
+            && active_from_state == backup_node;
+        let selected = if !backup_node.is_empty() && backup_node != default_node {
+            active_from_state
+        } else {
+            default_node.clone()
+        };
         let mode = settings.proxy_mode;
         let capture_mode = settings.capture_mode;
         let tun = capture_mode == CaptureMode::Tun;
@@ -2511,6 +2557,7 @@ impl MihomoCore {
         let block_ads = settings.block_ads;
         let ipv6 = settings.ipv6;
         let lan_share = settings.lan_share;
+        let health_check_url = settings.health_check_url.clone();
         let profile_yaml = settings.profile_yaml.clone();
         let rules_override = settings.rules_override;
         let profile_active = profile_yaml.is_some();
@@ -2722,6 +2769,9 @@ impl MihomoCore {
                     tun,
                     profile_yaml,
                     rules_override,
+                    selected_node: default_node.clone(),
+                    backup_node: backup_node.clone(),
+                    health_check_url: health_check_url.clone(),
                 },
             )?,
             CoreKind::Xray => write_xray_config(
@@ -2902,10 +2952,23 @@ impl MihomoCore {
             ),
             "info",
         );
-        if kind == CoreKind::Mihomo && !selected.is_empty() {
-            let _ = self.select_node(&selected, false).await;
+        if kind == CoreKind::Mihomo {
+            if backup_node.trim().is_empty() {
+                if !selected.is_empty() {
+                    let _ = self.select_node(&selected, false).await;
+                }
+            } else if let Err(error) = self
+                .set_mihomo_failover_group_mode(prefer_backup)
+                .await
+            {
+                self.add_log(
+                    &format!("设置 Mihomo 故障切换模式失败：{}", error.message),
+                    "warn",
+                );
+            }
         }
         self.ensure_start_generation(generation)?;
+        self.start_failover_monitor();
         let _cleanup = self.exit_cleanup_lock.lock().await;
         self.ensure_start_generation(generation)?;
         if tun {
@@ -3518,6 +3581,7 @@ impl MihomoCore {
     async fn stop_locked(self: &Arc<Self>, reset_capture_mode: bool) -> AppResult<()> {
         let _stop_transition = self.begin_stop_transition();
         let _controller_guard = self.controller_gate.write().await;
+        self.cancel_failover();
         self.cancel_traffic_and_wait().await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         if let Some(session) = self.foreign_session() {
@@ -4138,6 +4202,7 @@ impl MihomoCore {
     }
 
     async fn stop_child(&self) -> AppResult<()> {
+        self.cancel_failover();
         self.cancel_traffic_and_wait().await;
         let (kill_tx, target) = {
             let mut inner = self.lock();
@@ -4348,7 +4413,7 @@ impl MihomoCore {
             });
         }
         lock_store(&self.store).validate_core_kind(kind)?;
-        let _transition = self.transition_lock.lock().await;
+        let transition = self.transition_lock.lock().await;
         Self::ensure_restart_ready(&self.lock())?;
         let previous_kind = lock_store(&self.store).settings().core_type;
         if previous_kind == kind {
@@ -4419,6 +4484,8 @@ impl MihomoCore {
         if !was_running {
             lock_store(&self.store).set_core_kind(kind)?;
             self.clear_delays();
+            drop(transition);
+            self.probe_failover_after_core_switch().await;
             return Ok(CoreSwitchResult {
                 kind,
                 previous_kind,
@@ -4482,14 +4549,18 @@ impl MihomoCore {
         }
         self.clear_delays();
         match self.start_with_tun_fallback().await {
-            Ok(fell_back) => Ok(CoreSwitchResult {
-                kind,
-                previous_kind,
-                was_running: true,
-                switched: true,
-                started: true,
-                fallback_to_system_proxy: fallback_to_system_proxy || fell_back,
-            }),
+            Ok(fell_back) => {
+                drop(transition);
+                self.probe_failover_after_core_switch().await;
+                Ok(CoreSwitchResult {
+                    kind,
+                    previous_kind,
+                    was_running: true,
+                    switched: true,
+                    started: true,
+                    fallback_to_system_proxy: fallback_to_system_proxy || fell_back,
+                })
+            }
             Err(start_error) => {
                 let rollback_store =
                     lock_store(&self.store).restore_settings_snapshot(previous_settings);
@@ -4854,42 +4925,50 @@ impl MihomoCore {
 
     pub async fn list_nodes(&self) -> Vec<PublicNode> {
         self.hydrate_delays_from_persisted();
-        let (proxies, selected_node) = {
+        let (proxies, default_node, backup_node, active_node) = {
             let store = lock_store(&self.store);
+            let settings = store.settings();
+            let default_node = settings.selected_node.trim().to_string();
+            let backup_node = settings.backup_node.trim().to_string();
+            let state = crate::failover::read_state(store.file_path());
+            let active_node = state
+                .active_node
+                .filter(|name| name == &default_node || name == &backup_node)
+                .unwrap_or_else(|| default_node.clone());
             (
-                store.settings().proxies.clone(),
-                store.settings().selected_node.clone(),
+                settings.proxies.clone(),
+                default_node,
+                backup_node,
+                active_node,
             )
         };
-        let mut nodes: Vec<PublicNode> = proxies
-            .iter()
-            .map(|proxy| public_proxy(proxy, &selected_node))
-            .collect();
+        let mut current_node = active_node;
         let running = self.is_running();
         let tags = (running && self.core_kind() != CoreKind::Xray)
             .then(|| self.runtime_node_tags())
             .transpose()
             .ok()
             .flatten();
+        let mut delays: Vec<(String, (Option<u32>, bool))> = Vec::new();
         if running && self.core_kind() != CoreKind::Xray {
             if let Ok(controller) = self.controller() {
                 if let Ok(data) = controller.get("/proxies", Duration::from_secs(6)).await {
                     let selected_now = data
                         .get("proxies")
-                        .and_then(|groups| groups.get("PROXY"))
-                        .and_then(|group| group.get("now"))
-                        .and_then(|value| value.as_str())
+                        .and_then(|groups| groups.as_object())
+                        .and_then(|groups| resolve_runtime_proxy_node(groups, "PROXY"))
                         .map(|runtime| {
                             tags.as_ref()
-                                .map(|tags| self.original_node_name(tags, runtime))
-                                .unwrap_or_else(|| runtime.to_string())
+                                .map(|tags| self.original_node_name(tags, &runtime))
+                                .unwrap_or(runtime)
                         })
                         .unwrap_or_default();
-                    let mut delays: Vec<(String, (Option<u32>, bool))> = Vec::new();
-                    for node in nodes.iter_mut() {
+                    if !selected_now.is_empty() {
+                        current_node = selected_now;
+                    }
+                    for node in proxies.iter() {
                         let Some(runtime) = tags.as_ref().and_then(|tags| tags.tag(&node.name))
                         else {
-                            node.selected = node.name == selected_now;
                             continue;
                         };
                         if let Some(current) =
@@ -4911,7 +4990,6 @@ impl MihomoCore {
                                 ));
                             }
                         }
-                        node.selected = node.name == selected_now;
                     }
                     let mut inner = self.lock();
                     for (name, record) in delays {
@@ -4920,6 +4998,15 @@ impl MihomoCore {
                 }
             }
         }
+        let mut nodes: Vec<PublicNode> = proxies
+            .iter()
+            .map(|proxy| {
+                let mut node = public_proxy(proxy, &current_node);
+                node.default = proxy.name == default_node;
+                node.backup = proxy.name == backup_node;
+                node
+            })
+            .collect();
         {
             let inner = self.lock();
             for node in nodes.iter_mut() {
@@ -4936,21 +5023,113 @@ impl MihomoCore {
         self.ensure_node(name)?;
         let running = self.is_running();
         let kind = self.core_kind();
-        if kind == CoreKind::Xray {
-            let tags = self.runtime_node_tags()?;
-            if tags.tag(name).is_none() {
-                return Err(AppError::bad_request(format!(
-                    "当前 Xray 核心不支持该节点协议：{name}"
-                )));
+        let tags = self.runtime_node_tags()?;
+        if tags.tag(name).is_none() {
+            return Err(AppError::bad_request(format!(
+                "当前 {} 核心不支持该节点协议：{name}",
+                kind.display_name()
+            )));
+        }
+        let _commit_guard = if persist {
+            Some(self.failover_commit_lock().lock().await)
+        } else {
+            None
+        };
+        let settings_path = {
+            let guard = lock_store(&self.store);
+            guard.file_path().to_path_buf()
+        };
+        let _cross_commit_guard = if persist {
+            Some(crate::failover::acquire_commit_lock(&settings_path).await?)
+        } else {
+            None
+        };
+        let mut previous: Option<(
+            String,
+            String,
+            String,
+            crate::failover::FailoverState,
+            PathBuf,
+        )> = None;
+        let mut native_mihomo_fallback = false;
+        if persist {
+            let (prev_selected, prev_backup, prev_state, settings_path) = {
+                let mut guard = lock_store(&self.store);
+                let _ = guard.reload_if_changed();
+                let settings = guard.settings();
+                (
+                    settings.selected_node.clone(),
+                    settings.backup_node.clone(),
+                    crate::failover::read_state(guard.file_path()),
+                    guard.file_path().to_path_buf(),
+                )
+            };
+            let next_backup = if prev_backup == name {
+                prev_selected.clone()
+            } else {
+                prev_backup.clone()
+            };
+            let has_backup = !next_backup.trim().is_empty();
+            native_mihomo_fallback = kind == CoreKind::Mihomo && has_backup;
+            {
+                let mut guard = lock_store(&self.store);
+                guard.set_node_roles(name, &next_backup)?;
+            }
+            previous = Some((
+                prev_selected,
+                prev_backup,
+                next_backup,
+                prev_state,
+                settings_path.clone(),
+            ));
+            if !has_backup {
+                let _ = crate::failover::clear_state(&settings_path);
+            } else {
+                let next_state = crate::failover::FailoverState {
+                    active_node: Some(name.to_string()),
+                    active_role: Some("default".to_string()),
+                    default_healthy: None,
+                    backup_healthy: None,
+                    both_unavailable: false,
+                    switch_failed: false,
+                    switch_error: None,
+                    migration_failed: false,
+                    migration_error: None,
+                    message: None,
+                    notice: None,
+                    updated_at: Some(now_iso()),
+                };
+                let _ = crate::failover::write_state(&settings_path, &next_state);
             }
         }
-        if running && kind == CoreKind::Xray {
-            if !persist {
-                return Err(AppError::bad_request("Xray 核心切换节点需要保存节点选择"));
+        if kind == CoreKind::Xray {
+            if running {
+                if !persist {
+                    return Err(AppError::bad_request("Xray 核心切换节点需要保存节点选择"));
+                }
+                self.add_log(&format!("已切换节点：{name}"), "info");
+                if let Err(error) = self.restart_with_failover_retries().await {
+                    mark_failover_switch_failed(&settings_path, &error);
+                    self.add_log(&format!("节点切换失败：{}", error.message), "error");
+                    self.start_failover_monitor();
+                    return Err(AppError::conflict(format!(
+                        "节点已保存，核心重启失败，当前设置已保留：{}",
+                        error.message
+                    )));
+                }
+                let nodes = self.list_nodes().await;
+                let _ = self.events.send(CoreEvent::Nodes(nodes));
+                return Ok(());
             }
-            lock_store(&self.store).set_selected_node(name)?;
+        } else if native_mihomo_fallback && running {
+            if !persist {
+                return Ok(());
+            }
             self.add_log(&format!("已切换节点：{name}"), "info");
-            if let Err(error) = Box::pin(self.restart()).await {
+            if let Err(error) = self.restart_with_failover_retries().await {
+                mark_failover_switch_failed(&settings_path, &error);
+                self.add_log(&format!("节点切换失败：{}", error.message), "error");
+                self.start_failover_monitor();
                 return Err(AppError::conflict(format!(
                     "节点已保存，核心重启失败，当前设置已保留：{}",
                     error.message
@@ -4959,15 +5138,7 @@ impl MihomoCore {
             let nodes = self.list_nodes().await;
             let _ = self.events.send(CoreEvent::Nodes(nodes));
             return Ok(());
-        }
-        let previous = if persist {
-            let previous = lock_store(&self.store).settings().selected_node.clone();
-            lock_store(&self.store).set_selected_node(name)?;
-            Some(previous)
-        } else {
-            None
-        };
-        if running {
+        } else if running {
             let runtime_result: AppResult<()> = async {
                 let tags = self.runtime_node_tags()?;
                 let runtime_name = tags
@@ -4994,16 +5165,28 @@ impl MihomoCore {
                             .await;
                     }
                 }
+                self.verify_runtime_selected_node(runtime_name).await?;
                 Ok(())
             }
             .await;
             if let Err(error) = runtime_result {
-                let Some(previous) = previous else {
+                let Some((prev_selected, prev_backup, expected_backup, prev_state, settings_path)) =
+                    previous
+                else {
                     return Err(error);
                 };
-                return match lock_store(&self.store)
-                    .restore_selected_node_if_current(&previous, name)
-                {
+                let restored = lock_store(&self.store).restore_node_roles_if_current(
+                    &prev_selected,
+                    &prev_backup,
+                    name,
+                    &expected_backup,
+                );
+                if prev_state.active_node.is_none() && !prev_state.both_unavailable {
+                    let _ = crate::failover::clear_state(&settings_path);
+                } else {
+                    let _ = crate::failover::write_state(&settings_path, &prev_state);
+                }
+                return match restored {
                     Ok(()) => Err(AppError::conflict(format!(
                         "运行时节点切换失败，已恢复原节点选择：{}",
                         error.message
@@ -5014,6 +5197,19 @@ impl MihomoCore {
                     ))),
                 };
             }
+            if persist && kind != CoreKind::Xray {
+                if let Err(error) = self.migrate_connections_or_restart().await {
+                    mark_failover_migration_failed(&settings_path, &error);
+                    self.add_log(&format!("节点切换后迁移连接失败：{}", error.message), "warn");
+                    if !self.is_running() {
+                        self.start_failover_monitor();
+                    }
+                    return Err(AppError::conflict(format!(
+                        "节点已保存，连接迁移失败：{}",
+                        error.message
+                    )));
+                }
+            }
         }
         if persist {
             self.add_log(&format!("已切换节点：{name}"), "info");
@@ -5021,6 +5217,603 @@ impl MihomoCore {
         let nodes = self.list_nodes().await;
         let _ = self.events.send(CoreEvent::Nodes(nodes));
         Ok(())
+    }
+
+    pub async fn set_backup_node(self: &Arc<Self>, name: &str) -> AppResult<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::bad_request("备用节点名称不能为空"));
+        }
+        self.ensure_node(name)?;
+        let kind = self.core_kind();
+        let tags = self.runtime_node_tags()?;
+        if tags.tag(name).is_none() {
+            return Err(AppError::bad_request(format!(
+                "当前 {} 核心不支持该节点协议：{name}",
+                kind.display_name()
+            )));
+        }
+        let _commit_guard = self.failover_commit_lock().lock().await;
+        let settings_path = {
+            let guard = lock_store(&self.store);
+            guard.file_path().to_path_buf()
+        };
+        let _cross_commit_guard = crate::failover::acquire_commit_lock(&settings_path).await?;
+        let (selected, previous_backup, previous_state) = {
+            let mut guard = lock_store(&self.store);
+            let _ = guard.reload_if_changed();
+            let settings = guard.settings();
+            (
+                settings.selected_node.trim().to_string(),
+                settings.backup_node.trim().to_string(),
+                crate::failover::read_state(guard.file_path()),
+            )
+        };
+        if name == selected {
+            return Err(AppError::bad_request("默认节点不能同时设为备用节点"));
+        }
+        lock_store(&self.store).set_backup_node(name)?;
+        let previous_active = previous_state.active_node.clone();
+        let active_invalidated = previous_active
+            .as_deref()
+            .is_some_and(|old| old != selected.as_str() && old != name);
+        let reset_state = active_invalidated || previous_state.active_node.is_none();
+        let mut state = if reset_state {
+            crate::failover::FailoverState {
+                active_node: Some(selected.clone()),
+                active_role: Some("default".to_string()),
+                default_healthy: None,
+                backup_healthy: None,
+                both_unavailable: false,
+                switch_failed: false,
+                switch_error: None,
+                migration_failed: false,
+                migration_error: None,
+                message: None,
+                notice: None,
+                updated_at: Some(now_iso()),
+            }
+        } else {
+            let mut state = previous_state.clone();
+            state.switch_failed = false;
+            state.switch_error = None;
+            state.migration_failed = false;
+            state.migration_error = None;
+            state.notice = None;
+            state.updated_at = Some(now_iso());
+            state
+        };
+        if reset_state {
+            let _ = crate::failover::write_state(&settings_path, &state);
+        }
+        let mihomo_config_changed = kind == CoreKind::Mihomo && previous_backup != name;
+        if self.is_running() {
+            if kind == CoreKind::Xray {
+                if active_invalidated {
+                    if let Err(error) = self.restart_with_failover_retries().await {
+                        state.switch_failed = true;
+                        state.switch_error = Some(format!("节点切换失败：{}", error.message));
+                        state.updated_at = Some(now_iso());
+                        let _ = crate::failover::write_state(&settings_path, &state);
+                        self.add_log(&format!("节点切换失败：{}", error.message), "error");
+                        self.start_failover_monitor();
+                        return Err(AppError::conflict(format!(
+                            "备用节点已保存，核心重启失败：{}",
+                            error.message
+                        )));
+                    }
+                }
+            } else if mihomo_config_changed {
+                let _ = crate::failover::write_state(&settings_path, &state);
+                if let Err(error) = self.restart_with_failover_retries().await {
+                    state.switch_failed = true;
+                    state.switch_error = Some(format!("节点切换失败：{}", error.message));
+                    state.updated_at = Some(now_iso());
+                    let _ = crate::failover::write_state(&settings_path, &state);
+                    self.add_log(&format!("节点切换失败：{}", error.message), "error");
+                    self.start_failover_monitor();
+                    return Err(AppError::conflict(format!(
+                        "备用节点已保存，核心重启失败：{}",
+                        error.message
+                    )));
+                }
+            } else if active_invalidated {
+                let switch_result = if kind == CoreKind::Mihomo {
+                    self.set_mihomo_failover_group_mode(false).await
+                } else {
+                    self.select_node(&selected, false).await
+                };
+                match switch_result {
+                    Ok(()) => {
+                        if let Err(error) = self.migrate_connections_or_restart().await {
+                            state.migration_failed = true;
+                            state.migration_error =
+                                Some(format!("连接迁移失败：{}", error.message));
+                            state.updated_at = Some(now_iso());
+                            let _ = crate::failover::write_state(&settings_path, &state);
+                            self.add_log(
+                                &format!("节点切换后迁移连接失败：{}", error.message),
+                                "warn",
+                            );
+                            if !self.is_running() {
+                                self.start_failover_monitor();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        state.switch_failed = true;
+                        state.switch_error = Some(format!("节点切换失败：{}", error.message));
+                        state.updated_at = Some(now_iso());
+                        let _ = crate::failover::write_state(&settings_path, &state);
+                        self.add_log(
+                            &format!("节点切换失败：{}", error.message),
+                            "warn",
+                        );
+                    }
+                }
+            }
+        }
+        self.emit_nodes_throttled(true);
+        Ok(())
+    }
+
+    pub(crate) async fn migrate_connections_after_failover(
+        &self,
+    ) -> AppResult<ConnectionMigrationOutcome> {
+        if self.core_kind() == CoreKind::Xray {
+            return Ok(ConnectionMigrationOutcome::Completed);
+        }
+        let controller = self.controller()?;
+        match controller
+            .delete("/connections", Duration::from_secs(6))
+            .await
+        {
+            Ok(_) => Ok(ConnectionMigrationOutcome::Completed),
+            Err(error) => {
+                let lower = error.message.to_ascii_lowercase();
+                let unsupported = error.message.contains("HTTP 404")
+                    || error.message.contains("HTTP 405")
+                    || lower.contains("not found")
+                    || lower.contains("method not allowed");
+                if unsupported {
+                    Ok(ConnectionMigrationOutcome::Unsupported)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn migrate_connections_or_restart(self: &Arc<Self>) -> AppResult<()> {
+        match self.migrate_connections_after_failover().await? {
+            ConnectionMigrationOutcome::Completed => Ok(()),
+            ConnectionMigrationOutcome::Unsupported => {
+                if self.core_kind() == CoreKind::SingBox && self.is_running() {
+                    self.add_log(
+                        "当前 sing-box 版本不支持关闭全部连接，改用重启核心迁移连接",
+                        "info",
+                    );
+                    self.restart_with_failover_retries().await
+                } else {
+                    self.add_log(
+                        "当前核心版本不支持关闭全部连接，旧连接将在断开后自然释放",
+                        "info",
+                    );
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn restart_with_failover_retries(self: &Arc<Self>) -> AppResult<()> {
+        let mut result = if self.is_running() {
+            Box::pin(self.restart()).await
+        } else {
+            Box::pin(self.start()).await
+        };
+        if let Err(first_error) = &result {
+            self.add_log(
+                &format!("节点切换失败：{}", first_error.message),
+                "warn",
+            );
+        }
+        if result.is_err() {
+            for delay_secs in [2u64, 4, 8] {
+                self.add_log(
+                    &format!("节点切换失败，{} 秒后重试核心切换", delay_secs),
+                    "warn",
+                );
+                tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+                result = if self.is_running() {
+                    Box::pin(self.restart()).await
+                } else {
+                    Box::pin(self.start()).await
+                };
+                if result.is_ok() {
+                    if self.is_running() {
+                        break;
+                    }
+                    result = Err(AppError::conflict("核心重启后未处于运行状态"));
+                }
+            }
+        }
+        result
+    }
+
+    async fn verify_runtime_selected_node(&self, expected: &str) -> AppResult<()> {
+        let controller = self.controller()?;
+        let mut last_error: Option<AppError> = None;
+        for attempt in 0..3 {
+            match controller.get("/proxies", Duration::from_secs(6)).await {
+                Ok(data) => {
+                    let selected = data
+                        .get("proxies")
+                        .and_then(|groups| groups.as_object())
+                        .and_then(|groups| resolve_runtime_proxy_node(groups, "PROXY"));
+                    if selected.as_deref() == Some(expected) {
+                        return Ok(());
+                    }
+                    last_error = Some(AppError::conflict(format!(
+                        "节点切换后运行态未生效：期望 {expected}，实际 {}",
+                        selected.as_deref().unwrap_or("未知")
+                    )));
+                }
+                Err(error) => last_error = Some(error),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| AppError::conflict("节点切换后运行态校验失败")))
+    }
+
+    async fn verify_mihomo_failover_group_mode(&self, prefer_backup: bool) -> AppResult<()> {
+        let controller = self.controller()?;
+        let target = if prefer_backup {
+            crate::config::mihomo::FAILOVER_BACKUP_GROUP
+        } else {
+            crate::config::mihomo::FAILOVER_DEFAULT_GROUP
+        };
+        let mut last_error: Option<AppError> = None;
+        for attempt in 0..3 {
+            match controller.get("/proxies", Duration::from_secs(6)).await {
+                Ok(data) => {
+                    let current = data
+                        .get("proxies")
+                        .and_then(|groups| groups.get("PROXY"))
+                        .and_then(|group| group.get("now"))
+                        .and_then(|value| value.as_str());
+                    if current == Some(target) {
+                        return Ok(());
+                    }
+                    last_error = Some(AppError::conflict(format!(
+                        "Mihomo 故障切换模式未生效：期望 {target}，实际 {}",
+                        current.unwrap_or("未知")
+                    )));
+                }
+                Err(error) => last_error = Some(error),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| AppError::conflict("Mihomo 故障切换模式校验失败")))
+    }
+
+    pub(crate) async fn reload_mihomo_health_check_url(
+        self: &Arc<Self>,
+    ) -> AppResult<bool> {
+        if self.core_kind() != CoreKind::Mihomo
+            || !self.is_running()
+            || self.is_transitioning()
+            || self.status().busy
+        {
+            return Ok(false);
+        }
+        let (settings_path, default_node, backup_node) = {
+            let mut guard = lock_store(&self.store);
+            let _ = guard.reload_if_changed();
+            let settings = guard.settings();
+            (
+                guard.file_path().to_path_buf(),
+                settings.selected_node.trim().to_string(),
+                settings.backup_node.trim().to_string(),
+            )
+        };
+        if backup_node.is_empty() || backup_node == default_node {
+            return Ok(false);
+        }
+        let health_check_url = self.health_check_url();
+        let config_path = self.runtime_dir.join("config.yaml");
+        let _commit_guard = self.failover_commit_lock().lock().await;
+        let _cross_commit_guard = crate::failover::acquire_commit_lock(&settings_path).await?;
+        if self.core_kind() != CoreKind::Mihomo
+            || !self.is_running()
+            || self.is_transitioning()
+            || self.status().busy
+        {
+            return Ok(false);
+        }
+        if !crate::config::mihomo::sync_health_check_url(&config_path, &health_check_url)? {
+            return Ok(false);
+        }
+        let controller = self.controller()?;
+        controller
+            .put(
+                "/configs?force=true",
+                serde_json::json!({ "path": config_path.to_string_lossy() }),
+                Duration::from_secs(10),
+            )
+            .await?;
+        let prefer_backup = crate::failover::read_state(&settings_path)
+            .active_node
+            .as_deref()
+            == Some(backup_node.as_str());
+        if let Err(error) = self.set_mihomo_failover_group_mode(prefer_backup).await {
+            self.add_log(
+                &format!("探测地址已重载，故障切换模式恢复失败：{}", error.message),
+                "warn",
+            );
+            return Err(error);
+        }
+        self.add_log("探测地址已更新，核心配置已重载", "info");
+        Ok(true)
+    }
+
+    pub(crate) async fn set_mihomo_failover_group_mode(
+        &self,
+        prefer_backup: bool,
+    ) -> AppResult<()> {
+        self.sync_mihomo_failover_group_mode(prefer_backup)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn sync_mihomo_failover_group_mode(
+        &self,
+        prefer_backup: bool,
+    ) -> AppResult<bool> {
+        if self.core_kind() != CoreKind::Mihomo {
+            return Ok(false);
+        }
+        let controller = self.controller()?;
+        let target = if prefer_backup {
+            crate::config::mihomo::FAILOVER_BACKUP_GROUP
+        } else {
+            crate::config::mihomo::FAILOVER_DEFAULT_GROUP
+        };
+        let current = controller
+            .get("/proxies", Duration::from_secs(6))
+            .await
+            .ok()
+            .and_then(|data| {
+                data.get("proxies")
+                    .and_then(|groups| groups.get("PROXY"))
+                    .and_then(|group| group.get("now"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            });
+        if current.as_deref() == Some(target) {
+            return Ok(false);
+        }
+        controller
+            .put(
+                "/proxies/PROXY",
+                serde_json::json!({ "name": target }),
+                Duration::from_secs(6),
+            )
+            .await?;
+        self.verify_mihomo_failover_group_mode(prefer_backup).await?;
+        Ok(true)
+    }
+
+    pub(crate) async fn probe_failover_after_core_switch(&self) {
+        let (settings_path, default_node, backup_node) = {
+            let mut guard = lock_store(&self.store);
+            let _ = guard.reload_if_changed();
+            let settings = guard.settings();
+            (
+                guard.file_path().to_path_buf(),
+                settings.selected_node.trim().to_string(),
+                settings.backup_node.trim().to_string(),
+            )
+        };
+        if default_node.is_empty() {
+            return;
+        }
+        let backup_required = !backup_node.is_empty() && backup_node != default_node;
+        let tags = self.runtime_node_tags().ok();
+        let supported = |name: &str| {
+            tags.as_ref()
+                .and_then(|tags| tags.tag(name))
+                .is_some()
+        };
+        let default_supported = supported(&default_node);
+        let backup_supported = backup_required && supported(&backup_node);
+        let (default_ok, backup_ok) = if self.is_running() {
+            let mut names = vec![default_node.clone()];
+            if backup_required {
+                names.push(backup_node.clone());
+            }
+            let health = match self.probe_failover_nodes(&names).await {
+                Ok(value) => value,
+                Err(error) => {
+                    self.add_log(
+                        &format!("核心切换后节点探测失败：{}", error.message),
+                        "warn",
+                    );
+                    return;
+                }
+            };
+            (
+                health.get(&default_node).copied().unwrap_or(false),
+                if backup_required {
+                    health.get(&backup_node).copied().unwrap_or(false)
+                } else {
+                    true
+                },
+            )
+        } else {
+            (
+                default_supported,
+                if backup_required {
+                    backup_supported
+                } else {
+                    true
+                },
+            )
+        };
+        let both_unavailable = backup_required && !default_ok && !backup_ok;
+        let mut warnings = Vec::new();
+        if !default_ok {
+            warnings.push(format!("默认节点不可用：{default_node}"));
+        }
+        if backup_required && !backup_ok {
+            warnings.push(format!("备用节点不可用：{backup_node}"));
+        }
+        let notice = if warnings.is_empty() {
+            None
+        } else {
+            Some(format!("核心切换检测：{}", warnings.join("；")))
+        };
+        let _commit_guard = self.failover_commit_lock().lock().await;
+        let Ok(_cross_commit_guard) =
+            crate::failover::acquire_commit_lock(&settings_path).await
+        else {
+            return;
+        };
+        let mut state = crate::failover::read_state(&settings_path);
+        let previous_notice = state.notice.clone();
+        let active_valid = |name: &str| {
+            if name == default_node {
+                default_supported
+            } else if backup_required && name == backup_node {
+                backup_supported
+            } else {
+                false
+            }
+        };
+        let active = state
+            .active_node
+            .clone()
+            .filter(|name| active_valid(name));
+        let mut next_active = active.unwrap_or_else(|| {
+            if backup_required && backup_supported && !default_supported {
+                backup_node.clone()
+            } else if backup_required && !default_supported && !backup_supported {
+                backup_node.clone()
+            } else {
+                default_node.clone()
+            }
+        });
+        if !active_valid(&next_active) {
+            next_active = if backup_required && backup_supported {
+                backup_node.clone()
+            } else {
+                default_node.clone()
+            };
+        }
+        state.active_node = Some(next_active.clone());
+        state.active_role = Some(
+            if backup_required && next_active == backup_node {
+                "backup"
+            } else {
+                "default"
+            }
+            .to_string(),
+        );
+        state.default_healthy = Some(default_ok);
+        state.backup_healthy = Some(backup_ok);
+        state.both_unavailable = both_unavailable;
+        state.message = both_unavailable.then(|| "默认节点与备用节点均不可用".to_string());
+        state.notice = notice.clone();
+        state.updated_at = Some(now_iso());
+        if let Err(error) = crate::failover::write_state(&settings_path, &state) {
+            self.add_log(&format!("保存核心切换检测结果失败：{}", error.message), "warn");
+        }
+        if notice != previous_notice {
+            if let Some(notice) = notice {
+                self.add_log(&notice, "warn");
+            } else {
+                self.add_log("核心切换检测告警已解除", "info");
+            }
+        }
+        self.notify_nodes_changed();
+    }
+
+    pub(crate) async fn probe_failover_nodes(
+        &self,
+        names: &[String],
+    ) -> AppResult<HashMap<String, bool>> {
+        let mut result: HashMap<String, bool> = names
+            .iter()
+            .map(|name| (name.clone(), false))
+            .collect();
+        if names.is_empty() || !self.is_running() {
+            return Ok(result);
+        }
+        let kind = self.core_kind();
+        let health_check_url = self.health_check_url();
+        if kind == CoreKind::Xray {
+            let proxies: Vec<Proxy> = {
+                let store = lock_store(&self.store);
+                let all = &store.settings().proxies;
+                names
+                    .iter()
+                    .filter_map(|name| {
+                        all.iter()
+                            .find(|proxy| &proxy.name == name)
+                            .filter(|proxy| crate::config::xray::supports_proxy(*proxy))
+                            .cloned()
+                    })
+                    .collect()
+            };
+            if proxies.is_empty() {
+                return Ok(result);
+            }
+            let executable = self.resolve_core_path()?;
+            let values = self
+                .xray_probe_batch(&executable, &proxies, &health_check_url, |_, _| {})
+                .await?;
+            for (index, proxy) in proxies.iter().enumerate() {
+                if let Some(value) = values.get(index) {
+                    result.insert(proxy.name.clone(), value.is_some());
+                }
+            }
+            return Ok(result);
+        }
+        let tags = self.runtime_node_tags()?;
+        let controller = self.controller()?;
+        let encoded_url: String =
+            url::form_urlencoded::byte_serialize(health_check_url.as_bytes()).collect();
+        let mut tasks = Vec::new();
+        for name in names {
+            let Some(runtime) = tags.tag(name) else {
+                continue;
+            };
+            let encoded_runtime: String =
+                url::form_urlencoded::byte_serialize(runtime.as_bytes()).collect();
+            let path = format!(
+                "/proxies/{encoded_runtime}/delay?timeout=4000&url={encoded_url}"
+            );
+            let name = name.clone();
+            let controller = &controller;
+            tasks.push(async move {
+                let ok = matches!(
+                    controller.get(&path, Duration::from_secs(6)).await,
+                    Ok(value)
+                        if value
+                            .get("delay")
+                            .and_then(|item| item.as_u64())
+                            .is_some_and(|delay| delay > 0)
+                );
+                (name, ok)
+            });
+        }
+        for (name, ok) in futures_util::future::join_all(tasks).await {
+            result.insert(name, ok);
+        }
+        Ok(result)
     }
 
     async fn acquire_delay_test_lock(&self) -> AppResult<RuntimeFileLockGuard> {
@@ -5078,9 +5871,11 @@ impl MihomoCore {
         let controller = self.controller()?;
         let encoded: String =
             url::form_urlencoded::byte_serialize(runtime_name.as_bytes()).collect();
-        let path = format!(
-            "/proxies/{encoded}/delay?timeout=5000&url=http://www.gstatic.com/generate_204"
-        );
+        let health_check_url = self.health_check_url();
+        let encoded_url: String =
+            url::form_urlencoded::byte_serialize(health_check_url.as_bytes()).collect();
+        let path =
+            format!("/proxies/{encoded}/delay?timeout=5000&url={encoded_url}");
         match controller.get(&path, Duration::from_secs(7)).await {
             Ok(value) => {
                 let delay = value
@@ -5215,16 +6010,31 @@ impl MihomoCore {
 
     fn public_nodes_snapshot(&self) -> Vec<PublicNode> {
         self.hydrate_delays_from_persisted();
-        let (proxies, selected_node) = {
+        let (proxies, default_node, backup_node, active_node) = {
             let store = lock_store(&self.store);
+            let settings = store.settings();
+            let default_node = settings.selected_node.trim().to_string();
+            let backup_node = settings.backup_node.trim().to_string();
+            let state = crate::failover::read_state(store.file_path());
+            let active_node = state
+                .active_node
+                .filter(|name| name == &default_node || name == &backup_node)
+                .unwrap_or_else(|| default_node.clone());
             (
-                store.settings().proxies.clone(),
-                store.settings().selected_node.clone(),
+                settings.proxies.clone(),
+                default_node,
+                backup_node,
+                active_node,
             )
         };
         let mut nodes: Vec<PublicNode> = proxies
             .iter()
-            .map(|proxy| public_proxy(proxy, &selected_node))
+            .map(|proxy| {
+                let mut node = public_proxy(proxy, &active_node);
+                node.default = proxy.name == default_node;
+                node.backup = proxy.name == backup_node;
+                node
+            })
             .collect();
         let inner = self.lock();
         for node in nodes.iter_mut() {
@@ -5487,6 +6297,7 @@ impl MihomoCore {
             return Ok(Vec::new());
         }
         let executable = self.resolve_core_path()?;
+        let health_check_url = self.health_check_url();
         let total = proxies.len();
         let mut round = DelayTestRound::start(self, trigger, total);
         let mut results: Vec<TestResult> = Vec::with_capacity(total);
@@ -5511,7 +6322,7 @@ impl MihomoCore {
             let batch: Vec<crate::config::Proxy> = pending[index..end].to_vec();
             index = end;
             let probe_result = self
-                .xray_probe_batch(&executable, &batch, |offset, delay| {
+                .xray_probe_batch(&executable, &batch, &health_check_url, |offset, delay| {
                     let proxy = &batch[offset];
                     {
                         let mut inner = self.lock();
@@ -5551,12 +6362,20 @@ impl MihomoCore {
         &self,
         executable: &Path,
         proxies: &[crate::config::Proxy],
+        health_check_url: &str,
         mut on_result: impl FnMut(usize, Option<u32>) + Send,
     ) -> AppResult<Vec<Option<u32>>> {
         let ports = allocate_ports(proxies.len())?;
-        let schema = XraySchema::from_version(
-            probe_version(CoreKind::Xray, executable).await.as_deref(),
-        );
+        let cached_version = {
+            let inner = self.lock();
+            let value = inner.version.trim().to_string();
+            (!value.is_empty()).then_some(value)
+        };
+        let version = match cached_version {
+            Some(version) => Some(version),
+            None => probe_version(CoreKind::Xray, executable).await,
+        };
+        let schema = XraySchema::from_version(version.as_deref());
         let config = crate::config::xray::build_probe_config(proxies, &ports, schema)?;
         let content = serde_json::to_string_pretty(&config)
             .map_err(|error| AppError::internal(format!("测速配置序列化失败：{error}")))?;
@@ -5599,12 +6418,17 @@ impl MihomoCore {
         }
         let mut values: Vec<Option<u32>> = vec![None; proxies.len()];
         let targets: Vec<(usize, u16)> = ports.iter().enumerate().map(|(i, p)| (i, *p)).collect();
-        let mut probes =
-            futures_util::stream::iter(targets.into_iter().map(|(index, port)| async move {
-                let delay = probe_through_proxy(port, Duration::from_secs(5)).await.ok();
+        let health_check_url = health_check_url.to_string();
+        let mut probes = futures_util::stream::iter(targets.into_iter().map(|(index, port)| {
+            let health_check_url = health_check_url.clone();
+            async move {
+                let delay = probe_through_proxy(port, &health_check_url, Duration::from_secs(5))
+                    .await
+                    .ok();
                 (index, delay)
-            }))
-            .buffer_unordered(TEST_CONCURRENCY);
+            }
+        }))
+        .buffer_unordered(TEST_CONCURRENCY);
         while let Some((index, delay)) = probes.next().await {
             if let Some(slot) = values.get_mut(index) {
                 *slot = delay;
@@ -6017,6 +6841,132 @@ impl MihomoCore {
             }
         }
     }
+
+    pub(crate) fn start_failover_monitor(self: &Arc<Self>) {
+        self.cancel_failover();
+        let generation = {
+            let mut inner = self.lock();
+            inner.failover_generation = inner.failover_generation.wrapping_add(1);
+            inner.failover_generation
+        };
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let core = self.clone();
+        let task = tokio::spawn(async move {
+            let mut consecutive_errors = 0u32;
+            loop {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                let kind = core.core_kind();
+                let base_interval = crate::failover::check_interval_secs(kind);
+                let sleep_secs = if core.is_running()
+                    && !core.is_transitioning()
+                    && !core.status().busy
+                {
+                    match crate::failover::run_cycle(&core, generation).await {
+                        Ok(()) => {
+                            consecutive_errors = 0;
+                            base_interval
+                        }
+                        Err(error) => {
+                            if core.failover_generation() == generation {
+                                core.add_log(
+                                    &format!("节点故障切换探测失败：{}", error.message),
+                                    "warn",
+                                );
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                base_interval.saturating_mul(
+                                    1u64 << consecutive_errors.min(2),
+                                )
+                            } else {
+                                base_interval
+                            }
+                        }
+                    }
+                } else if !core.is_running()
+                    && !core.is_transitioning()
+                    && !core.status().busy
+                    && crate::failover::should_recover_core(&core)
+                {
+                    consecutive_errors = 0;
+                    let _ = core.start().await;
+                    30
+                } else {
+                    consecutive_errors = 0;
+                    base_interval
+                };
+                tokio::select! {
+                    changed = cancel_rx.changed() => {
+                        if changed.is_err() || *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                }
+            }
+        });
+        let mut inner = self.lock();
+        inner.failover_cancel = Some(cancel_tx);
+        inner.failover_task = Some(task);
+    }
+
+    fn cancel_failover(&self) {
+        let (cancel, task) = {
+            let mut inner = self.lock();
+            inner.failover_generation = inner.failover_generation.wrapping_add(1);
+            (inner.failover_cancel.take(), inner.failover_task.take())
+        };
+        if let Some(cancel) = cancel {
+            let _ = cancel.send(true);
+        }
+        drop(task);
+    }
+
+    pub(crate) fn notify_nodes_changed(&self) {
+        self.emit_nodes_throttled(true);
+    }
+}
+
+fn mark_failover_switch_failed(settings_path: &std::path::Path, error: &AppError) {
+    let mut state = crate::failover::read_state(settings_path);
+    state.switch_failed = true;
+    state.switch_error = Some(format!("节点切换失败：{}", error.message));
+    state.updated_at = Some(now_iso());
+    let _ = crate::failover::write_state(settings_path, &state);
+}
+
+fn mark_failover_migration_failed(settings_path: &std::path::Path, error: &AppError) {
+    let mut state = crate::failover::read_state(settings_path);
+    state.migration_failed = true;
+    state.migration_error = Some(format!("连接迁移失败：{}", error.message));
+    state.updated_at = Some(now_iso());
+    let _ = crate::failover::write_state(settings_path, &state);
+}
+
+fn resolve_runtime_proxy_node(
+    groups: &serde_json::Map<String, serde_json::Value>,
+    start: &str,
+) -> Option<String> {
+    let mut current = start.to_string();
+    for _ in 0..8 {
+        let now = groups
+            .get(&current)?
+            .get("now")?
+            .as_str()?
+            .trim();
+        if now.is_empty() {
+            return None;
+        }
+        let next_is_group = groups
+            .get(now)
+            .is_some_and(|entry| entry.get("all").is_some() || entry.get("now").is_some());
+        if next_is_group {
+            current = now.to_string();
+        } else {
+            return Some(now.to_string());
+        }
+    }
+    None
 }
 
 pub fn parse_core_version(output: &str) -> Option<String> {
@@ -6423,53 +7373,30 @@ async fn wait_all_ready(ports: &[u16], timeout: Duration) -> bool {
     }
 }
 
-async fn probe_through_proxy(port: u16, timeout: Duration) -> AppResult<u32> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn probe_through_proxy(port: u16, health_check_url: &str, timeout: Duration) -> AppResult<u32> {
+    let url = crate::config::normalize_health_check_url(health_check_url)?;
     let started = Instant::now();
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut stream = tokio::time::timeout_at(
-        deadline,
-        tokio::net::TcpStream::connect(("127.0.0.1", port)),
-    )
-    .await
-    .map_err(|_| AppError::gateway_timeout("节点探测超时"))?
-    .map_err(|error| AppError::bad_gateway(format!("节点探测失败：{error}")))?;
-    let request = format!(
-        "GET {PROBE_URL} HTTP/1.1\r\nHost: www.gstatic.com\r\nUser-Agent: vpn-cc-probe\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
-    );
-    tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes()))
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
+        .map_err(|error| AppError::internal(format!("节点探测代理初始化失败：{error}")))?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .timeout(timeout)
+        .build()
+        .map_err(|error| AppError::internal(format!("节点探测客户端初始化失败：{error}")))?;
+    let response = client
+        .get(&url)
+        .header("User-Agent", "vpn-cc-probe")
+        .send()
         .await
-        .map_err(|_| AppError::gateway_timeout("节点探测超时"))?
-        .map_err(|error| AppError::bad_gateway(format!("节点探测失败：{error}")))?;
-    let mut buffer = vec![0u8; 512];
-    let mut filled = 0usize;
-    loop {
-        let read = tokio::time::timeout_at(deadline, stream.read(&mut buffer[filled..]))
-            .await
-            .map_err(|_| AppError::gateway_timeout("节点探测超时"))?
-            .map_err(|error| AppError::bad_gateway(format!("节点探测失败：{error}")))?;
-        if read == 0 {
-            break;
-        }
-        filled += read;
-        if buffer[..filled]
-            .windows(4)
-            .any(|window| window == b"\r\n\r\n")
-        {
-            break;
-        }
-        if filled >= buffer.len() {
-            break;
-        }
-    }
-    let text = String::from_utf8_lossy(&buffer[..filled]);
-    let succeeded = text
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .is_some_and(|code| (200..300).contains(&code));
-    if !succeeded {
+        .map_err(|error| {
+            if error.is_timeout() {
+                AppError::gateway_timeout("节点探测超时")
+            } else {
+                AppError::bad_gateway(format!("节点探测失败：{error}"))
+            }
+        })?;
+    if !response.status().is_success() {
         return Err(AppError::bad_gateway("节点未返回有效响应"));
     }
     Ok((started.elapsed().as_millis().min(u32::MAX as u128) as u32).max(1))

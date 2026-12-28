@@ -93,15 +93,17 @@ pub enum SubscriptionField {
     Mode,
     Rules,
     DelayTest,
+    HealthCheck,
     SubscriptionRefresh,
 }
 
 impl SubscriptionField {
-    pub const ALL: [SubscriptionField; 5] = [
+    pub const ALL: [SubscriptionField; 6] = [
         SubscriptionField::Subscription,
         SubscriptionField::Mode,
         SubscriptionField::Rules,
         SubscriptionField::DelayTest,
+        SubscriptionField::HealthCheck,
         SubscriptionField::SubscriptionRefresh,
     ];
 
@@ -326,6 +328,7 @@ pub enum AppCommand {
     RefreshAll,
     ClearLogs,
     SelectNode(String),
+    SetBackupNode(String),
     TestNode(String),
     TestAll,
     ImportSubscription(String),
@@ -349,6 +352,7 @@ pub enum AppCommand {
     },
     SetRefreshMinutes(u32),
     SetSubscriptionRefreshHours(u32),
+    SetHealthCheckUrl(String),
     SetProxyPort(u16),
     InstallCore(InstallTarget),
     CheckUpdates,
@@ -405,6 +409,7 @@ pub struct App {
     pub status: CoreStatus,
     pub core_available: bool,
     pub nodes: Vec<PublicNode>,
+    pub failover: crate::failover::FailoverState,
     pub node_selected: usize,
     pub node_table: TableState,
     pub node_search: String,
@@ -433,6 +438,8 @@ pub struct App {
     pub port_editing: bool,
     pub subscription_input: String,
     pub subscription_editing: bool,
+    pub health_check_input: String,
+    pub health_check_editing: bool,
     pub subscription_edit_index: Option<usize>,
     pub subscription_selected: usize,
     pub rules_text: String,
@@ -485,6 +492,7 @@ impl App {
             status,
             core_available: false,
             nodes: Vec::new(),
+            failover: crate::failover::FailoverState::default(),
             node_selected: 0,
             node_table: TableState::default(),
             node_search: String::new(),
@@ -513,6 +521,8 @@ impl App {
             port_editing: false,
             subscription_input: String::new(),
             subscription_editing: false,
+            health_check_input: String::new(),
+            health_check_editing: false,
             subscription_edit_index: None,
             subscription_selected: 0,
             rules_text: String::new(),
@@ -554,6 +564,7 @@ impl App {
         };
         app.reload_core_stamp();
         app.init_config_env_state();
+        app.refresh_failover_state();
         app
     }
 
@@ -574,6 +585,22 @@ impl App {
         self.status = self.core.status();
         self.core_available = self.core.resolve_core_path().is_ok();
         self.clamp_selection();
+    }
+
+    pub fn refresh_failover_state(&mut self) -> bool {
+        let state = {
+            let store = lock_store(&self.store);
+            crate::failover::read_state(store.file_path())
+        };
+        if state == self.failover {
+            return false;
+        }
+        let was_alert = self.failover.has_alert();
+        self.failover = state;
+        if self.failover.has_alert() && !was_alert {
+            self.push_toast(ToastLevel::Error, self.failover.alert_message());
+        }
+        true
     }
 
     pub fn handle_core_kind_changed(&mut self) {
@@ -1092,11 +1119,12 @@ impl App {
     }
 
     pub fn sync_texts(&mut self) {
-        let (rules, url) = {
+        let (rules, url, health_url) = {
             let store = lock_store(&self.store);
             (
                 store.settings().rules.join("\n"),
                 store.settings().subscription_url.clone(),
+                store.settings().health_check_url.clone(),
             )
         };
         if !self.rules_editing {
@@ -1107,6 +1135,9 @@ impl App {
         }
         if !self.subscription_editing {
             self.subscription_input = url;
+        }
+        if !self.health_check_editing {
+            self.health_check_input = health_url;
         }
     }
 
@@ -1262,6 +1293,11 @@ impl App {
         store.settings().subscription_url.clone()
     }
 
+    fn saved_health_check_url(&self) -> String {
+        let store = lock_store(&self.store);
+        store.settings().health_check_url.clone()
+    }
+
     fn subscription_entries(&self) -> Vec<SubscriptionEntry> {
         let store = lock_store(&self.store);
         store.settings().subscriptions.clone()
@@ -1396,6 +1432,9 @@ impl App {
         }
         if self.subscription_editing {
             return self.handle_subscription_edit(key);
+        }
+        if self.health_check_editing {
+            return self.handle_health_check_edit(key);
         }
         if self.rules_editing {
             return self.handle_rules_edit(key);
@@ -1579,6 +1618,40 @@ impl App {
         Vec::new()
     }
 
+    fn handle_health_check_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        match key.code {
+            KeyCode::Esc => {
+                self.health_check_editing = false;
+                self.health_check_input = self.saved_health_check_url();
+            }
+            KeyCode::Enter => {
+                let url = self.health_check_input.trim().to_string();
+                match crate::config::normalize_health_check_url(&url) {
+                    Ok(normalized) => {
+                        self.health_check_editing = false;
+                        self.health_check_input = normalized.clone();
+                        return vec![AppCommand::SetHealthCheckUrl(normalized)];
+                    }
+                    Err(error) => self.push_toast(ToastLevel::Error, error.message),
+                }
+            }
+            KeyCode::Backspace => {
+                self.health_check_input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.health_check_input.clear();
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.health_check_input.chars().count() < 2048 =>
+            {
+                self.health_check_input.push(character);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
     fn handle_rules_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -1717,6 +1790,11 @@ impl App {
                     return vec![AppCommand::TestNode(node.name)];
                 }
             }
+            KeyCode::Char('b') => {
+                if let Some(node) = self.selected_node() {
+                    return vec![AppCommand::SetBackupNode(node.name)];
+                }
+            }
             KeyCode::Char('a') => return vec![AppCommand::TestAll],
             KeyCode::Char('p') => {
                 self.cycle_protocol();
@@ -1848,6 +1926,10 @@ impl App {
                         self.next_subscription_refresh_hours(),
                     )];
                 }
+                SubscriptionField::HealthCheck => {
+                    self.health_check_editing = true;
+                    self.health_check_input = self.saved_health_check_url();
+                }
                 SubscriptionField::Rules => {
                     self.rules_text = self.saved_rules_text();
                     self.rules_cursor = editor::char_len(&self.rules_text);
@@ -1876,6 +1958,10 @@ impl App {
                 } else {
                     self.push_toast(ToastLevel::Error, "请先选择一条订阅".to_string());
                 }
+            }
+            KeyCode::Char('e') if self.subscription_focus == SubscriptionField::HealthCheck => {
+                self.health_check_editing = true;
+                self.health_check_input = self.saved_health_check_url();
             }
             KeyCode::Char('d') if self.subscription_focus == SubscriptionField::Subscription => {
                 let Some(entry) = selected_entry else {
@@ -2690,6 +2776,14 @@ impl App {
                     self.action_lock.clone(),
                 )));
             }
+            AppCommand::SetBackupNode(name) => {
+                self.push_toast(ToastLevel::Info, format!("正在设置备用节点：{name}"));
+                return Ok(CommandOutcome::Background(background_set_backup_node(
+                    core,
+                    name,
+                    self.action_lock.clone(),
+                )));
+            }
             AppCommand::TestNode(name) => {
                 self.push_toast(ToastLevel::Info, format!("正在测速：{name}"));
                 return Ok(CommandOutcome::Background(background_test_node(core, name)));
@@ -2821,6 +2915,17 @@ impl App {
                     ),
                     Err(message) => self.push_toast(ToastLevel::Error, message),
                 }
+            }
+            AppCommand::SetHealthCheckUrl(url) => {
+                self.push_toast(ToastLevel::Info, "正在保存探测地址…".to_string());
+                let store = self.store.clone();
+                let action_lock = self.action_lock.clone();
+                return Ok(CommandOutcome::Background(background_set_health_check_url(
+                    core,
+                    store,
+                    url,
+                    action_lock,
+                )));
             }
             AppCommand::SaveRules(rules) => {
                 return Ok(CommandOutcome::Background(background_save_rules(
@@ -3486,9 +3591,67 @@ fn background_select_node(
         let _guard = action_lock.lock().await;
         match core.select_node(&name, true).await {
             Ok(()) => {
-                background_result_saved(ToastLevel::Success, format!("已切换节点：{name}"), true)
+                background_result_saved(ToastLevel::Success, format!("已设为默认节点：{name}"), true)
             }
             Err(error) => background_result(ToastLevel::Error, error.message, false),
+        }
+    })
+}
+
+fn background_set_backup_node(
+    core: Arc<MihomoCore>,
+    name: String,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        let _guard = action_lock.lock().await;
+        match core.set_backup_node(&name).await {
+            Ok(()) => background_result_saved(
+                ToastLevel::Success,
+                format!("已设为备用节点：{name}"),
+                true,
+            ),
+            Err(error) => background_result(ToastLevel::Error, error.message, false),
+        }
+    })
+}
+
+fn background_set_health_check_url(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    url: String,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        let _guard = action_lock.lock().await;
+        let normalized = {
+            let mut guard = lock_store(&store);
+            guard
+                .set_health_check_url(&url)
+                .map_err(|error| error.message)
+        };
+        if let Err(message) = normalized {
+            return background_result(ToastLevel::Error, message, false);
+        }
+        match core.reload_mihomo_health_check_url().await {
+            Ok(true) => background_result_saved(
+                ToastLevel::Success,
+                "探测地址已保存，核心配置已重载",
+                true,
+            ),
+            Ok(false) => background_result_saved(
+                ToastLevel::Success,
+                "探测地址已保存",
+                true,
+            ),
+            Err(error) => background_result_saved(
+                ToastLevel::Warning,
+                format!(
+                    "探测地址已保存；核心配置重载失败，请重启核心后生效：{}",
+                    error.message
+                ),
+                true,
+            ),
         }
     })
 }

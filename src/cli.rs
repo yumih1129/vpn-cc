@@ -199,6 +199,11 @@ pub enum ConfigCommand {
         /// 分钟数；省略时为查看
         value: Option<u32>,
     },
+    /// 查看或设置节点探测地址（仅支持 http / https）
+    HealthCheckUrl {
+        /// 探测地址；省略时为查看
+        value: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1687,6 +1692,7 @@ fn config_summary(store: &Arc<Mutex<Store>>) -> Value {
             "address": format!("127.0.0.1:{}", settings.mixed_port),
             "refreshMinutes": settings.refresh_minutes,
             "xrayConnMinutes": settings.xray_conn_minutes,
+            "healthCheckUrl": settings.health_check_url,
         },
         "nextDelayTestAt": next_delay_test_at,
         "delayTestProgress": {
@@ -2306,6 +2312,10 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     summary["proxy"]["xrayConnMinutes"].as_u64().unwrap_or(0) as u32;
                 println!("Xray 连接保留：{xray_conn_minutes} 分钟");
                 println!(
+                    "探测地址：{}",
+                    summary["proxy"]["healthCheckUrl"].as_str().unwrap_or("—")
+                );
+                println!(
                     "CDN 模式：{}（{}）",
                     summary["cdn"]["modeLabel"].as_str().unwrap_or("—"),
                     summary["cdn"]["mode"].as_str().unwrap_or("—")
@@ -2558,6 +2568,50 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         print_json(&json!({ "ok": true, "xrayConnMinutes": minutes }));
                     } else {
                         println!("Xray 连接保留已设置为 {minutes} 分钟");
+                    }
+                    Ok(())
+                }
+            },
+            ConfigCommand::HealthCheckUrl { value } => match value {
+                None => {
+                    let url = {
+                        let guard = lock_store(&store);
+                        guard.settings().health_check_url.clone()
+                    };
+                    if json {
+                        print_json(&json!({ "healthCheckUrl": url }));
+                    } else {
+                        println!("探测地址：{url}");
+                    }
+                    Ok(())
+                }
+                Some(raw) => {
+                    let normalized = lock_store(&store).set_health_check_url(&raw)?;
+                    let (reloaded, warning) = match core.reload_mihomo_health_check_url().await {
+                        Ok(reloaded) => (reloaded, None),
+                        Err(error) => (
+                            false,
+                            Some(format!(
+                                "核心配置重载失败，请重启核心后生效：{}",
+                                error.message
+                            )),
+                        ),
+                    };
+                    if json {
+                        print_json(&json!({
+                            "ok": true,
+                            "healthCheckUrl": normalized,
+                            "reloaded": reloaded,
+                            "warning": warning,
+                        }));
+                    } else if let Some(warning) = warning {
+                        println!(
+                            "探测地址已保存；{warning}"
+                        );
+                    } else if reloaded {
+                        println!("探测地址已保存，核心配置已重载");
+                    } else {
+                        println!("探测地址已保存");
                     }
                     Ok(())
                 }
@@ -3495,6 +3549,10 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     AppError::conflict("核心类型仅支持：mihomo / xray / sing-box")
                 })?;
                 let outcome = core.switch_kind(parsed).await?;
+                let node_notice = {
+                    let guard = lock_store(&store);
+                    crate::failover::read_state(guard.file_path()).notice
+                };
                 let (expected, file_status) = core_target(&core);
                 if json {
                     print_json(&json!({
@@ -3508,6 +3566,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "path": expected.display().to_string(),
                         "fileStatus": file_status,
                         "fileStatusLabel": file_status.label(),
+                        "nodeNotice": node_notice.clone(),
                     }));
                 } else if !outcome.switched {
                     println!("当前已是核心类型：{}", parsed.label());
@@ -3530,6 +3589,11 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             paths::core_dir().display(),
                             parsed.label()
                         );
+                    }
+                }
+                if !json {
+                    if let Some(notice) = node_notice {
+                        println!("{notice}");
                     }
                 }
                 Ok(())

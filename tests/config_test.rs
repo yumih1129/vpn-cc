@@ -44,6 +44,9 @@ fn options(mode: ProxyMode, rules: Vec<String>) -> ConfigOptions {
         tun: false,
         profile_yaml: None,
         rules_override: false,
+        selected_node: String::new(),
+        backup_node: String::new(),
+        health_check_url: vpn_cc::config::DEFAULT_HEALTH_CHECK_URL.to_string(),
     }
 }
 
@@ -133,6 +136,222 @@ fn write_verified_geo(dir: &std::path::Path, geosite: &[u8], geoip: &[u8]) {
         )
         .expect("写入 Geo 校验标记");
     }
+}
+
+#[test]
+fn mihomo_uses_native_fallback_groups_for_default_and_backup() {
+    let proxies = vec![sample_proxy("A"), sample_proxy("B")];
+    let mut opts = options(ProxyMode::Rule, Vec::new());
+    opts.selected_node = "A".to_string();
+    opts.backup_node = "B".to_string();
+    let config = create_mihomo_config(&proxies, &opts).expect("生成原生 fallback 策略组");
+    let groups = config["proxy-groups"].as_sequence().expect("策略组");
+    let find = |name: &str| {
+        groups
+            .iter()
+            .find(|group| group["name"].as_str() == Some(name))
+            .cloned()
+            .expect("策略组存在")
+    };
+    let outer = find("PROXY");
+    assert_eq!(outer["type"].as_str(), Some("select"));
+    let outer_members: Vec<&str> = outer["proxies"]
+        .as_sequence()
+        .expect("外层成员")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(
+        outer_members,
+        vec!["VPNCC-AUTO-DEFAULT", "VPNCC-AUTO-BACKUP"]
+    );
+    let default_fallback = find("VPNCC-AUTO-DEFAULT");
+    assert_eq!(default_fallback["type"].as_str(), Some("fallback"));
+    let default_members: Vec<&str> = default_fallback["proxies"]
+        .as_sequence()
+        .expect("默认优先成员")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(default_members, vec!["A", "B"]);
+    assert_eq!(
+        default_fallback["url"].as_str(),
+        Some("http://www.gstatic.com/generate_204")
+    );
+    assert_eq!(default_fallback["interval"].as_u64(), Some(5));
+    assert_eq!(default_fallback["lazy"].as_bool(), Some(false));
+    let backup_fallback = find("VPNCC-AUTO-BACKUP");
+    assert_eq!(backup_fallback["type"].as_str(), Some("fallback"));
+    let backup_members: Vec<&str> = backup_fallback["proxies"]
+        .as_sequence()
+        .expect("备用优先成员")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(backup_members, vec!["B", "A"]);
+}
+
+#[test]
+fn mihomo_failover_preserves_profile_groups_and_rewrites_member_nodes() {
+    let proxies = vec![sample_proxy("A"), sample_proxy("B")];
+    let yaml = r#"
+proxy-groups:
+  - name: Custom
+    type: select
+    proxies: [A, DIRECT]
+  - name: Auto
+    type: select
+    proxies: [A, B]
+  - name: Top
+    type: select
+    proxies: [Auto, DIRECT]
+sub-rules:
+  custom:
+    - DOMAIN-SUFFIX,example.com,Custom
+    - DOMAIN,node.example,A
+    - MATCH,Custom
+rules:
+  - DOMAIN-SUFFIX,openai.com,Custom
+  - DOMAIN,auto.example,Auto
+  - DOMAIN,node.example,A
+  - MATCH,Custom
+"#;
+    let mut opts = options(ProxyMode::Rule, Vec::new());
+    opts.profile_yaml = Some(yaml.to_string());
+    opts.selected_node = "A".to_string();
+    opts.backup_node = "B".to_string();
+    let config = create_mihomo_config(&proxies, &opts).expect("生成 profile 故障切换配置");
+    let groups = config["proxy-groups"].as_sequence().expect("策略组");
+    fn group_members<'a>(
+        groups: &'a [serde_yaml::Value],
+        name: &str,
+    ) -> Vec<&'a str> {
+        groups
+            .iter()
+            .find(|group| group["name"].as_str() == Some(name))
+            .and_then(|group| group["proxies"].as_sequence())
+            .expect("策略组存在")
+            .iter()
+            .filter_map(|member| member.as_str())
+            .collect()
+    }
+    assert_eq!(group_members(groups, "Custom"), vec!["PROXY", "DIRECT"]);
+    assert_eq!(group_members(groups, "Auto"), vec!["PROXY"]);
+    assert_eq!(group_members(groups, "Top"), vec!["Auto", "DIRECT"]);
+    let rules: Vec<&str> = config["rules"]
+        .as_sequence()
+        .expect("规则")
+        .iter()
+        .filter_map(|rule| rule.as_str())
+        .collect();
+    assert_eq!(
+        rules,
+        vec![
+            "DOMAIN-SUFFIX,openai.com,Custom",
+            "DOMAIN,auto.example,Auto",
+            "DOMAIN,node.example,PROXY",
+            "MATCH,Custom"
+        ]
+    );
+    let sub_rules: Vec<&str> = config["sub-rules"]["custom"]
+        .as_sequence()
+        .expect("子规则")
+        .iter()
+        .filter_map(|rule| rule.as_str())
+        .collect();
+    assert_eq!(
+        sub_rules,
+        vec![
+            "DOMAIN-SUFFIX,example.com,Custom",
+            "DOMAIN,node.example,PROXY",
+            "MATCH,Custom"
+        ]
+    );
+}
+
+#[test]
+fn mihomo_failover_rewrites_generated_rules_targeting_nodes() {
+    let proxies = vec![sample_proxy("A"), sample_proxy("B")];
+    let mut opts = options(
+        ProxyMode::Rule,
+        vec![
+            "DOMAIN,node.example,A".to_string(),
+            "DOMAIN,direct.example,DIRECT".to_string(),
+            "MATCH,B".to_string(),
+        ],
+    );
+    opts.selected_node = "A".to_string();
+    opts.backup_node = "B".to_string();
+    let config = create_mihomo_config(&proxies, &opts).expect("生成节点目标的故障切换配置");
+    let rules: Vec<&str> = config["rules"]
+        .as_sequence()
+        .expect("规则")
+        .iter()
+        .filter_map(|rule| rule.as_str())
+        .collect();
+    assert_eq!(
+        rules,
+        vec![
+            "DOMAIN,node.example,PROXY",
+            "DOMAIN,direct.example,DIRECT",
+            "MATCH,PROXY"
+        ]
+    );
+}
+
+#[test]
+fn mihomo_failover_avoids_internal_group_name_collisions() {
+    let proxies = vec![
+        sample_proxy("VPNCC-AUTO-DEFAULT"),
+        sample_proxy("VPNCC-AUTO-BACKUP"),
+    ];
+    let mut opts = options(ProxyMode::Rule, Vec::new());
+    opts.selected_node = "VPNCC-AUTO-DEFAULT".to_string();
+    opts.backup_node = "VPNCC-AUTO-BACKUP".to_string();
+    let config = create_mihomo_config(&proxies, &opts).expect("内部组名冲突应自动改名");
+    let proxy_names: Vec<&str> = config["proxies"]
+        .as_sequence()
+        .expect("节点")
+        .iter()
+        .filter_map(|proxy| proxy["name"].as_str())
+        .collect();
+    assert_eq!(
+        proxy_names,
+        vec!["VPNCC-AUTO-DEFAULT (2)", "VPNCC-AUTO-BACKUP (2)"]
+    );
+    let groups = config["proxy-groups"].as_sequence().expect("策略组");
+    let default_group = groups
+        .iter()
+        .find(|group| group["name"] == "VPNCC-AUTO-DEFAULT")
+        .expect("默认优先组");
+    let members: Vec<&str> = default_group["proxies"]
+        .as_sequence()
+        .expect("默认优先成员")
+        .iter()
+        .filter_map(|member| member.as_str())
+        .collect();
+    assert_eq!(
+        members,
+        vec!["VPNCC-AUTO-DEFAULT (2)", "VPNCC-AUTO-BACKUP (2)"]
+    );
+}
+
+#[test]
+fn mihomo_failover_uses_configured_health_check_url() {
+    let proxies = vec![sample_proxy("A"), sample_proxy("B")];
+    let mut opts = options(ProxyMode::Rule, Vec::new());
+    opts.selected_node = "A".to_string();
+    opts.backup_node = "B".to_string();
+    opts.health_check_url = "https://example.com/health".to_string();
+    let config = create_mihomo_config(&proxies, &opts).expect("自定义健康检查地址");
+    let groups = config["proxy-groups"].as_sequence().expect("策略组");
+    let default_group = groups
+        .iter()
+        .find(|group| group["name"] == "VPNCC-AUTO-DEFAULT")
+        .expect("默认优先组");
+    assert_eq!(default_group["url"].as_str(), Some("https://example.com/health"));
+    opts.health_check_url = "ftp://example.com/health".to_string();
+    assert!(create_mihomo_config(&proxies, &opts).is_err());
 }
 
 #[test]

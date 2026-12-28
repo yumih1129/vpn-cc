@@ -771,6 +771,14 @@ async fn api_node_select(
     api_ok(state.service.select_node(&payload.name).await)
 }
 
+async fn api_node_backup(
+    State(state): State<WebState>,
+    payload: Result<Json<NamePayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.set_backup_node(&payload.name).await)
+}
+
 #[derive(Deserialize)]
 struct NodeTestPayload {
     name: Option<String>,
@@ -1162,6 +1170,7 @@ fn build_router(state: WebState) -> Router {
         .route("/web/exit", post(api_web_exit))
         .route("/web/exit/confirm", post(api_web_exit_confirm))
         .route("/nodes/select", post(api_node_select))
+        .route("/nodes/backup", post(api_node_backup))
         .route("/nodes/test", post(api_node_test))
         .route("/subscription/import", post(api_subscription_import))
         .route("/subscription/add", post(api_subscription_add))

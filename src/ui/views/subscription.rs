@@ -23,16 +23,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let body_width = area.width.saturating_sub(3) as usize;
     let show_header = body_width >= 60;
     let want = 4u16 + u16::from(show_header) + row_count.max(1) as u16;
-    let compact = area.height < 22;
+    let compact = area.height < 24;
     let delay_height = if compact { 3 } else { 5 };
+    let health_height = 3u16;
     let refresh_height = if compact { 3 } else { 5 };
-    let avail = area.height.saturating_sub(4 + 3 + delay_height + refresh_height);
+    let avail = area.height.saturating_sub(
+        4 + 3 + delay_height + health_height + refresh_height,
+    );
     let subscription_height = want.min(avail).max(5);
     let chunks = Layout::vertical([
         Constraint::Length(subscription_height),
         Constraint::Length(4),
         Constraint::Min(3),
         Constraint::Length(delay_height),
+        Constraint::Length(health_height),
         Constraint::Length(refresh_height),
     ])
     .split(area);
@@ -40,7 +44,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     mode_block(frame, chunks[1], app);
     rules_block(frame, chunks[2], app);
     delay_test_block(frame, chunks[3], app);
-    subscription_refresh_block(frame, chunks[4], app);
+    health_check_block(frame, chunks[4], app);
+    subscription_refresh_block(frame, chunks[5], app);
 }
 
 fn format_updated_at(value: Option<&str>) -> String {
@@ -592,6 +597,68 @@ fn chip_span(
             format!(" ○ {content} "),
             Style::default().fg(theme.muted),
         )
+    }
+}
+
+fn health_check_block(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = app.theme;
+    let focused = app.subscription_focus == SubscriptionField::HealthCheck;
+    let block = Block::bordered()
+        .title(" 探测地址 ")
+        .border_style(block_style(focused, app))
+        .style(Style::default().bg(theme.surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let editing = app.health_check_editing;
+    let current_url = {
+        let store = lock_store(&app.store);
+        store.settings().health_check_url.clone()
+    };
+    let glyph = cursor::glyph(app.cursor_glyph_fallback);
+    let content_width = (inner.width as usize).saturating_sub(1).max(1);
+    let (shown, value_style) = if editing {
+        (
+            tail_fit(
+                &format!("{}{}", app.health_check_input, glyph),
+                content_width,
+            ),
+            Style::default().fg(theme.accent),
+        )
+    } else {
+        (
+            truncate_width(&current_url, content_width),
+            Style::default().fg(theme.fg),
+        )
+    };
+    let indicator = if focused || editing {
+        Span::styled("›", Style::default().fg(theme.accent))
+    } else {
+        Span::raw(" ")
+    };
+    let line = Line::from(vec![indicator, Span::styled(shown.clone(), value_style)]);
+    let line = if focused || editing {
+        fill_selection(line, inner.width as usize, theme)
+    } else {
+        line
+    };
+    let line_rect = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: 1,
+    };
+    frame.render_widget(Paragraph::new(line), line_rect);
+    if editing && !app.cursor_glyph_fallback {
+        let text_width =
+            display_width(&shown).saturating_sub(display_width(glyph));
+        let cursor_x = line_rect.x + 1 + text_width as u16;
+        frame.set_cursor_position(Position::new(
+            cursor_x.min(line_rect.x + line_rect.width.saturating_sub(1)),
+            line_rect.y,
+        ));
     }
 }
 

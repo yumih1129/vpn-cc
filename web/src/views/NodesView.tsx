@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRightLeft,
   Check,
+  Circle,
   CircleCheck,
   CircleHelp,
   CircleX,
@@ -9,6 +10,8 @@ import {
   Loader2,
   RotateCcw,
   Search,
+  Shield,
+  ShieldCheck,
   Zap,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
@@ -224,6 +227,13 @@ export function NodesView({
         }
         return
       }
+      if (key === 'b') {
+        event.preventDefault()
+        if (activeNode && busy === null && !activeNode.default && !activeNode.backup) {
+          void run(`backup:${activeNode.name}`, () => api.setBackupNode(activeNode.name))
+        }
+        return
+      }
       if (key === 'a') {
         if (data.nodes.length > 0 && busy === null && !backgroundTesting) {
           void run('test-all', () => api.testAllNodes())
@@ -291,6 +301,19 @@ export function NodesView({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4">
+      {(data.config.failover?.bothUnavailable ||
+        data.config.failover?.switchFailed ||
+        data.config.failover?.migrationFailed ||
+        data.config.failover?.notice) && (
+        <div className="flex shrink-0 items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <CircleX className="size-4 shrink-0" />
+          {data.config.failover.message ??
+            data.config.failover.switchError ??
+            data.config.failover.migrationError ??
+            data.config.failover.notice ??
+            '节点故障切换异常'}
+        </div>
+      )}
       <Card className="min-h-0 flex-1 flex-col">
         <CardHeader className="shrink-0 gap-4">
           <CardTitle className="flex items-center gap-2 text-base">
@@ -396,15 +419,15 @@ export function NodesView({
         </CardHeader>
         <CardContent className="flex min-h-0 flex-1 flex-col">
           <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/60 bg-background/25 [&_[data-slot=table-container]]:overflow-visible">
-            <Table className="min-w-[1180px] table-fixed">
+            <Table className="min-w-[1200px] table-fixed">
               <colgroup>
                 <col />
                 <col style={{ width: 140 }} />
-                <col style={{ width: 280 }} />
+                <col style={{ width: 260 }} />
                 <col style={{ width: 180 }} />
                 <col style={{ width: 130 }} />
                 <col style={{ width: 130 }} />
-                <col style={{ width: 84 }} />
+                <col style={{ width: 122 }} />
               </colgroup>
               <TableHeader className="sticky top-0 z-10 bg-muted">
                 <TableRow>
@@ -435,6 +458,7 @@ export function NodesView({
                   filtered.map((node, index) => {
                     const testing = busy === `test:${node.name}`
                     const selecting = busy === `select:${node.name}`
+                    const backingUp = busy === `backup:${node.name}`
                     return (
                       <TableRow
                         key={node.name}
@@ -445,11 +469,42 @@ export function NodesView({
                         )}
                       >
                         <TableCell>
-                          <div className="flex items-center gap-2">
-                            <span className="max-w-[260px] truncate font-medium" title={node.name}>
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span
+                              className={cn(
+                                'inline-flex shrink-0 items-center',
+                                node.selected
+                                  ? 'text-emerald-500'
+                                  : 'text-muted-foreground/60',
+                              )}
+                              title={node.selected ? '当前节点' : '未选中'}
+                            >
+                              {node.selected ? (
+                                <CircleCheck className="h-3.5 w-3.5" />
+                              ) : (
+                                <Circle className="h-3.5 w-3.5" />
+                              )}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate font-medium" title={node.name}>
                               {node.name}
                             </span>
-                            {node.selected && <Badge variant="default">当前</Badge>}
+                            {(node.default || node.backup) && (
+                              <span className="flex shrink-0 items-center gap-2 text-xs">
+                                {node.default && (
+                                  <span className="font-medium text-primary" title="默认节点">
+                                    默认
+                                  </span>
+                                )}
+                                {node.backup && (
+                                  <span
+                                    className="font-medium text-amber-600 dark:text-amber-400"
+                                    title="备用节点"
+                                  >
+                                    备用
+                                  </span>
+                                )}
+                              </span>
+                            )}
                           </div>
                         </TableCell>
                         <TableCell className="text-center">
@@ -495,34 +550,71 @@ export function NodesView({
                           <div className="flex justify-center gap-1">
                             <Button
                               variant="ghost"
-                              size="icon"
+                              size="icon-sm"
                               className="hover:bg-primary hover:text-primary-foreground"
                               disabled={busy !== null || backgroundTesting}
                               onClick={() => void run(`test:${node.name}`, () => api.testNode(node.name))}
-                              aria-label={`测速 ${node.name}`}
+                              aria-label={testing ? `测速中 ${node.name}` : `测速 ${node.name}`}
+                              title={testing ? '测速中' : `测速 ${node.name}`}
                             >
                               {testing ? (
-                                <Loader2 className="animate-spin" />
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
                               ) : (
-                                <Zap />
+                                <Zap className="h-3.5 w-3.5" />
                               )}
                             </Button>
                             <Button
                               variant="ghost"
-                              size="icon"
+                              size="icon-sm"
+                              className={cn(
+                                node.backup
+                                  ? 'bg-amber-500/15 text-amber-600 hover:bg-amber-500/15 hover:text-amber-600 dark:text-amber-400'
+                                  : 'hover:bg-primary/10',
+                              )}
+                              disabled={busy !== null || node.default || node.backup}
+                              onClick={() =>
+                                void run(`backup:${node.name}`, () =>
+                                  api.setBackupNode(node.name),
+                                )
+                              }
+                              aria-label={
+                                node.backup
+                                  ? `已是备用节点 ${node.name}`
+                                  : `设为备用节点 ${node.name}`
+                              }
+                              title={node.backup ? '已是备用节点' : '设为备用节点'}
+                            >
+                              {backingUp ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : node.backup ? (
+                                <ShieldCheck className="h-3.5 w-3.5" />
+                              ) : (
+                                <Shield className="h-3.5 w-3.5" />
+                              )}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
                               className="bg-primary/10 text-primary hover:bg-primary/20 hover:text-primary active:bg-primary/25 dark:bg-primary/35 dark:text-primary-foreground dark:hover:bg-primary dark:hover:text-primary-foreground dark:active:bg-primary/80"
                               disabled={busy !== null || node.selected}
                               onClick={() =>
                                 void run(`select:${node.name}`, () => api.selectNode(node.name))
                               }
-                              aria-label={node.selected ? '已选' : `切换 ${node.name}`}
+                              aria-label={node.selected ? '当前节点' : `设为默认节点 ${node.name}`}
+                              title={
+                                node.selected
+                                  ? '当前节点'
+                                  : node.default
+                                    ? '当前默认节点'
+                                    : '设为默认节点'
+                              }
                             >
                               {selecting ? (
-                                <Loader2 className="animate-spin" />
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
                               ) : node.selected ? (
-                                <Check />
+                                <Check className="h-3.5 w-3.5" />
                               ) : (
-                                <ArrowRightLeft />
+                                <ArrowRightLeft className="h-3.5 w-3.5" />
                               )}
                             </Button>
                           </div>

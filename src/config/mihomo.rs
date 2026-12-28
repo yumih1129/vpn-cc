@@ -39,10 +39,189 @@ pub struct ConfigOptions {
     pub tun: bool,
     pub profile_yaml: Option<String>,
     pub rules_override: bool,
+    pub selected_node: String,
+    pub backup_node: String,
+    pub health_check_url: String,
 }
+
+pub(crate) const FAILOVER_DEFAULT_GROUP: &str = "VPNCC-AUTO-DEFAULT";
+pub(crate) const FAILOVER_BACKUP_GROUP: &str = "VPNCC-AUTO-BACKUP";
+const FALLBACK_INTERVAL_SECS: u64 = 5;
 
 fn text(value: impl Into<String>) -> Value {
     Value::String(value.into())
+}
+
+fn select_group(name: &str, members: &[&str]) -> Mapping {
+    let mut group = Mapping::new();
+    group.insert(text("name"), text(name));
+    group.insert(text("type"), text("select"));
+    group.insert(
+        text("proxies"),
+        Value::Sequence(members.iter().map(|item| text(*item)).collect()),
+    );
+    group
+}
+
+fn fallback_mapping(name: &str, members: &[&str], health_url: &str) -> Mapping {
+    let mut group = Mapping::new();
+    group.insert(text("name"), text(name));
+    group.insert(text("type"), text("fallback"));
+    group.insert(
+        text("proxies"),
+        Value::Sequence(members.iter().map(|item| text(*item)).collect()),
+    );
+    group.insert(text("url"), text(health_url));
+    group.insert(
+        text("interval"),
+        Value::Number(FALLBACK_INTERVAL_SECS.into()),
+    );
+    group.insert(text("lazy"), Value::Bool(false));
+    group
+}
+
+fn failover_groups(
+    options: &ConfigOptions,
+    tags: &NodeTags,
+    health_url: &str,
+) -> Option<(Mapping, Mapping, Mapping)> {
+    let default_node = options.selected_node.trim();
+    let backup_node = options.backup_node.trim();
+    if default_node.is_empty() || backup_node.is_empty() || default_node == backup_node {
+        return None;
+    }
+    let default_tag = tags.tag(default_node)?;
+    let backup_tag = tags.tag(backup_node)?;
+    if default_tag == backup_tag {
+        return None;
+    }
+    let outer = select_group(
+        "PROXY",
+        &[FAILOVER_DEFAULT_GROUP, FAILOVER_BACKUP_GROUP],
+    );
+    let default_group =
+        fallback_mapping(FAILOVER_DEFAULT_GROUP, &[default_tag, backup_tag], health_url);
+    let backup_group =
+        fallback_mapping(FAILOVER_BACKUP_GROUP, &[backup_tag, default_tag], health_url);
+    Some((outer, default_group, backup_group))
+}
+
+fn failover_node_targets(options: &ConfigOptions, tags: &NodeTags) -> std::collections::HashSet<String> {
+    let mut targets = std::collections::HashSet::new();
+    for name in [options.selected_node.trim(), options.backup_node.trim()] {
+        if name.is_empty() {
+            continue;
+        }
+        targets.insert(name.to_ascii_lowercase());
+        if let Some(tag) = tags.tag(name) {
+            targets.insert(tag.to_ascii_lowercase());
+        }
+    }
+    targets
+}
+
+fn rewrite_profile_group_members(
+    groups: &mut [Value],
+    node_targets: &std::collections::HashSet<String>,
+) {
+    if node_targets.is_empty() {
+        return;
+    }
+    for group in groups.iter_mut() {
+        let Some(mapping) = group.as_mapping_mut() else {
+            continue;
+        };
+        let Some(Value::Sequence(members)) =
+            mapping.get_mut(Value::String("proxies".to_string()))
+        else {
+            continue;
+        };
+        let mut rewritten: Vec<Value> = Vec::with_capacity(members.len());
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for member in members.iter() {
+            let Some(name) = member.as_str() else {
+                continue;
+            };
+            let target = if node_targets.contains(&name.trim().to_ascii_lowercase()) {
+                "PROXY"
+            } else {
+                name
+            };
+            if seen.insert(target.trim().to_ascii_lowercase()) {
+                rewritten.push(text(target));
+            }
+        }
+        *members = rewritten;
+    }
+}
+
+fn rule_redirect_targets(
+    tags: &NodeTags,
+    extra_targets: &[String],
+) -> std::collections::HashSet<String> {
+    let mut targets: std::collections::HashSet<String> = extra_targets
+        .iter()
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    for tag in tags.tags() {
+        targets.insert(tag.trim().to_ascii_lowercase());
+    }
+    targets
+}
+
+fn rewrite_rule_target_to_proxy(
+    rule: &str,
+    targets: &std::collections::HashSet<String>,
+) -> String {
+    let trimmed = rule.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return rule.to_string();
+    }
+    if trimmed.to_ascii_uppercase().starts_with("SUB-RULE,") {
+        return rule.to_string();
+    }
+    let mut parts = split_rule_fields(trimmed);
+    if parts.len() < 2 {
+        return rule.to_string();
+    }
+    let last = parts.len() - 1;
+    let target_index = if parts[last].eq_ignore_ascii_case("no-resolve") {
+        if last == 0 {
+            return rule.to_string();
+        }
+        last - 1
+    } else {
+        last
+    };
+    let target = parts[target_index].trim();
+    let upper = target.to_ascii_uppercase();
+    if !matches!(
+        upper.as_str(),
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "REJECT-TINYGIF" | "PASS" | "PROXY"
+    ) && targets.contains(&target.to_ascii_lowercase())
+    {
+        parts[target_index] = "PROXY".to_string();
+    }
+    parts.join(",")
+}
+
+fn rewrite_profile_sub_rules(
+    root: &mut Mapping,
+    targets: &std::collections::HashSet<String>,
+) {
+    if let Some(Value::Mapping(sub_rules)) =
+        root.get_mut(Value::String("sub-rules".to_string()))
+    {
+        for rules in sub_rules.values_mut() {
+            if let Value::Sequence(items) = rules {
+                for item in items.iter_mut() {
+                    if let Some(rule) = item.as_str() {
+                        *item = Value::String(rewrite_rule_target_to_proxy(rule, targets));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn proxy_to_yaml(proxy: &Proxy, tag: &str) -> AppResult<Value> {
@@ -108,6 +287,8 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
     }
     crate::config::validate_dns_options(&options.dns)?;
     crate::config::check_dns_for(crate::core::kind::CoreKind::Mihomo, &options.dns)?;
+    let health_check_url =
+        crate::config::normalize_health_check_url(&options.health_check_url)?;
 
     let mut geo = Mapping::new();
     for (key, url) in GEOX_URLS {
@@ -118,6 +299,7 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
             profile_yaml,
             proxies,
             options,
+            &health_check_url,
             mixed_port,
             controller_port,
             geo,
@@ -125,13 +307,20 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
     }
 
     let tags = NodeTags::new(proxies)?;
-
-    let mut group = Mapping::new();
-    group.insert(text("name"), text("PROXY"));
-    group.insert(text("type"), text("select"));
-    let mut group_proxies: Vec<Value> = tags.tags().into_iter().map(text).collect();
-    group_proxies.push(text("DIRECT"));
-    group.insert(text("proxies"), Value::Sequence(group_proxies));
+    let failover = failover_groups(options, &tags, &health_check_url);
+    let failover_active = failover.is_some();
+    let groups_yaml = if let Some((outer, default_group, backup_group)) = failover {
+        vec![
+            Value::Mapping(outer),
+            Value::Mapping(default_group),
+            Value::Mapping(backup_group),
+        ]
+    } else {
+        let mut members: Vec<String> = tags.tags();
+        members.push("DIRECT".to_string());
+        let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+        vec![Value::Mapping(select_group("PROXY", &member_refs))]
+    };
 
     let rules: Vec<Value> = match options.proxy_mode {
         ProxyMode::Rule => {
@@ -142,6 +331,7 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
             };
             let source = normalize_rules_for_nodes(&source, &tags)?;
             crate::config::validate_rules_for_core(crate::core::kind::CoreKind::Mihomo, &source)?;
+            let redirect_targets = rule_redirect_targets(&tags, &[]);
             let source: Vec<String> = source
                 .into_iter()
                 .filter(|rule| {
@@ -154,6 +344,13 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
                     }
                 })
                 .map(|rule| rewrite_rule_node(&rule, &tags))
+                .map(|rule| {
+                    if failover_active {
+                        rewrite_rule_target_to_proxy(&rule, &redirect_targets)
+                    } else {
+                        rule
+                    }
+                })
                 .collect();
             source.into_iter().map(text).collect()
         }
@@ -193,10 +390,7 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
     root.insert(text("find-process-mode"), text("always"));
     root.insert(text("geox-url"), Value::Mapping(geo));
     root.insert(text("proxies"), Value::Sequence(proxies_yaml));
-    root.insert(
-        text("proxy-groups"),
-        Value::Sequence(vec![Value::Mapping(group)]),
-    );
+    root.insert(text("proxy-groups"), Value::Sequence(groups_yaml));
     let mut dns = dns_mapping(options);
     if options.tun && dns.is_none() {
         let mut fallback = Mapping::new();
@@ -295,6 +489,7 @@ fn create_mihomo_profile_config(
     profile_yaml: &str,
     proxies: &[Proxy],
     options: &ConfigOptions,
+    health_check_url: &str,
     mixed_port: u16,
     controller_port: u16,
     geo: Mapping,
@@ -370,30 +565,64 @@ fn create_mihomo_profile_config(
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
-    let has_proxy_group = groups.iter().any(|group| {
+    let proxy_group_index = groups.iter().position(|group| {
         group
             .as_mapping()
             .and_then(|mapping| mapping.get(Value::String("name".to_string())))
             .and_then(Value::as_str)
             .is_some_and(|name| name.eq_ignore_ascii_case("PROXY"))
     });
-    if !has_proxy_group {
+    let failover = failover_groups(options, &tags, health_check_url);
+    let failover_active = failover.is_some();
+    let node_targets = if failover_active {
+        failover_node_targets(options, &tags)
+    } else {
+        std::collections::HashSet::new()
+    };
+    if failover_active {
+        rewrite_profile_group_members(&mut groups, &node_targets);
+    }
+    if let Some((outer, default_group, backup_group)) = failover {
+        let mut new_groups: Vec<Value> = Vec::new();
+        let mut outer_slot = Some(outer);
+        for group in groups {
+            let name = group
+                .as_mapping()
+                .and_then(|mapping| mapping.get(Value::String("name".to_string())))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if name.eq_ignore_ascii_case("PROXY") {
+                if let Some(outer) = outer_slot.take() {
+                    new_groups.push(Value::Mapping(outer));
+                }
+                continue;
+            }
+            if name == FAILOVER_DEFAULT_GROUP || name == FAILOVER_BACKUP_GROUP {
+                continue;
+            }
+            new_groups.push(group);
+        }
+        if let Some(outer) = outer_slot.take() {
+            new_groups.push(Value::Mapping(outer));
+        }
+        new_groups.push(Value::Mapping(default_group));
+        new_groups.push(Value::Mapping(backup_group));
+        groups = new_groups;
+    } else if proxy_group_index.is_none() {
         let names = if raw_names.is_empty() {
             tags.tags()
         } else {
             raw_names
         };
-        let mut group = Mapping::new();
-        group.insert(text("name"), text("PROXY"));
-        group.insert(text("type"), text("select"));
-        let mut members: Vec<Value> = names.into_iter().map(text).collect();
-        members.push(text("DIRECT"));
-        group.insert(text("proxies"), Value::Sequence(members));
-        groups.push(Value::Mapping(group));
+        let mut members: Vec<String> = names;
+        members.push("DIRECT".to_string());
+        let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+        groups.push(Value::Mapping(select_group("PROXY", &member_refs)));
     }
     root.insert(text("proxy-groups"), Value::Sequence(groups));
 
-    let rules = match options.proxy_mode {
+    let mut rules = match options.proxy_mode {
         ProxyMode::Global => vec![text("MATCH,PROXY")],
         ProxyMode::Rule => {
             let raw_rules = root
@@ -421,6 +650,19 @@ fn create_mihomo_profile_config(
             }
         }
     };
+    if failover_active {
+        rules = rules
+            .into_iter()
+            .map(|rule| match rule.as_str() {
+                Some(value) => Value::String(rewrite_rule_target_to_proxy(
+                    value,
+                    &node_targets,
+                )),
+                None => rule,
+            })
+            .collect();
+        rewrite_profile_sub_rules(&mut root, &node_targets);
+    }
     root.insert(text("rules"), Value::Sequence(rules));
 
     root.insert(text("mixed-port"), Value::Number(mixed_port.into()));
@@ -520,18 +762,34 @@ fn rename_profile_nodes(root: &mut Mapping, renames: &std::collections::HashMap<
         }
     }
     if let Some(Value::Sequence(rules)) = root.get_mut(Value::String("rules".to_string())) {
-        for rule in rules.iter_mut() {
-            let Some(text_value) = rule.as_str() else {
-                continue;
-            };
-            let mut parts = split_rule_fields(text_value);
-            for part in parts.iter_mut() {
-                if let Some(new_name) = renames.get(part.as_str()) {
-                    *part = new_name.clone();
-                }
+        rename_rule_values(rules, renames);
+    }
+    if let Some(Value::Mapping(sub_rules)) =
+        root.get_mut(Value::String("sub-rules".to_string()))
+    {
+        for rules in sub_rules.values_mut() {
+            if let Some(rules) = rules.as_sequence_mut() {
+                rename_rule_values(rules, renames);
             }
-            *rule = text(parts.join(","));
         }
+    }
+}
+
+fn rename_rule_values(
+    rules: &mut [Value],
+    renames: &std::collections::HashMap<String, String>,
+) {
+    for rule in rules.iter_mut() {
+        let Some(text_value) = rule.as_str() else {
+            continue;
+        };
+        let mut parts = split_rule_fields(text_value);
+        for part in parts.iter_mut() {
+            if let Some(new_name) = renames.get(part.as_str()) {
+                *part = new_name.clone();
+            }
+        }
+        *rule = text(parts.join(","));
     }
 }
 
@@ -690,6 +948,55 @@ pub fn write_mihomo_config(
     let config_path = runtime_dir.join("config.yaml");
     crate::store::atomic_write_text(&config_path, &content, true)?;
     Ok(config_path)
+}
+
+pub fn sync_health_check_url(config_path: &Path, health_check_url: &str) -> AppResult<bool> {
+    let health_check_url =
+        crate::config::normalize_health_check_url(health_check_url)?;
+    let content = fs::read_to_string(config_path)?;
+    let value: Value = serde_yaml::from_str(&content)
+        .map_err(|error| AppError::internal(format!("运行配置解析失败：{error}")))?;
+    let Some(mut root) = value.as_mapping().cloned() else {
+        return Err(AppError::internal("运行配置不是有效对象"));
+    };
+    let mut has_failover_group = false;
+    let mut changed = false;
+    if let Some(Value::Sequence(groups)) =
+        root.get_mut(Value::String("proxy-groups".to_string()))
+    {
+        for group in groups.iter_mut() {
+            let Some(mapping) = group.as_mapping_mut() else {
+                continue;
+            };
+            let name = mapping
+                .get(Value::String("name".to_string()))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if name != FAILOVER_DEFAULT_GROUP && name != FAILOVER_BACKUP_GROUP {
+                continue;
+            }
+            has_failover_group = true;
+            let current = mapping
+                .get(Value::String("url".to_string()))
+                .and_then(Value::as_str);
+            if current != Some(health_check_url.as_str()) {
+                mapping.insert(
+                    Value::String("url".to_string()),
+                    Value::String(health_check_url.clone()),
+                );
+                changed = true;
+            }
+        }
+    }
+    if !has_failover_group {
+        return Ok(false);
+    }
+    if changed {
+        let body = serde_yaml::to_string(&Value::Mapping(root))
+            .map_err(|error| AppError::internal(format!("运行配置序列化失败：{error}")))?;
+        crate::store::atomic_write_text(config_path, &body, true)?;
+    }
+    Ok(true)
 }
 
 pub fn restrict_file(path: &Path) -> bool {

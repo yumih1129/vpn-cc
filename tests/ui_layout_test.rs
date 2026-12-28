@@ -285,6 +285,7 @@ fn renders_two_column_layout_with_all_panels() {
                 "代理模式",
                 "分流规则",
                 "延迟检测",
+                "探测地址",
                 "定时刷新",
                 "15分钟",
                 "30分钟",
@@ -432,6 +433,8 @@ fn node(name: &str, delay: Option<u32>) -> PublicNode {
         network: "tcp".to_string(),
         tls: false,
         selected: false,
+        default: false,
+        backup: false,
         delay,
         alive: delay.map(|_| true),
     }
@@ -588,6 +591,47 @@ fn renders_nodes_condition_box_and_latency_sort() {
 }
 
 #[test]
+fn backup_key_and_three_node_states_render() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-node-roles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Nodes;
+    let mut default_node = node("默认节点", Some(10));
+    default_node.default = true;
+    default_node.selected = true;
+    let mut backup_node = node("备用节点", Some(20));
+    backup_node.backup = true;
+    app.nodes = vec![default_node, backup_node, node("候选节点", Some(30))];
+    app.node_selected = 1;
+    app.status_filter = StatusFilter::All;
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![AppCommand::SetBackupNode("备用节点".to_string())],
+        "TUI 节点视图按 b 应请求将选中节点设为备用"
+    );
+    let terminal = render_sized(&mut app, 140, 32);
+    let text = buffer_text(&terminal);
+    let compact_text = compact(&text);
+    for expected in ["默认当前", "备用", "b设为备用"] {
+        assert!(
+            compact_text.contains(expected),
+            "节点视图缺少：{expected}\n{text}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn renders_normalized_action_hints() {
     let dir = std::env::temp_dir().join(format!("vpn-cc-hint-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -605,7 +649,7 @@ fn renders_normalized_action_hints() {
         (View::Overview, "r 刷新 s 启动/停止核心 c 清理日志"),
         (
             View::Nodes,
-            "↑↓ 选择 / 搜索 Enter 切换出口 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速",
+            "↑↓ 选择 / 搜索 Enter 设为默认 b 设为备用 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速",
         ),
         (View::Connections, "r 刷新 s 启动/停止核心"),
         (
@@ -1454,6 +1498,17 @@ fn cursor_fallback_mode_draws_line_glyph() {
     );
 
     app.subscription_editing = false;
+    app.subscription_focus = SubscriptionField::HealthCheck;
+    app.health_check_editing = true;
+    app.health_check_input = "https://example.com/health".to_string();
+    let terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("health▏"),
+        "回退模式探测地址输入应绘制字符光标：{compact_text}"
+    );
+    app.health_check_editing = false;
+
     app.subscription_focus = SubscriptionField::Rules;
     app.rules_editing = true;
     app.rules_text = "GEOSITE,cn,DIRECT\nMATCH,PROXY".to_string();
@@ -2037,6 +2092,85 @@ fn subscription_view_r_refreshes_saved_subscription_or_prompts_when_missing() {
     );
     app.subscription_editing = false;
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_health_check_edit_matches_subscription_url_flow() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-health-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    app.view = View::Subscription;
+    app.subscription_focus = SubscriptionField::HealthCheck;
+    app.sync_texts();
+
+    let terminal = render_sized(&mut app, 100, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    assert!(
+        compact_text.contains("探测地址")
+            && compact_text.contains("http://www.gstatic.com/generate_204"),
+        "订阅管理应展示探测地址与默认值：{compact_text}"
+    );
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(commands.is_empty(), "Enter 应进入探测地址编辑态");
+    assert!(app.health_check_editing, "应进入探测地址编辑态");
+    assert_eq!(
+        app.health_check_input,
+        "http://www.gstatic.com/generate_204"
+    );
+    app.health_check_input = "https://example.com/health".to_string();
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        commands,
+        vec![AppCommand::SetHealthCheckUrl(
+            "https://example.com/health".to_string()
+        )],
+        "Enter 应提交探测地址"
+    );
+    assert!(!app.health_check_editing, "提交后应退出编辑态");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("创建测试运行时");
+    let outcome = app
+        .execute(AppCommand::SetHealthCheckUrl(
+            "https://example.com/health".to_string(),
+        ))
+        .expect("提交探测地址");
+    match outcome {
+        vpn_cc::app::CommandOutcome::Background(future) => {
+            runtime.block_on(future);
+        }
+        _ => panic!("探测地址保存应异步执行"),
+    }
+    {
+        let guard = app.store.lock().expect("锁定设置");
+        assert_eq!(
+            guard.settings().health_check_url,
+            "https://example.com/health"
+        );
+    }
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(commands.is_empty());
+    assert!(app.health_check_editing, "e 应进入探测地址编辑态");
+    app.health_check_input = "https://discard.example/health".to_string();
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.health_check_editing, "Esc 应退出编辑态");
+    assert_eq!(
+        app.health_check_input, "https://example.com/health",
+        "Esc 应恢复已保存的探测地址"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

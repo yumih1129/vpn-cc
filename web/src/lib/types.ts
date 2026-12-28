@@ -35,6 +35,8 @@ export interface PublicNode {
   network: string
   tls: boolean
   selected: boolean
+  default: boolean
+  backup: boolean
   delay: number | null
   alive: boolean | null
 }
@@ -179,6 +181,21 @@ export interface DnsOptions {
   foreign: string[]
 }
 
+export interface FailoverState {
+  activeNode?: string | null
+  activeRole?: string | null
+  defaultHealthy?: boolean | null
+  backupHealthy?: boolean | null
+  bothUnavailable: boolean
+  switchFailed?: boolean
+  switchError?: string | null
+  migrationFailed?: boolean
+  migrationError?: string | null
+  message?: string | null
+  notice?: string | null
+  updatedAt?: string | null
+}
+
 export interface ConfigSnapshot {
   subscriptionUrl: string
   updatedAt: string | null
@@ -206,12 +223,14 @@ export interface ConfigSnapshot {
   ipv6: boolean
   lanShare: boolean
   dns: DnsOptions
+  healthCheckUrl: string
   mirrors: string[]
   mirrorMode: string
   mirrorModeLabel: string
   rules: string[]
   skipped: SkippedNode[]
   geo: GeoInfo
+  failover?: FailoverState
 }
 
 export interface ConnectionRow {

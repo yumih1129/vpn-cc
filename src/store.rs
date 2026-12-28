@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::mihomo::{restrict_dir, restrict_file};
 use crate::config::{
-    default_rules, normalize_dns_servers, normalize_rules_for_nodes, validate_port, CaptureMode,
-    DnsOptions, NodeTags, Proxy, ProxyMode, SkippedNode,
+    default_rules, normalize_dns_servers, normalize_health_check_url, normalize_rules_for_nodes,
+    validate_port, CaptureMode, DnsOptions, NodeTags, Proxy, ProxyMode, SkippedNode,
+    DEFAULT_HEALTH_CHECK_URL,
 };
 use crate::core::CoreKind;
 use crate::error::{AppError, AppResult};
@@ -281,6 +282,8 @@ pub struct Settings {
     pub subscriptions: Vec<SubscriptionEntry>,
     pub proxies: Vec<Proxy>,
     pub selected_node: String,
+    #[serde(default)]
+    pub backup_node: String,
     pub mixed_port: u16,
     pub proxy_mode: ProxyMode,
     pub capture_mode: CaptureMode,
@@ -292,6 +295,8 @@ pub struct Settings {
     pub block_ads: bool,
     pub ipv6: bool,
     pub dns: DnsOptions,
+    #[serde(default = "default_health_check_url")]
+    pub health_check_url: String,
     pub lan_share: bool,
     pub skipped: Vec<SkippedNode>,
     pub core_type: CoreKind,
@@ -300,6 +305,10 @@ pub struct Settings {
     pub xray_conn_minutes: u32,
     pub mirrors: Vec<String>,
     pub mirror_mode: crate::install::MirrorMode,
+}
+
+fn default_health_check_url() -> String {
+    DEFAULT_HEALTH_CHECK_URL.to_string()
 }
 
 impl Default for Settings {
@@ -311,6 +320,7 @@ impl Default for Settings {
             subscriptions: Vec::new(),
             proxies: Vec::new(),
             selected_node: String::new(),
+            backup_node: String::new(),
             mixed_port: crate::paths::default_mixed_port(),
             proxy_mode: ProxyMode::Global,
             capture_mode: CaptureMode::SystemProxy,
@@ -320,6 +330,7 @@ impl Default for Settings {
             block_ads: false,
             ipv6: false,
             dns: DnsOptions::default(),
+            health_check_url: default_health_check_url(),
             lan_share: false,
             skipped: Vec::new(),
             core_type: CoreKind::default(),
@@ -515,6 +526,27 @@ impl Store {
             if settings.rules.is_empty() {
                 settings.rules = default_rules();
             }
+        }
+        let normalized_health_url = normalize_health_check_url(&settings.health_check_url)
+            .unwrap_or_else(|_| DEFAULT_HEALTH_CHECK_URL.to_string());
+        if normalized_health_url != settings.health_check_url {
+            settings.health_check_url = normalized_health_url;
+            migrated = true;
+        }
+        let trimmed_backup = settings.backup_node.trim().to_string();
+        if trimmed_backup != settings.backup_node {
+            settings.backup_node = trimmed_backup;
+            migrated = true;
+        }
+        if !settings.backup_node.is_empty()
+            && (settings.backup_node == settings.selected_node
+                || !settings
+                    .proxies
+                    .iter()
+                    .any(|proxy| proxy.name == settings.backup_node))
+        {
+            settings.backup_node.clear();
+            migrated = true;
         }
         if settings.mixed_port == 0 {
             settings.mixed_port = crate::paths::default_mixed_port();
@@ -1407,6 +1439,15 @@ impl Store {
                 .map(|proxy| proxy.name.clone())
                 .unwrap_or_default();
         }
+        if !candidate.backup_node.is_empty()
+            && (candidate.backup_node == candidate.selected_node
+                || !result
+                    .proxies
+                    .iter()
+                    .any(|proxy| proxy.name == candidate.backup_node))
+        {
+            candidate.backup_node.clear();
+        }
         if !result.profile_rules.is_empty() {
             candidate.rules = crate::config::profile::normalize_rules(&result.profile_rules)?;
         } else {
@@ -1634,6 +1675,7 @@ impl Store {
         self.settings.updated_at = None;
         self.settings.proxies.clear();
         self.settings.selected_node.clear();
+        self.settings.backup_node.clear();
         self.settings.skipped.clear();
         self.settings.profile_yaml = None;
         self.settings.rules_override = false;
@@ -1652,6 +1694,34 @@ impl Store {
         self.persist(previous)
     }
 
+    pub fn set_backup_node(&mut self, name: &str) -> AppResult<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::bad_request("备用节点名称不能为空"));
+        }
+        if name == self.settings.selected_node {
+            return Err(AppError::bad_request("默认节点不能同时设为备用节点"));
+        }
+        let previous = self.settings.clone();
+        self.settings.backup_node = name.to_string();
+        self.persist(previous)
+    }
+
+    pub fn set_node_roles(&mut self, selected: &str, backup: &str) -> AppResult<()> {
+        let selected = selected.trim();
+        let backup = backup.trim();
+        if selected.is_empty() {
+            return Err(AppError::bad_request("默认节点名称不能为空"));
+        }
+        if selected == backup {
+            return Err(AppError::bad_request("默认节点不能同时设为备用节点"));
+        }
+        let previous = self.settings.clone();
+        self.settings.selected_node = selected.to_string();
+        self.settings.backup_node = backup.to_string();
+        self.persist(previous)
+    }
+
     pub fn restore_selected_node_if_current(
         &mut self,
         previous: &str,
@@ -1663,6 +1733,23 @@ impl Store {
             ));
         }
         self.set_selected_node(previous)
+    }
+
+    pub fn restore_node_roles_if_current(
+        &mut self,
+        previous_selected: &str,
+        previous_backup: &str,
+        expected_selected: &str,
+        expected_backup: &str,
+    ) -> AppResult<()> {
+        if self.settings.selected_node != expected_selected
+            || self.settings.backup_node != expected_backup
+        {
+            return Err(AppError::conflict(
+                "节点选择已在并发操作中变更，未覆盖新选择",
+            ));
+        }
+        self.set_node_roles(previous_selected, previous_backup)
     }
 
     pub fn set_proxy_mode(&mut self, mode: ProxyMode) -> AppResult<()> {
@@ -1754,6 +1841,14 @@ impl Store {
             }
         };
         self.settings.dns = normalized.clone();
+        self.persist(previous)?;
+        Ok(normalized)
+    }
+
+    pub fn set_health_check_url(&mut self, raw: &str) -> AppResult<String> {
+        let normalized = normalize_health_check_url(raw)?;
+        let previous = self.settings.clone();
+        self.settings.health_check_url = normalized.clone();
         self.persist(previous)?;
         Ok(normalized)
     }

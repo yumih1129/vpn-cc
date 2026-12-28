@@ -4,6 +4,7 @@ import {
   Check,
   Circle,
   CircleCheck,
+  Globe2,
   ListFilter,
   Pencil,
   Plus,
@@ -56,12 +57,14 @@ type SubscriptionField =
   | 'mode'
   | 'rules'
   | 'delay-test'
+  | 'health-check'
   | 'subscription-refresh'
 const FIELD_ORDER: SubscriptionField[] = [
   'subscription',
   'mode',
   'rules',
   'delay-test',
+  'health-check',
   'subscription-refresh',
 ]
 
@@ -182,6 +185,7 @@ export function SubscriptionView({
   const { config, status } = data
   const { busy, run } = useAction(connected, refresh)
   const [url, setUrl] = useState('')
+  const [healthUrl, setHealthUrl] = useState(config.healthCheckUrl)
   const [rulesText, setRulesText] = useState(config.rules.join('\n'))
   const [confirmReset, setConfirmReset] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
@@ -190,6 +194,7 @@ export function SubscriptionView({
   const [activeField, setActiveField] = useState<SubscriptionField | null>(null)
   const editing = useRef({ rules: false })
   const urlRef = useRef<HTMLInputElement>(null)
+  const healthUrlRef = useRef<HTMLInputElement>(null)
   const rulesRef = useRef<HTMLTextAreaElement>(null)
   const subscriptions = config.subscriptions ?? []
   const coreActionDisabled =
@@ -204,6 +209,9 @@ export function SubscriptionView({
   useEffect(() => {
     if (!editing.current.rules) setRulesText(rulesSignature)
   }, [rulesSignature])
+  useEffect(() => {
+    setHealthUrl(config.healthCheckUrl)
+  }, [config.healthCheckUrl])
   useEffect(() => {
     if (
       editingTarget &&
@@ -244,6 +252,12 @@ export function SubscriptionView({
   const applyMode = (mode: 'global' | 'rule') => {
     if (busy !== null || config.proxyMode === mode) return
     void run(`mode-${mode}`, () => api.patchConfig({ proxyMode: mode }))
+  }
+
+  const saveHealthUrl = () => {
+    const value = healthUrl.trim()
+    if (busy !== null || value.length === 0 || value === config.healthCheckUrl) return
+    void run('health-url', () => api.patchConfig({ healthCheckUrl: value }))
   }
 
   const cycleMode = (delta: 1 | -1) => {
@@ -346,7 +360,10 @@ export function SubscriptionView({
   }
 
   const rulesDirty = parseLines(rulesText).join('\n') !== rulesSignature
-  const dirty = url.trim().length > 0 || rulesDirty
+  const dirty =
+    url.trim().length > 0 ||
+    rulesDirty ||
+    healthUrl.trim() !== config.healthCheckUrl
 
   useEffect(() => {
     if (!rulesDirty) editing.current.rules = false
@@ -381,6 +398,10 @@ export function SubscriptionView({
         if (event.key === 'Enter' && editable === urlRef.current) {
           event.preventDefault()
           addSubscription()
+        }
+        if (event.key === 'Enter' && editable === healthUrlRef.current) {
+          event.preventDefault()
+          saveHealthUrl()
         }
         return
       }
@@ -433,6 +454,8 @@ export function SubscriptionView({
           rulesRef.current?.focus()
         } else if (activeField === 'delay-test') {
           cycleDelayTestMinutes(1)
+        } else if (activeField === 'health-check') {
+          healthUrlRef.current?.focus()
         } else {
           cycleSubscriptionRefreshHours(1)
         }
@@ -469,7 +492,9 @@ export function SubscriptionView({
     config.subscriptionUrl,
     confirmDelete,
     confirmReset,
+    config.healthCheckUrl,
     coreActionDisabled,
+    healthUrl,
     onStartCore,
     onStopCore,
     rulesDirty,
@@ -853,6 +878,51 @@ export function SubscriptionView({
               <span>上次完成：{formatDateTimeSeconds(config.delayTestProgress.finishedAt)}</span>
             ) : null}
           </div>
+        </ItemContent>
+      </Item>
+
+      <Item
+        variant="outline"
+        className={cn(
+          'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
+          activeField === 'health-check' && 'border-primary/50 ring-2 ring-primary/20',
+        )}
+      >
+        <ItemHeader className="basis-auto">
+          <ItemTitle className="flex items-center gap-2 text-base">
+            <Globe2 className="h-4 w-4" /> 探测地址
+          </ItemTitle>
+        </ItemHeader>
+        <ItemContent>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <div className="relative min-w-0 flex-1">
+              <Globe2 className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                ref={healthUrlRef}
+                value={healthUrl}
+                aria-label="探测地址"
+                onFocus={() => setActiveField(null)}
+                onChange={(event) => setHealthUrl(event.target.value)}
+                placeholder="http://www.gstatic.com/generate_204"
+                className="pl-8 font-mono text-xs"
+                disabled={busy !== null}
+              />
+            </div>
+            <Button
+              className="shrink-0"
+              onClick={saveHealthUrl}
+              disabled={
+                busy !== null ||
+                healthUrl.trim().length === 0 ||
+                healthUrl.trim() === config.healthCheckUrl
+              }
+            >
+              {busy === 'health-url' ? '保存中…' : '保存'}
+            </Button>
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            用于延迟检测与默认/备用切换探测，支持 HTTP / HTTPS；保存后即时生效。
+          </p>
         </ItemContent>
       </Item>
 

@@ -1251,6 +1251,9 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         dirty = true;
                         nodes_refresh_pending = true;
                     }
+                    if app.refresh_failover_state() {
+                        dirty = true;
+                    }
                     if app.view == View::Subscription {
                         let next_schedule_snapshot = {
                             let store = lock_store(&app.store);

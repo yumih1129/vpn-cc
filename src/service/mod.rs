@@ -271,12 +271,14 @@ pub struct ConfigSnapshot {
     pub ipv6: bool,
     pub lan_share: bool,
     pub dns: DnsOptions,
+    pub health_check_url: String,
     pub mirrors: Vec<String>,
     pub mirror_mode: String,
     pub mirror_mode_label: String,
     pub rules: Vec<String>,
     pub skipped: Vec<SkippedNode>,
     pub geo: GeoDto,
+    pub failover: crate::failover::FailoverState,
 }
 
 #[derive(Clone, Serialize)]
@@ -678,6 +680,7 @@ pub struct ConfigPatch {
     pub block_ads: Option<bool>,
     pub ipv6: Option<bool>,
     pub dns: Option<DnsOptions>,
+    pub health_check_url: Option<String>,
     pub mirror_mode: Option<String>,
 }
 
@@ -1115,6 +1118,7 @@ impl ControlService {
         let kind = self.core.core_kind();
         let geo = self.geo_snapshot();
         let store = lock_store(&self.store);
+        let failover = crate::failover::read_state(store.file_path());
         let settings = store.settings();
         ConfigSnapshot {
             subscription_url: settings.subscription_url.clone(),
@@ -1146,12 +1150,14 @@ impl ControlService {
             ipv6: settings.ipv6,
             lan_share: settings.lan_share,
             dns: settings.dns.clone(),
+            health_check_url: settings.health_check_url.clone(),
             mirrors: settings.mirrors.clone(),
             mirror_mode: settings.mirror_mode.code().to_string(),
             mirror_mode_label: settings.mirror_mode.label().to_string(),
             rules: settings.rules.clone(),
             skipped: settings.skipped.clone(),
             geo,
+            failover,
         }
     }
 
@@ -1404,6 +1410,7 @@ impl ControlService {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut nodes_tick = 0u32;
             let mut was_running = service.core.is_running();
+            let mut last_failover_alert = false;
             loop {
                 ticker.tick().await;
                 if service.is_shutting_down() {
@@ -1453,6 +1460,13 @@ impl ControlService {
                         false
                     }
                 };
+                let failover_alert = config.failover.has_alert();
+                if failover_alert != last_failover_alert {
+                    last_failover_alert = failover_alert;
+                    if failover_alert {
+                        service.announce("warning", &config.failover.alert_message());
+                    }
+                }
                 if config_changed {
                     service.send(ServiceEvent::Config(Box::new(config)));
                 }
@@ -1988,9 +2002,24 @@ impl ControlService {
         self.core.select_node(name, true).await?;
         let nodes = self.emit_nodes().await;
         self.emit_state();
-        let message = format!("已切换节点：{name}");
+        let message = format!("已设为默认节点：{name}");
         self.announce("success", &message);
         Ok(json!({ "ok": true, "selected": name, "message": message, "nodes": nodes }))
+    }
+
+    pub async fn set_backup_node(&self, name: &str) -> AppResult<Value> {
+        let _guard = self.try_action_guard()?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::bad_request("备用节点名称不能为空"));
+        }
+        self.reload_store_if_changed();
+        self.core.set_backup_node(name).await?;
+        let nodes = self.emit_nodes().await;
+        self.emit_state();
+        let message = format!("已设为备用节点：{name}");
+        self.announce("success", &message);
+        Ok(json!({ "ok": true, "backup": name, "message": message, "nodes": nodes }))
     }
 
     pub async fn test_node(&self, name: &str) -> AppResult<Value> {
@@ -2813,6 +2842,9 @@ impl ControlService {
                 }
             }
         }
+        if let Some(url) = patch.health_check_url.as_deref() {
+            crate::config::normalize_health_check_url(url)?;
+        }
         let refresh_lan = patch.lan_share.is_some();
         let mut messages = Vec::new();
         if let Some(mode) = patch.capture_mode.as_deref() {
@@ -2879,6 +2911,12 @@ impl ControlService {
         }
         if let Some(dns) = patch.dns {
             let value = self.set_dns(dns)?;
+            if let Some(message) = value.get("message").and_then(Value::as_str) {
+                messages.push(message.to_string());
+            }
+        }
+        if let Some(url) = patch.health_check_url.as_deref() {
+            let value = self.set_health_check_url(url).await?;
             if let Some(message) = value.get("message").and_then(Value::as_str) {
                 messages.push(message.to_string());
             }
@@ -3039,6 +3077,38 @@ impl ControlService {
         self.emit_state();
         self.announce("success", message);
         Ok(json!({ "ok": true, "dns": normalized, "message": message }))
+    }
+
+    pub async fn set_health_check_url(&self, raw: &str) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let normalized = {
+            let mut store = lock_store(&self.store);
+            store.set_health_check_url(raw)?
+        };
+        let (level, reloaded, message) = match self.core.reload_mihomo_health_check_url().await {
+            Ok(true) => (
+                "success",
+                true,
+                "探测地址已保存，核心配置已重载".to_string(),
+            ),
+            Ok(false) => ("success", false, "探测地址已保存".to_string()),
+            Err(error) => (
+                "warning",
+                false,
+                format!(
+                    "探测地址已保存；核心配置重载失败，请重启核心后生效：{}",
+                    error.message
+                ),
+            ),
+        };
+        self.emit_state();
+        self.announce(level, &message);
+        Ok(json!({
+            "ok": true,
+            "healthCheckUrl": normalized,
+            "reloaded": reloaded,
+            "message": message,
+        }))
     }
 
     fn resolve_mirror_index(mirrors: &[String], target: &str) -> Option<usize> {
