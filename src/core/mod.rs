@@ -400,6 +400,8 @@ pub struct ConnectionRow {
     pub port: String,
     pub process: String,
     pub chains: Vec<String>,
+    #[serde(default)]
+    pub raw_chains: Vec<String>,
     pub upload: u64,
     pub download: u64,
     pub start: String,
@@ -1564,6 +1566,7 @@ impl MihomoCore {
         }
         let source_port = access.source_port;
         let ttl = self.xray_conn_ttl();
+        let tags = self.runtime_node_tags().ok();
         let mut inner = self.lock();
         let identity_ok = match inner.pid {
             Some(pid) => {
@@ -1578,9 +1581,10 @@ impl MihomoCore {
             return;
         }
         inner.xray_seq += 1;
-        let Some(row) = xray_access_row(inner.xray_seq, access, timestamp) else {
+        let Some(mut row) = xray_access_row(inner.xray_seq, access, timestamp) else {
             return;
         };
+        normalize_connection_row(&mut row, tags.as_ref());
         inner.xray_conns.push_front(XrayConn {
             at: Instant::now(),
             row,
@@ -2597,10 +2601,13 @@ impl MihomoCore {
         let geo_status = geo::status(&self.runtime_dir);
         let rules = crate::config::effective_rules(&rules, block_ads);
         let rules = if profile_active && kind != CoreKind::Mihomo {
-            crate::config::profile::adapt_rules_for_core(
+            let proxy_names: Vec<String> =
+                proxies.iter().map(|proxy| proxy.name.clone()).collect();
+            crate::config::profile::adapt_rules_for_core_with_nodes(
                 kind,
                 &rules,
                 profile_yaml.as_deref().unwrap_or(""),
+                &proxy_names,
             )
         } else {
             rules
@@ -6485,8 +6492,13 @@ impl MihomoCore {
     }
 
     async fn xray_connections(&self) -> Connections {
+        let tags = self.runtime_node_tags().ok();
         if self.lock().pid.is_none() {
-            return self.read_xray_snapshot();
+            let mut snapshot = self.read_xray_snapshot();
+            for row in &mut snapshot.connections {
+                normalize_connection_row(row, tags.as_ref());
+            }
+            return snapshot;
         }
         let ttl = self.xray_conn_ttl();
         let now = Instant::now();
@@ -6530,6 +6542,9 @@ impl MihomoCore {
                     }
                 }
             }
+        }
+        for row in &mut rows {
+            normalize_connection_row(row, tags.as_ref());
         }
         sort_connections(&mut rows);
         let result = Connections {
@@ -6687,6 +6702,10 @@ impl MihomoCore {
                     rows[index].process = name.clone();
                 }
             }
+        }
+        let tags = self.runtime_node_tags().ok();
+        for row in &mut rows {
+            normalize_connection_row(row, tags.as_ref());
         }
         let (upload_total, download_total) = self.accumulate_proxy_totals(&rows);
         sort_connections(&mut rows);
@@ -7058,13 +7077,49 @@ fn node_name_from_runtime(tags: &NodeTags, runtime: &str) -> String {
     tags.original(runtime).unwrap_or(runtime).to_string()
 }
 
+fn display_chain_name(tags: Option<&NodeTags>, name: &str) -> String {
+    tags.and_then(|tags| tags.original(name))
+        .unwrap_or(name)
+        .to_string()
+}
+
+fn canonical_builtin_chain(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "DIRECT" | "PASS" | "COMPATIBLE" => Some("DIRECT"),
+        "REJECT" | "REJECT-DROP" | "REJECT-TINYGIF" => Some("REJECT"),
+        _ => None,
+    }
+}
+
+fn normalize_connection_row(row: &mut ConnectionRow, tags: Option<&NodeTags>) {
+    let source = if row.raw_chains.is_empty() {
+        row.chains.clone()
+    } else {
+        row.raw_chains.clone()
+    };
+    row.raw_chains = source
+        .iter()
+        .map(|name| display_chain_name(tags, name))
+        .collect();
+    let Some(first) = source.iter().map(|name| name.trim()).find(|name| !name.is_empty())
+    else {
+        row.chains.clear();
+        return;
+    };
+    if let Some(builtin) = canonical_builtin_chain(first) {
+        row.chains = vec![builtin.to_string()];
+        return;
+    }
+    row.chains = vec![display_chain_name(tags, first)];
+}
+
 fn xray_access_row(
     seq: u64,
     access: logparse::XrayAccess,
     timestamp: &str,
 ) -> Option<ConnectionRow> {
     let outbound = access.outbound.trim();
-    let chains = match logparse::classify_outbound(outbound) {
+    let raw_chains = match logparse::classify_outbound(outbound) {
         None => return None,
         Some("DIRECT") => vec!["DIRECT".to_string()],
         Some(_) => vec![outbound.to_string()],
@@ -7075,7 +7130,8 @@ fn xray_access_row(
         host: access.host,
         port: access.port,
         process: UNKNOWN_PROCESS.to_string(),
-        chains,
+        chains: raw_chains.clone(),
+        raw_chains,
         upload: 0,
         download: 0,
         start: timestamp.to_string(),
@@ -7138,7 +7194,7 @@ fn connection_row(item: &serde_json::Value) -> (ConnectionRow, Option<u16>) {
     } else {
         None
     };
-    let chains = item
+    let chains: Vec<String> = item
         .get("chains")
         .and_then(|value| value.as_array())
         .map(|items| {
@@ -7159,6 +7215,7 @@ fn connection_row(item: &serde_json::Value) -> (ConnectionRow, Option<u16>) {
             host,
             port,
             process,
+            raw_chains: chains.clone(),
             chains,
             upload: item
                 .get("upload")
@@ -8042,6 +8099,49 @@ echo 'sing-box version 9.9.9'\n",
     }
 
     #[test]
+    fn normalizes_proxy_chains_to_final_exit_node() {
+        let proxies = vec![crate::config::Proxy {
+            name: "宝贝云".to_string(),
+            kind: "http".to_string(),
+            server: "example.com".to_string(),
+            port: 443,
+            options: std::collections::BTreeMap::new(),
+        }];
+        let tags = NodeTags::new(&proxies).expect("创建节点 tag");
+        let mut mihomo = row("mihomo", "2026-12-29T00:00:00Z");
+        mihomo.chains = vec![
+            "剩余流量：553.14 GB".to_string(),
+            "自动选择".to_string(),
+            "宝贝云".to_string(),
+        ];
+        normalize_connection_row(&mut mihomo, Some(&tags));
+        assert_eq!(mihomo.chains, vec!["宝贝云".to_string()]);
+        assert_eq!(
+            mihomo.raw_chains,
+            vec![
+                "剩余流量：553.14 GB".to_string(),
+                "自动选择".to_string(),
+                "宝贝云".to_string()
+            ]
+        );
+
+        let mut singbox = row("singbox", "2026-12-29T00:00:00Z");
+        singbox.chains = vec!["宝贝云".to_string(), "PROXY".to_string()];
+        normalize_connection_row(&mut singbox, Some(&tags));
+        assert_eq!(singbox.chains, vec!["宝贝云".to_string()]);
+
+        let mut xray = row("xray", "2026-12-29T00:00:00Z");
+        xray.chains = vec!["宝贝云".to_string()];
+        normalize_connection_row(&mut xray, Some(&tags));
+        assert_eq!(xray.chains, vec!["宝贝云".to_string()]);
+
+        let mut direct = row("direct", "2026-12-29T00:00:00Z");
+        direct.chains = vec!["DIRECT".to_string()];
+        normalize_connection_row(&mut direct, Some(&tags));
+        assert_eq!(direct.chains, vec!["DIRECT".to_string()]);
+    }
+
+    #[test]
     fn builds_xray_connection_rows() {
         let direct = xray_access_row(
             1,
@@ -8085,6 +8185,7 @@ echo 'sing-box version 9.9.9'\n",
             port: "443".to_string(),
             process: UNKNOWN_PROCESS.to_string(),
             chains: Vec::new(),
+            raw_chains: Vec::new(),
             upload: 0,
             download: 0,
             start: start.to_string(),

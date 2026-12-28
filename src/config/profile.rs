@@ -379,7 +379,25 @@ pub fn group_selections_for_node(yaml: &str, node: &str) -> Vec<(String, String)
 }
 
 pub fn adapt_rules_for_core(core: CoreKind, raw: &[String], profile_yaml: &str) -> Vec<String> {
-    let groups = group_names(profile_yaml);
+    adapt_rules_for_core_with_nodes(core, raw, profile_yaml, &[])
+}
+
+pub fn adapt_rules_for_core_with_nodes(
+    core: CoreKind,
+    raw: &[String],
+    profile_yaml: &str,
+    node_names: &[String],
+) -> Vec<String> {
+    let mut redirect_targets = group_names(profile_yaml);
+    for name in raw_proxy_names(profile_yaml)
+        .into_iter()
+        .chain(node_names.iter().cloned())
+    {
+        let lower = name.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            redirect_targets.insert(lower);
+        }
+    }
     let mut rules = Vec::new();
     for item in raw {
         let rule = item.trim();
@@ -411,7 +429,7 @@ pub fn adapt_rules_for_core(core: CoreKind, raw: &[String], profile_yaml: &str) 
             } else if upper == "PASS" {
                 parts[index] = "DIRECT".to_string();
             } else if !matches!(upper.as_str(), "DIRECT" | "REJECT" | "PROXY")
-                && groups.contains(&target.to_ascii_lowercase())
+                && redirect_targets.contains(&target.to_ascii_lowercase())
             {
                 parts[index] = "PROXY".to_string();
             }

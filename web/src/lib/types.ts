@@ -240,6 +240,7 @@ export interface ConnectionRow {
   port: string
   process: string
   chains: string[]
+  rawChains?: string[]
   upload: number
   download: number
   start: string

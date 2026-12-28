@@ -3,6 +3,12 @@ import { Activity, ArrowDownToLine, ArrowUpFromLine, Cable } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import {
   Item,
   ItemActions,
   ItemContent,
@@ -204,102 +210,142 @@ export function ConnectionsView({
         </CardHeader>
         <CardContent className="flex min-h-0 flex-1 flex-col px-4 pb-4">
           <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/60 bg-background/25 [&_[data-slot=table-container]]:overflow-visible">
-            <Table className="min-w-[1080px] table-fixed">
-              <colgroup>
-                <col style={{ width: 300 }} />
-                <col style={{ width: 140 }} />
-                <col style={{ width: 80 }} />
-                <col style={{ width: 300 }} />
-                <col style={{ width: 110 }} />
-                <col style={{ width: 100 }} />
-                <col style={{ width: 110 }} />
-              </colgroup>
-              <TableHeader className="sticky top-0 z-10 bg-muted">
-                <TableRow>
-                  <TableHead>目标</TableHead>
-                  <TableHead className="text-center">进程</TableHead>
-                  <TableHead className="text-center">网络</TableHead>
-                  <TableHead className="text-center">代理链路</TableHead>
-                  <TableHead className="text-center">下载</TableHead>
-                  <TableHead className="text-center">上传</TableHead>
-                  <TableHead className="text-center">开始时间</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody className={rows.length > 0 ? '[&_tr:last-child]:border-b' : undefined}>
-                {rows.length === 0 ? (
+            <TooltipProvider>
+              <Table className="min-w-[1080px] table-fixed">
+                <colgroup>
+                  <col style={{ width: 300 }} />
+                  <col style={{ width: 200 }} />
+                  <col style={{ width: 80 }} />
+                  <col style={{ width: 240 }} />
+                  <col style={{ width: 110 }} />
+                  <col style={{ width: 100 }} />
+                  <col style={{ width: 110 }} />
+                </colgroup>
+                <TableHeader className="sticky top-0 z-10 bg-muted">
                   <TableRow>
-                    <TableCell colSpan={7} className="h-[320px] p-0">
-                      <TableEmptyState
-                        illustration={
-                          history ? (
-                            <ConnectionsHistoryEmptyIllustration />
-                          ) : status.core.running ? (
-                            <ConnectionsEmptyIllustration />
-                          ) : (
-                            <CoreStoppedIllustration />
-                          )
-                        }
-                        title={
-                          history
-                            ? '暂无访问日志'
-                            : status.core.running
-                              ? '暂无活动连接'
-                              : '核心未运行'
-                        }
-                        description={
-                          history
-                            ? '有新的访问记录后将在此显示'
-                            : status.core.running
-                              ? '有新的连接后将在此显示'
-                              : '启动核心后显示活动连接'
-                        }
-                      />
-                    </TableCell>
+                    <TableHead className="text-left">目标</TableHead>
+                    <TableHead className="text-center">进程</TableHead>
+                    <TableHead className="text-center">网络</TableHead>
+                    <TableHead className="text-center">代理链路</TableHead>
+                    <TableHead className="text-center">下载</TableHead>
+                    <TableHead className="text-center">上传</TableHead>
+                    <TableHead className="text-center">开始时间</TableHead>
                   </TableRow>
-                ) : (
-                  rows.map((row, index) => (
-                    <TableRow
-                      key={row.id}
-                      ref={index === activeIndex ? activeRowRef : undefined}
-                      className={cn(index === activeIndex && 'bg-muted/60')}
-                    >
-                      <TableCell className="truncate font-mono">
-                        {row.host}:{row.port}
-                      </TableCell>
-                      <TableCell className="truncate text-center">
-                        {row.process}
-                      </TableCell>
-                      <TableCell className="text-center">
-                        <Badge variant="secondary">{row.network}</Badge>
-                      </TableCell>
-                      <TableCell className="text-center">
-                        <div className="flex flex-wrap items-center justify-center gap-1">
-                          {row.chains.length === 0 ? (
-                            <span className="text-muted-foreground">—</span>
-                          ) : (
-                            row.chains.map((chain, index) => (
-                              <span key={`${row.id}-${index}`} className="flex items-center gap-1">
-                                {index > 0 && <span className="text-muted-foreground">→</span>}
-                                <Badge variant="outline">{chain}</Badge>
-                              </span>
-                            ))
-                          )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-center font-mono">
-                        {connections.bytesKnown ? formatBytes(row.download) : '—'}
-                      </TableCell>
-                      <TableCell className="text-center font-mono">
-                        {connections.bytesKnown ? formatBytes(row.upload) : '—'}
-                      </TableCell>
-                      <TableCell className="whitespace-nowrap text-center text-muted-foreground">
-                        {formatClock(row.start)}
+                </TableHeader>
+                <TableBody className={rows.length > 0 ? '[&_tr:last-child]:border-b' : undefined}>
+                  {rows.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={7} className="h-[320px] p-0">
+                        <TableEmptyState
+                          illustration={
+                            history ? (
+                              <ConnectionsHistoryEmptyIllustration />
+                            ) : status.core.running ? (
+                              <ConnectionsEmptyIllustration />
+                            ) : (
+                              <CoreStoppedIllustration />
+                            )
+                          }
+                          title={
+                            history
+                              ? '暂无访问日志'
+                              : status.core.running
+                                ? '暂无活动连接'
+                                : '核心未运行'
+                          }
+                          description={
+                            history
+                              ? '有新的访问记录后将在此显示'
+                              : status.core.running
+                                ? '有新的连接后将在此显示'
+                                : '启动核心后显示活动连接'
+                          }
+                        />
                       </TableCell>
                     </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
+                  ) : (
+                    rows.map((row, index) => (
+                      <TableRow
+                        key={row.id}
+                        ref={index === activeIndex ? activeRowRef : undefined}
+                        className={cn(index === activeIndex && 'bg-muted/60')}
+                      >
+                        <TableCell className="truncate text-left font-mono">
+                          {row.host}:{row.port}
+                        </TableCell>
+                        <TableCell className="truncate text-center">
+                          {row.process}
+                        </TableCell>
+                        <TableCell className="text-center">
+                          <Badge variant="secondary">{row.network}</Badge>
+                        </TableCell>
+                        <TableCell className="text-center">
+                          <div className="flex flex-wrap items-center justify-center gap-1">
+                            {row.chains.length === 0 ? (
+                              <span className="text-muted-foreground">—</span>
+                            ) : (
+                              row.chains.map((chain, chainIndex) => {
+                                const rawChains = (row.rawChains ?? []).filter(Boolean)
+                                const fullPath = rawChains.join(' → ')
+                                const badgeClass =
+                                  chain === 'DIRECT'
+                                    ? 'max-w-[180px] truncate bg-muted text-muted-foreground'
+                                    : chain === 'REJECT'
+                                      ? 'max-w-[180px] truncate border-destructive/20 bg-destructive/10 text-destructive'
+                                      : 'max-w-[180px] truncate'
+                                return (
+                                  <span
+                                    key={`${row.id}-${chainIndex}`}
+                                    className="flex min-w-0 items-center gap-1"
+                                  >
+                                    {chainIndex > 0 && (
+                                      <span className="text-muted-foreground">→</span>
+                                    )}
+                                    <Tooltip>
+                                      <TooltipTrigger
+                                        render={
+                                          <Badge
+                                            variant={chain === 'DIRECT' ? 'secondary' : 'outline'}
+                                            className={badgeClass}
+                                          >
+                                            {chain}
+                                          </Badge>
+                                        }
+                                      />
+                                      <TooltipContent
+                                        side="bottom"
+                                        align="center"
+                                        className="flex-col items-start gap-0.5"
+                                      >
+                                        <span>节点：{chain}</span>
+                                        {fullPath && fullPath !== chain && (
+                                          <span className="text-background/80">
+                                            完整路径：{fullPath}
+                                          </span>
+                                        )}
+                                      </TooltipContent>
+                                    </Tooltip>
+                                  </span>
+                                )
+                              })
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="text-center font-mono">
+                          {connections.bytesKnown ? formatBytes(row.download) : '—'}
+                        </TableCell>
+                        <TableCell className="text-center font-mono">
+                          {connections.bytesKnown ? formatBytes(row.upload) : '—'}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap text-center text-muted-foreground">
+                          {formatClock(row.start)}
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </TooltipProvider>
           </div>
         </CardContent>
       </Card>

@@ -746,6 +746,7 @@ fn renders_connections_columns_and_process_width() {
             port: "443".to_string(),
             process: "microsoft-edge-helper-renderer-x64".to_string(),
             chains: vec!["DIRECT".to_string()],
+            raw_chains: Vec::new(),
             upload: 1000,
             download: 2000,
             start: "2026-12-19T02:07:42".to_string(),

@@ -579,6 +579,22 @@ fn create_mihomo_profile_config(
     } else {
         std::collections::HashSet::new()
     };
+    let redirect_targets = if failover_active {
+        let mut extra_targets: Vec<String> =
+            proxies.iter().map(|proxy| proxy.name.clone()).collect();
+        for group in &groups {
+            if let Some(name) = group
+                .as_mapping()
+                .and_then(|mapping| mapping.get(Value::String("name".to_string())))
+                .and_then(Value::as_str)
+            {
+                extra_targets.push(name.to_string());
+            }
+        }
+        rule_redirect_targets(&tags, &extra_targets)
+    } else {
+        std::collections::HashSet::new()
+    };
     if failover_active {
         rewrite_profile_group_members(&mut groups, &node_targets);
     }
@@ -656,12 +672,12 @@ fn create_mihomo_profile_config(
             .map(|rule| match rule.as_str() {
                 Some(value) => Value::String(rewrite_rule_target_to_proxy(
                     value,
-                    &node_targets,
+                    &redirect_targets,
                 )),
                 None => rule,
             })
             .collect();
-        rewrite_profile_sub_rules(&mut root, &node_targets);
+        rewrite_profile_sub_rules(&mut root, &redirect_targets);
     }
     root.insert(text("rules"), Value::Sequence(rules));
 

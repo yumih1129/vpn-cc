@@ -40,6 +40,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         .connections
         .iter()
         .map(|row| {
+            let chain_text = if row.chains.is_empty() {
+                "—".to_string()
+            } else {
+                row.chains.join(" → ")
+            };
             Row::new(vec![
                 Cell::from(widgets::truncate_width(
                     &format!("{}:{}", row.host, row.port),
@@ -48,7 +53,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 Cell::from(widgets::truncate_width(&row.process, widths[1] as usize)),
                 Cell::from(row.network.clone()),
                 Cell::from(widgets::truncate_width(
-                    &row.chains.join(" → "),
+                    &chain_text,
                     widths[3] as usize,
                 )),
                 Cell::from(if app.conns.bytes_known {

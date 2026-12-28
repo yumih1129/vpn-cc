@@ -247,10 +247,10 @@ rules:
     assert_eq!(
         rules,
         vec![
-            "DOMAIN-SUFFIX,openai.com,Custom",
-            "DOMAIN,auto.example,Auto",
+            "DOMAIN-SUFFIX,openai.com,PROXY",
+            "DOMAIN,auto.example,PROXY",
             "DOMAIN,node.example,PROXY",
-            "MATCH,Custom"
+            "MATCH,PROXY"
         ]
     );
     let sub_rules: Vec<&str> = config["sub-rules"]["custom"]
@@ -262,9 +262,9 @@ rules:
     assert_eq!(
         sub_rules,
         vec![
-            "DOMAIN-SUFFIX,example.com,Custom",
+            "DOMAIN-SUFFIX,example.com,PROXY",
             "DOMAIN,node.example,PROXY",
-            "MATCH,Custom"
+            "MATCH,PROXY"
         ]
     );
 }
@@ -2178,17 +2178,25 @@ rule-providers:
 #[test]
 fn profile_rules_are_adapted_for_secondary_cores() {
     let profile = r#"
+proxies:
+  - name: NodeA
+    type: trojan
+    server: example.com
+    port: 443
+    password: pass
 proxy-groups:
   - name: Group
     type: select
-    proxies: [A]
+    proxies: [NodeA]
 rules:
   - DOMAIN-SUFFIX,openai.com,Group
+  - DOMAIN,node.example,NodeA
   - RULE-SET,r,Group
   - MATCH,Group
 "#;
     let rules = vec![
         "DOMAIN-SUFFIX,openai.com,Group".to_string(),
+        "DOMAIN,node.example,NodeA".to_string(),
         "RULE-SET,r,Group".to_string(),
         "MATCH,Group".to_string(),
     ];
@@ -2197,6 +2205,7 @@ rules:
         adapted,
         vec![
             "DOMAIN-SUFFIX,openai.com,PROXY".to_string(),
+            "DOMAIN,node.example,PROXY".to_string(),
             "MATCH,PROXY".to_string()
         ]
     );
