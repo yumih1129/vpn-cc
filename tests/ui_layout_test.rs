@@ -1880,6 +1880,7 @@ fn subscription_refresh_block_lists_three_options_without_description() {
         "○6小时",
         "○12小时",
         "○24小时",
+        "○每天03:00",
         "下次检测时间：",
         "下次刷新时间：",
     ] {

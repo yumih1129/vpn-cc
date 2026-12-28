@@ -27,8 +27,68 @@ pub fn iso_after_secs(seconds: i64) -> String {
         .to_string()
 }
 
+fn local_datetime_for_hour(
+    date: chrono::NaiveDate,
+    hour: u32,
+) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::TimeZone;
+    let naive = date.and_hms_opt(hour.min(23), 0, 0)?;
+    match chrono::Local.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(value) => Some(value),
+        chrono::LocalResult::Ambiguous(first, _) => Some(first),
+        chrono::LocalResult::None => {
+            let mut candidate = naive;
+            for _ in 0..6 {
+                candidate += chrono::Duration::hours(1);
+                if candidate.date() != date {
+                    break;
+                }
+                match chrono::Local.from_local_datetime(&candidate) {
+                    chrono::LocalResult::Single(value) => return Some(value),
+                    chrono::LocalResult::Ambiguous(first, _) => return Some(first),
+                    chrono::LocalResult::None => {}
+                }
+            }
+            None
+        }
+    }
+}
+
+fn next_daily_local(
+    hour: u32,
+    now: chrono::DateTime<chrono::Local>,
+) -> chrono::DateTime<chrono::Local> {
+    let today = now.date_naive();
+    for offset in 0..=3 {
+        let Some(date) = today.checked_add_days(chrono::Days::new(offset)) else {
+            continue;
+        };
+        if let Some(candidate) = local_datetime_for_hour(date, hour) {
+            if candidate > now {
+                return candidate;
+            }
+        }
+    }
+    now + chrono::Duration::hours(24)
+}
+
+pub fn next_refresh_at_for_hours_from(
+    hours: u32,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<String> {
+    if hours == 0 {
+        return None;
+    }
+    let deadline = if hours == SUBSCRIPTION_REFRESH_DAILY_AT {
+        next_daily_local(SUBSCRIPTION_REFRESH_DAILY_HOUR, now)
+    } else {
+        now + chrono::Duration::hours(i64::from(hours))
+    };
+    Some(deadline.format("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string())
+}
+
 pub fn next_refresh_at_for_hours(hours: u32) -> Option<String> {
-    (hours > 0).then(|| iso_after_secs(i64::from(hours) * 3600))
+    next_refresh_at_for_hours_from(hours, chrono::Local::now())
 }
 
 fn canonical_json_string(value: &serde_json::Value) -> String {
@@ -112,7 +172,9 @@ pub fn subscription_config_fingerprint(settings: &Settings) -> serde_json::Value
 
 pub const REFRESH_MINUTE_OPTIONS: [u32; 3] = [15, 30, 60];
 pub const DEFAULT_REFRESH_MINUTES: u32 = 30;
-pub const SUBSCRIPTION_REFRESH_HOUR_OPTIONS: [u32; 4] = [0, 6, 12, 24];
+pub const SUBSCRIPTION_REFRESH_DAILY_AT: u32 = 25;
+pub const SUBSCRIPTION_REFRESH_DAILY_HOUR: u32 = 3;
+pub const SUBSCRIPTION_REFRESH_HOUR_OPTIONS: [u32; 5] = [0, 6, 12, 24, SUBSCRIPTION_REFRESH_DAILY_AT];
 pub const DEFAULT_SUBSCRIPTION_REFRESH_HOURS: u32 = 0;
 pub const DEFAULT_XRAY_CONN_MINUTES: u32 = 5;
 pub const MAX_XRAY_CONN_MINUTES: u32 = 60;
@@ -130,6 +192,8 @@ pub fn refresh_period_label(minutes: u32) -> String {
 pub fn subscription_refresh_hours_label(hours: u32) -> String {
     if hours == 0 {
         "关闭".to_string()
+    } else if hours == SUBSCRIPTION_REFRESH_DAILY_AT {
+        format!("每天 {:02}:00", SUBSCRIPTION_REFRESH_DAILY_HOUR)
     } else {
         format!("{hours} 小时")
     }
@@ -1755,7 +1819,7 @@ impl Store {
     pub fn set_subscription_refresh_hours(&mut self, hours: u32) -> AppResult<()> {
         if !SUBSCRIPTION_REFRESH_HOUR_OPTIONS.contains(&hours) {
             return Err(AppError::conflict(
-                "定时刷新仅支持 关闭 / 6 / 12 / 24 小时".to_string(),
+                "定时刷新仅支持 关闭 / 6 / 12 / 24 小时 / 每天 03:00".to_string(),
             ));
         }
         let previous = self.settings.clone();

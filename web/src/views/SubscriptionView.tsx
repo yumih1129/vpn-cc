@@ -87,8 +87,12 @@ function delayTestLabel(minutes: number) {
   return minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`
 }
 
+const DAILY_REFRESH_AT = 25
+
 function subscriptionRefreshHoursLabel(hours: number) {
-  return hours <= 0 ? '关闭' : `${hours} 小时`
+  if (hours <= 0) return '关闭'
+  if (hours === DAILY_REFRESH_AT) return '每天 03:00'
+  return `${hours} 小时`
 }
 
 function usedBytes(traffic?: SubscriptionTraffic | null) {
@@ -866,7 +870,7 @@ export function SubscriptionView({
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
-          <div className="grid gap-3 sm:grid-cols-4">
+          <div className="grid gap-3 sm:grid-cols-5">
             {config.subscriptionRefreshHourOptions.map((hours) => (
               <ChoiceCard
                 key={hours}

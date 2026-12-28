@@ -185,13 +185,13 @@ pub enum ConfigCommand {
         /// 分钟数；省略时为查看
         value: Option<u32>,
     },
-    /// 查看或设置定时刷新周期：off / 0 / 6 / 12 / 24（小时，0 为关闭）
+    /// 查看或设置定时刷新周期：off / 0 / 6 / 12 / 24（小时） / daily（每天 03:00）
     #[command(
         name = "subscription-refresh-hours",
         visible_alias = "subscription-refresh"
     )]
     SubscriptionRefreshHours {
-        /// 小时数（off / 0 / 6 / 12 / 24）；省略时为查看
+        /// 周期（off / 0 / 6 / 12 / 24 / daily）；省略时为查看
         value: Option<String>,
     },
     /// 查看或设置 Xray 连接保留时间：1–60（分钟）
@@ -2505,14 +2505,20 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     Ok(())
                 }
                 Some(raw) => {
-                    let hours = match raw.trim().to_ascii_lowercase().as_str() {
+                    let normalized = raw.trim().to_ascii_lowercase();
+                    let hours = match normalized.as_str() {
                         "off" | "0" | "关闭" => 0,
                         "6" => 6,
                         "12" => 12,
                         "24" => 24,
+                        "3" | "03:00" | "3:00" | "3点" | "凌晨3点" | "每天3点"
+                        | "每天凌晨3点" | "daily" | "每天" | "每天 03:00" => {
+                            crate::store::SUBSCRIPTION_REFRESH_DAILY_AT
+                        }
                         _ => {
                             return Err(AppError::conflict(
-                                "定时刷新仅支持 off / 0 / 6 / 12 / 24 小时".to_string(),
+                                "定时刷新仅支持 off / 0 / 6 / 12 / 24 / daily（每天 03:00）"
+                                    .to_string(),
                             ))
                         }
                     };
@@ -2525,7 +2531,10 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     } else if hours == 0 {
                         println!("定时刷新已关闭");
                     } else {
-                        println!("定时刷新已设置为 {hours} 小时");
+                        println!(
+                            "定时刷新已设置为 {}",
+                            subscription_refresh_hours_label(hours)
+                        );
                     }
                     Ok(())
                 }

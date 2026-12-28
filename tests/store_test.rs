@@ -2,7 +2,11 @@ use std::fs;
 
 use vpn_cc::config::ProxyMode;
 use vpn_cc::core::CoreKind;
-use vpn_cc::store::{subscription_config_fingerprint, Settings, Store, SETTINGS_VERSION};
+use vpn_cc::store::{
+    next_refresh_at_for_hours_from, subscription_config_fingerprint,
+    subscription_refresh_hours_label, Settings, Store, SETTINGS_VERSION,
+    SUBSCRIPTION_REFRESH_DAILY_AT, SUBSCRIPTION_REFRESH_HOUR_OPTIONS,
+};
 use vpn_cc::subscription::parse_subscription;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -511,6 +515,102 @@ fn subscription_fingerprint_uses_effective_runtime_content_per_core() {
             kind
         );
     }
+}
+
+#[test]
+fn daily_subscription_refresh_targets_next_local_three_am() {
+    use chrono::{Datelike, Local, TimeZone, Timelike};
+    let base = Local
+        .with_ymd_and_hms(2026, 1, 15, 10, 30, 0)
+        .single()
+        .expect("本机时间");
+    let next = next_refresh_at_for_hours_from(SUBSCRIPTION_REFRESH_DAILY_AT, base)
+        .expect("每日刷新应生成下次时间");
+    let parsed = chrono::DateTime::parse_from_rfc3339(&next)
+        .expect("有效时间格式")
+        .with_timezone(&Local);
+    assert_eq!(
+        parsed.date_naive(),
+        chrono::NaiveDate::from_ymd_opt(2026, 1, 16).unwrap()
+    );
+    assert_eq!(
+        (parsed.hour(), parsed.minute(), parsed.second()),
+        (3, 0, 0)
+    );
+
+    let early = Local
+        .with_ymd_and_hms(2026, 1, 15, 2, 30, 0)
+        .single()
+        .expect("本机时间");
+    let same_day = next_refresh_at_for_hours_from(SUBSCRIPTION_REFRESH_DAILY_AT, early)
+        .expect("每日刷新应生成下次时间");
+    let parsed = chrono::DateTime::parse_from_rfc3339(&same_day)
+        .expect("有效时间格式")
+        .with_timezone(&Local);
+    assert_eq!(
+        parsed.date_naive(),
+        chrono::NaiveDate::from_ymd_opt(2026, 1, 15).unwrap()
+    );
+    assert_eq!(
+        (parsed.hour(), parsed.minute(), parsed.second()),
+        (3, 0, 0)
+    );
+}
+
+#[test]
+fn daily_refresh_missing_schedule_uses_future_local_three_am() {
+    use chrono::Timelike;
+    let dir = temp_dir("daily-refresh-reconcile");
+    let old = "2020-01-01T03:00:00.000+08:00";
+    let body = format!(
+        r#"{{"version":{SETTINGS_VERSION},"subscriptionRefreshHours":{},"subscriptions":[{{"id":"sub-1","url":"https://example.com/sub","updatedAt":"{old}"}}]}}"#,
+        SUBSCRIPTION_REFRESH_DAILY_AT
+    );
+    fs::write(dir.join("settings.json"), &body).expect("写入设置");
+    let store = Store::load(None, Some(&dir)).expect("加载设置");
+    let next = store
+        .subscription_next_refresh_at()
+        .expect("应补算下次每日刷新时间");
+    let parsed = chrono::DateTime::parse_from_rfc3339(&next)
+        .expect("有效时间格式")
+        .with_timezone(&chrono::Local);
+    assert_eq!(
+        (parsed.hour(), parsed.minute(), parsed.second()),
+        (3, 0, 0)
+    );
+    assert!(parsed > chrono::Local::now());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn daily_subscription_refresh_option_is_supported() {
+    assert!(SUBSCRIPTION_REFRESH_HOUR_OPTIONS.contains(&SUBSCRIPTION_REFRESH_DAILY_AT));
+    assert_eq!(
+        subscription_refresh_hours_label(SUBSCRIPTION_REFRESH_DAILY_AT),
+        "每天 03:00"
+    );
+    let dir = temp_dir("daily-refresh-option");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    let parsed =
+        parse_subscription("trojan://pass@a.example.com:443#NodeA").expect("解析订阅");
+    store
+        .set_subscription("https://example.com/sub", &parsed)
+        .expect("保存订阅");
+    store
+        .set_subscription_refresh_hours(SUBSCRIPTION_REFRESH_DAILY_AT)
+        .expect("开启每日刷新");
+    let next = store
+        .subscription_next_refresh_at()
+        .expect("应生成下次刷新时间");
+    let parsed = chrono::DateTime::parse_from_rfc3339(&next)
+        .expect("有效时间格式")
+        .with_timezone(&chrono::Local);
+    assert_eq!(
+        (parsed.hour(), parsed.minute(), parsed.second()),
+        (3, 0, 0)
+    );
+    assert!(parsed > chrono::Local::now());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

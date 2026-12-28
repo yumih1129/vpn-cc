@@ -2774,7 +2774,9 @@ impl ControlService {
         }
         if let Some(hours) = patch.subscription_refresh_hours {
             if !crate::store::SUBSCRIPTION_REFRESH_HOUR_OPTIONS.contains(&hours) {
-                return Err(AppError::conflict("定时刷新仅支持 关闭 / 6 / 12 / 24 小时"));
+                return Err(AppError::conflict(
+                    "定时刷新仅支持 关闭 / 6 / 12 / 24 小时 / 每天 03:00",
+                ));
             }
         }
         if let Some(minutes) = patch.xray_conn_minutes {

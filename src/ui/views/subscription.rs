@@ -622,6 +622,7 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
         (6, "6 小时"),
         (12, "12 小时"),
         (24, "24 小时"),
+        (crate::store::SUBSCRIPTION_REFRESH_DAILY_AT, "每天 03:00"),
     ]
     .into_iter()
     .enumerate()
@@ -650,33 +651,34 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
     let progress = crate::subscription_progress::read(&crate::paths::runtime_dir());
-    let status_line = if progress.refreshing {
-        Line::from(Span::styled(
+    let next_line = Span::styled(
+        format!(
+            " 下次刷新时间：{}",
+            format_next_refresh_at(next_refresh.as_deref())
+        ),
+        Style::default().fg(theme.muted),
+    );
+    let status_span = if progress.refreshing {
+        Span::styled(
             format!(
-                " 正在刷新：{}/{}（成功 {}，失败 {}）",
+                "正在刷新：{}/{}（成功 {}，失败 {}）",
                 progress.completed, progress.total, progress.succeeded, progress.failed
             ),
             Style::default().fg(theme.accent),
-        ))
+        )
     } else {
-        Line::from(Span::styled(
+        Span::styled(
             format!(
-                " 上次完成：{}",
+                "上次完成：{}",
                 format_next_refresh_at(last_completed.as_deref())
             ),
             Style::default().fg(theme.muted),
-        ))
+        )
     };
     let lines = vec![
         Line::from(spans),
-        status_line,
-        Line::from(Span::styled(
-            format!(
-                " 下次刷新时间：{}",
-                format_next_refresh_at(next_refresh.as_deref())
-            ),
-            Style::default().fg(theme.muted),
-        )),
+        Line::from(""),
+        Line::from(vec![next_line, Span::raw("  "), status_span]),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }

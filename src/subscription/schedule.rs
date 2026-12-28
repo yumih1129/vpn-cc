@@ -86,16 +86,19 @@ fn write_state(
 }
 
 fn fallback_next_refresh_at(hours: u32, updated_at: Option<&str>) -> String {
-    let deadline = updated_at
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value.trim()).ok())
-        .map(|updated| {
-            updated.with_timezone(&chrono::Utc) + chrono::Duration::hours(i64::from(hours))
-        })
-        .unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::hours(i64::from(hours)));
-    deadline
-        .with_timezone(&chrono::Local)
-        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
-        .to_string()
+    let base = if hours == crate::store::SUBSCRIPTION_REFRESH_DAILY_AT {
+        chrono::Local::now()
+    } else {
+        updated_at
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value.trim()).ok())
+            .map(|updated| updated.with_timezone(&chrono::Local))
+            .unwrap_or_else(chrono::Local::now)
+    };
+    crate::store::next_refresh_at_for_hours_from(hours, base).unwrap_or_else(|| {
+        (base + chrono::Duration::hours(i64::from(hours)))
+            .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
+            .to_string()
+    })
 }
 
 pub fn read_next_refresh_at(settings_path: &Path) -> Option<String> {
