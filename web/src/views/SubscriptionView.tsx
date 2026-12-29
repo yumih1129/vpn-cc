@@ -849,7 +849,7 @@ export function SubscriptionView({
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-3 sm:grid-cols-4">
             {config.refreshMinuteOptions.map((minutes) => (
               <ChoiceCard
                 key={minutes}

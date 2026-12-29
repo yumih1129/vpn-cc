@@ -171,8 +171,8 @@ pub fn subscription_config_fingerprint(settings: &Settings) -> serde_json::Value
     .unwrap_or(serde_json::Value::Null)
 }
 
-pub const REFRESH_MINUTE_OPTIONS: [u32; 3] = [15, 30, 60];
-pub const DEFAULT_REFRESH_MINUTES: u32 = 30;
+pub const REFRESH_MINUTE_OPTIONS: [u32; 4] = [5, 15, 30, 60];
+pub const DEFAULT_REFRESH_MINUTES: u32 = 15;
 pub const SUBSCRIPTION_REFRESH_DAILY_AT: u32 = 25;
 pub const SUBSCRIPTION_REFRESH_DAILY_HOUR: u32 = 3;
 pub const SUBSCRIPTION_REFRESH_HOUR_OPTIONS: [u32; 5] = [0, 6, 12, 24, SUBSCRIPTION_REFRESH_DAILY_AT];
@@ -1893,7 +1893,7 @@ impl Store {
     pub fn set_refresh_minutes(&mut self, minutes: u32) -> AppResult<()> {
         if !REFRESH_MINUTE_OPTIONS.contains(&minutes) {
             return Err(AppError::conflict(
-                "延迟检测周期仅支持 15 / 30 / 60 分钟".to_string(),
+                "延迟检测周期仅支持 5 / 15 / 30 / 60 分钟".to_string(),
             ));
         }
         let previous = self.settings.clone();

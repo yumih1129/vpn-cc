@@ -24,8 +24,8 @@ fn defaults_and_persistence_round_trip() {
     assert_eq!(store.settings().proxy_mode, ProxyMode::Global);
     assert_eq!(
         store.settings().refresh_minutes,
-        30,
-        "默认延迟检测周期应为 30 分钟"
+        15,
+        "默认延迟检测周期应为 15 分钟"
     );
     assert_eq!(
         store.settings().subscription_refresh_hours,
@@ -249,33 +249,43 @@ fn migrates_legacy_refresh_minutes_default() {
     let store = Store::load(None, Some(&dir_old_default)).expect("加载旧版本设置");
     assert_eq!(
         store.settings().refresh_minutes,
-        30,
-        "v1 的默认 60 分钟应迁移为新的默认 30 分钟"
+        15,
+        "v1 的默认 60 分钟应迁移为新的默认 15 分钟"
     );
     assert_eq!(store.settings().version, 2, "迁移后应写入新版本号");
     let persisted = fs::read_to_string(dir_old_default.join("settings.json")).expect("读回设置");
     assert!(
-        persisted.contains("\"refreshMinutes\": 30") || persisted.contains("\"refreshMinutes\":30"),
+        persisted.contains("\"refreshMinutes\": 15") || persisted.contains("\"refreshMinutes\":15"),
         "迁移结果应落盘：{persisted}"
     );
     let reloaded = Store::load(None, Some(&dir_old_default)).expect("重新加载");
-    assert_eq!(reloaded.settings().refresh_minutes, 30);
+    assert_eq!(reloaded.settings().refresh_minutes, 15);
 
-    let dir_custom = temp_dir("refresh-v1-15");
+    let dir_custom = temp_dir("refresh-v1-30");
     fs::write(
         dir_custom.join("settings.json"),
-        r#"{"version":1,"refreshMinutes":15}"#,
+        r#"{"version":1,"refreshMinutes":30}"#,
     )
     .expect("写入旧版本设置");
     let custom = Store::load(None, Some(&dir_custom)).expect("加载旧版本设置");
     assert_eq!(
         custom.settings().refresh_minutes,
-        15,
+        30,
         "用户已选的非默认值不应被迁移覆盖"
     );
 
     let _ = fs::remove_dir_all(&dir_old_default);
     let _ = fs::remove_dir_all(&dir_custom);
+}
+
+#[test]
+fn refresh_minutes_accepts_high_frequency_option() {
+    let dir = temp_dir("refresh-5");
+    let mut store = Store::in_directory(&dir).expect("加载设置");
+    store.set_refresh_minutes(5).expect("应支持 5 分钟周期");
+    assert_eq!(store.settings().refresh_minutes, 5);
+    assert!(store.set_refresh_minutes(10).is_err(), "不支持的周期应报错");
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

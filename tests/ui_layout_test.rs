@@ -287,6 +287,7 @@ fn renders_two_column_layout_with_all_panels() {
                 "延迟检测",
                 "探测地址",
                 "定时刷新",
+                "5分钟",
                 "15分钟",
                 "30分钟",
                 "1小时",
@@ -1909,7 +1910,7 @@ fn subscription_mode_block_small_terminal_and_meaning_color() {
 }
 
 #[test]
-fn subscription_refresh_block_lists_three_options_without_description() {
+fn subscription_refresh_block_lists_options_without_description() {
     let dir = std::env::temp_dir().join(format!("vpn-cc-refresh-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("创建临时目录");
@@ -1929,8 +1930,9 @@ fn subscription_refresh_block_lists_three_options_without_description() {
     for expected in [
         "延迟检测",
         "定时刷新",
-        "○15分钟",
-        "●30分钟",
+        "○5分钟",
+        "●15分钟",
+        "○30分钟",
         "○1小时",
         "●关闭",
         "○6小时",
@@ -1942,16 +1944,16 @@ fn subscription_refresh_block_lists_three_options_without_description() {
     ] {
         assert!(
             compact_text.contains(expected),
-            "延迟检测与定时刷新应独立展示选项（默认 30 分钟 / 关闭）：缺少 {expected}\n{compact_text}"
+            "延迟检测与定时刷新应独立展示选项（默认 15 分钟 / 关闭）：缺少 {expected}\n{compact_text}"
         );
     }
     assert!(
         !compact_text.contains("可用节点延迟的周期测速间隔"),
         "延迟检测块不应再显示底部说明\n{compact_text}"
     );
-    let (first_x, first_y) = locate(&terminal, "○15分钟").expect("未找到 15 分钟选项");
+    let (first_x, first_y) = locate(&terminal, "○5分钟").expect("未找到 5 分钟选项");
     let (_, third_y) = locate(&terminal, "○1小时").expect("未找到 1 小时选项");
-    assert_eq!(first_y, third_y, "三个刷新周期选项应在同一行");
+    assert_eq!(first_y, third_y, "四个刷新周期选项应在同一行");
     let buffer = terminal.backend().buffer();
     assert_eq!(
         buffer[(first_x, first_y)].bg,
@@ -1959,7 +1961,7 @@ fn subscription_refresh_block_lists_three_options_without_description() {
         "未选中选项应保持透明面板底色（无选中底色）"
     );
     let (selected_x, selected_y) =
-        locate(&terminal, "●30分钟").expect("默认选中的应为 30 分钟选项");
+        locate(&terminal, "●15分钟").expect("默认选中的应为 15 分钟选项");
     assert_eq!(
         buffer[(selected_x, selected_y)].bg,
         app.theme.accent,

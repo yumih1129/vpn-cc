@@ -469,14 +469,18 @@ pub enum DelayRange {
     Minutes30,
     Hours1,
     Hours3,
+    Hours6,
+    Hours24,
 }
 
 impl DelayRange {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::Minutes10,
         Self::Minutes30,
         Self::Hours1,
         Self::Hours3,
+        Self::Hours6,
+        Self::Hours24,
     ];
 
     pub fn code(self) -> &'static str {
@@ -485,6 +489,8 @@ impl DelayRange {
             Self::Minutes30 => "30min",
             Self::Hours1 => "1h",
             Self::Hours3 => "3h",
+            Self::Hours6 => "6h",
+            Self::Hours24 => "24h",
         }
     }
 
@@ -494,6 +500,8 @@ impl DelayRange {
             Self::Minutes30 => 30 * 60,
             Self::Hours1 => 60 * 60,
             Self::Hours3 => 3 * 60 * 60,
+            Self::Hours6 => 6 * 60 * 60,
+            Self::Hours24 => 24 * 60 * 60,
         }
     }
 
@@ -503,7 +511,11 @@ impl DelayRange {
             "30min" => Ok(Self::Minutes30),
             "1h" => Ok(Self::Hours1),
             "3h" => Ok(Self::Hours3),
-            _ => Err(AppError::bad_request("时间范围仅支持 10min / 30min / 1h / 3h")),
+            "6h" => Ok(Self::Hours6),
+            "24h" => Ok(Self::Hours24),
+            _ => Err(AppError::bad_request(
+                "时间范围仅支持 10min / 30min / 1h / 3h / 6h / 24h",
+            )),
         }
     }
 
@@ -512,16 +524,20 @@ impl DelayRange {
             Self::Minutes10 => Self::Minutes30,
             Self::Minutes30 => Self::Hours1,
             Self::Hours1 => Self::Hours3,
-            Self::Hours3 => Self::Minutes10,
+            Self::Hours3 => Self::Hours6,
+            Self::Hours6 => Self::Hours24,
+            Self::Hours24 => Self::Minutes10,
         }
     }
 
     pub fn previous(self) -> Self {
         match self {
-            Self::Minutes10 => Self::Hours3,
+            Self::Minutes10 => Self::Hours24,
             Self::Minutes30 => Self::Minutes10,
             Self::Hours1 => Self::Minutes30,
             Self::Hours3 => Self::Hours1,
+            Self::Hours6 => Self::Hours3,
+            Self::Hours24 => Self::Hours6,
         }
     }
 }
@@ -8333,12 +8349,12 @@ mod tests {
         );
         assert_eq!(DelayRange::parse("1h").expect("1h"), DelayRange::Hours1);
         assert_eq!(DelayRange::parse("3h").expect("3h"), DelayRange::Hours3);
-        assert!(DelayRange::parse("6h").is_err());
+        assert_eq!(DelayRange::parse("6h").expect("6h"), DelayRange::Hours6);
+        assert_eq!(DelayRange::parse("24h").expect("24h"), DelayRange::Hours24);
         assert!(DelayRange::parse("12h").is_err());
-        assert!(DelayRange::parse("24h").is_err());
         assert!(DelayRange::parse("2h").is_err());
-        assert_eq!(DelayRange::Hours3.next(), DelayRange::Minutes10);
-        assert_eq!(DelayRange::Minutes10.previous(), DelayRange::Hours3);
+        assert_eq!(DelayRange::Hours24.next(), DelayRange::Minutes10);
+        assert_eq!(DelayRange::Minutes10.previous(), DelayRange::Hours24);
     }
 
     #[test]

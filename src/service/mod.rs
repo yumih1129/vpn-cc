@@ -2882,7 +2882,7 @@ impl ControlService {
         }
         if let Some(minutes) = patch.refresh_minutes {
             if !crate::store::REFRESH_MINUTE_OPTIONS.contains(&minutes) {
-                return Err(AppError::conflict("延迟检测周期仅支持 15 / 30 / 60 分钟"));
+                return Err(AppError::conflict("延迟检测周期仅支持 5 / 15 / 30 / 60 分钟"));
             }
         }
         if let Some(hours) = patch.subscription_refresh_hours {

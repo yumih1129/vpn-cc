@@ -176,7 +176,7 @@ pub enum ConfigCommand {
         /// 监听端口；省略时为查看
         value: Option<u16>,
     },
-    /// 查看或设置延迟检测周期：15 / 30 / 60（分钟）
+    /// 查看或设置延迟检测周期：5 / 15 / 30 / 60（分钟）
     #[command(
         name = "delay-test-minutes",
         visible_aliases = ["refresh-minutes", "refresh"]
@@ -3842,6 +3842,7 @@ mod tests {
 
     #[test]
     fn formats_refresh_period_like_the_tui() {
+        assert_eq!(crate::store::refresh_period_label(5), "5 分钟");
         assert_eq!(crate::store::refresh_period_label(15), "15 分钟");
         assert_eq!(crate::store::refresh_period_label(30), "30 分钟");
         assert_eq!(crate::store::refresh_period_label(60), "1 小时");

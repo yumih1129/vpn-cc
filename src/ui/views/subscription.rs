@@ -535,18 +535,9 @@ fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
     };
     let progress = app.core.delay_test_progress();
     let mut spans: Vec<Span> = vec![Span::raw(" ")];
-    for (index, (value, label)) in [
-        (15u32, "15 分钟"),
-        (30, "30 分钟"),
-        (60, "1 小时"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index > 0 {
-            spans.push(Span::raw("  "));
-        }
-        spans.push(chip_span(theme, current == value, label));
+    for value in crate::store::REFRESH_MINUTE_OPTIONS {
+        let label = crate::store::refresh_period_label(value).replace(' ', "");
+        spans.push(chip_span(theme, current == value, &label));
     }
     let progress_line = if progress.testing {
         format!(

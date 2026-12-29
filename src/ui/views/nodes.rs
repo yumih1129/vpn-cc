@@ -732,10 +732,15 @@ fn render_history_chart(
     );
 }
 
-fn format_history_axis(at: i64, _range: DelayRange) -> String {
+fn format_history_axis(at: i64, range: DelayRange) -> String {
     let Some(stamp) = chrono::DateTime::from_timestamp(at, 0) else {
         return String::new();
     };
     let local = stamp.with_timezone(&chrono::Local);
-    local.format("%H:%M").to_string()
+    let pattern = if matches!(range, DelayRange::Hours6 | DelayRange::Hours24) {
+        "%m-%d %H:%M"
+    } else {
+        "%H:%M"
+    };
+    local.format(pattern).to_string()
 }
