@@ -2812,6 +2812,9 @@ impl MihomoCore {
     }
 
     pub async fn start(self: &Arc<Self>) -> AppResult<()> {
+        if !self.is_running() && lock_store(&self.store).settings().proxies.is_empty() {
+            return Err(AppError::conflict("请先导入订阅，再启动代理"));
+        }
         if self.needs_tun_helper_start() {
             crate::helper::start_tun_daemon()?;
             self.attach_live_monitor();
@@ -2967,6 +2970,9 @@ impl MihomoCore {
         };
         let kind = settings.core_type;
         let proxies = settings.proxies.clone();
+        if proxies.is_empty() {
+            return Err(AppError::conflict("请先导入订阅，再启动代理"));
+        }
         let default_node = settings.selected_node.clone();
         let backup_node = settings.backup_node.clone();
         let failover_state = crate::failover::read_state(&settings_path);
@@ -3013,9 +3019,6 @@ impl MihomoCore {
         let profile_yaml = settings.profile_yaml.clone();
         let rules_override = settings.rules_override;
         let profile_active = profile_yaml.is_some();
-        if proxies.is_empty() {
-            return Err(AppError::conflict("请先导入订阅，再启动代理"));
-        }
         crate::config::check_dns_for(kind, &dns)?;
         let executable = self.resolve_core_path_for(kind)?;
         if tun

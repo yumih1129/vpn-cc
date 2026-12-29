@@ -1507,6 +1507,9 @@ async fn start_background(
     }
     let extra_args = daemon_extra_args(core_path);
     let log_path = paths::daemon_log_path();
+    let log_offset = std::fs::metadata(&log_path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
     let child = daemon::spawn_detached(&extra_args, &log_path)?;
     let child_identity = daemon::process_start_key(child);
     let ready = daemon::wait_ready(&paths::daemon_path(), child, daemon::START_TIMEOUT).await;
@@ -1538,7 +1541,8 @@ async fn start_background(
             Ok(())
         }
         None => {
-            let mut stopped = !crate::system_proxy::process_is_running(child);
+            let exited_early = !crate::system_proxy::process_is_running(child);
+            let mut stopped = exited_early;
             if !stopped {
                 if let Some(expected) = child_identity.as_deref() {
                     if daemon::process_start_key(child).as_deref() == Some(expected) {
@@ -1561,20 +1565,43 @@ async fn start_background(
                     }
                 }
             }
+            let log_error = daemon_log_error_since(&log_path, log_offset)
+                .map(|detail| format!("：{detail}"))
+                .unwrap_or_default();
             if !stopped {
                 return Err(AppError::internal(format!(
-                    "后台守护进程在 {} 秒内未就绪且未能确认停止（PID {child}），请查看日志：{}",
+                    "后台守护进程在 {} 秒内未就绪且未能确认停止（PID {child}）{log_error}，请查看日志：{}",
                     daemon::START_TIMEOUT.as_secs(),
                     log_path.display()
                 )));
             }
+            if exited_early {
+                return Err(AppError::internal(format!(
+                    "后台守护进程启动失败{log_error}，请查看日志：{}",
+                    log_path.display()
+                )));
+            }
             Err(AppError::internal(format!(
-                "后台守护进程在 {} 秒内未就绪，请查看日志：{}",
+                "后台守护进程在 {} 秒内未就绪{log_error}，请查看日志：{}",
                 daemon::START_TIMEOUT.as_secs(),
                 log_path.display()
             )))
         }
     }
+}
+
+fn daemon_log_error_since(log_path: &std::path::Path, offset: u64) -> Option<String> {
+    let bytes = std::fs::read(log_path).ok()?;
+    let start = usize::try_from(offset)
+        .ok()
+        .filter(|offset| *offset <= bytes.len())
+        .unwrap_or(0);
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.strip_prefix("错误：").unwrap_or(line).to_string())
 }
 
 fn absolute_child_path(path: &std::path::Path) -> PathBuf {
