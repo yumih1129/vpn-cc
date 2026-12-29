@@ -41,6 +41,22 @@ export interface PublicNode {
   alive: boolean | null
 }
 
+export interface DelayHistoryPoint {
+  at: number
+  delay: number | null
+  alive: boolean
+}
+
+export interface DelayHistorySnapshot {
+  name: string
+  range: string
+  current: number | null
+  average: number | null
+  p95: number | null
+  successRate: number | null
+  points: DelayHistoryPoint[]
+}
+
 export interface TrafficPoint {
   at: string
   down: number
@@ -298,6 +314,7 @@ export interface DashboardSnapshot {
   cores: CoreInfo[]
   jobs: Job[]
   traffic: TrafficSnapshot
+  nodeTestRevision?: number
 }
 
 export interface MirrorProbe {

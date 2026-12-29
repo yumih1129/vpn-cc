@@ -178,8 +178,8 @@ fn mihomo_uses_native_fallback_groups_for_default_and_backup() {
         default_fallback["url"].as_str(),
         Some("http://www.gstatic.com/generate_204")
     );
-    assert_eq!(default_fallback["interval"].as_u64(), Some(5));
-    assert_eq!(default_fallback["lazy"].as_bool(), Some(false));
+    assert_eq!(default_fallback["interval"].as_u64(), Some(86_400));
+    assert_eq!(default_fallback["lazy"].as_bool(), Some(true));
     let backup_fallback = find("VPNCC-AUTO-BACKUP");
     assert_eq!(backup_fallback["type"].as_str(), Some("fallback"));
     let backup_members: Vec<&str> = backup_fallback["proxies"]

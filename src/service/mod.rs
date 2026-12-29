@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -24,6 +24,8 @@ pub mod scheduler;
 
 const TRAFFIC_HISTORY: usize = 120;
 const MAX_LOGS: usize = 200;
+const NODE_PAGE_PRESENCE_TTL: Duration = Duration::from_secs(12);
+const NODE_PAGE_AUTO_TEST_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -388,6 +390,7 @@ pub enum ServiceEvent {
     Config(Box<ConfigSnapshot>),
     Cores(Vec<CoreInfo>),
     Nodes(Vec<PublicNode>),
+    NodeTested(String),
     DelayProgress(DelayTestProgressDto),
     Connections(Connections),
     Logs(Vec<LogEntry>),
@@ -690,6 +693,12 @@ struct EnvState {
     mihomo_path: Option<String>,
 }
 
+#[derive(Clone)]
+struct NodePagePresence {
+    node: String,
+    seen_at: Instant,
+}
+
 pub struct ControlService {
     pub core: Arc<MihomoCore>,
     pub store: Arc<Mutex<Store>>,
@@ -705,6 +714,7 @@ pub struct ControlService {
     last_config_sig: Mutex<String>,
     last_delay_progress_sig: Mutex<String>,
     node_test_lock: Arc<tokio::sync::Mutex<()>>,
+    node_page_presence: Mutex<Option<NodePagePresence>>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
     row_locks: [Arc<tokio::sync::Mutex<()>>; 4],
     web_port: Option<u16>,
@@ -759,6 +769,7 @@ impl ControlService {
             last_config_sig: Mutex::new(String::new()),
             last_delay_progress_sig: Mutex::new(String::new()),
             node_test_lock: Arc::new(tokio::sync::Mutex::new(())),
+            node_page_presence: Mutex::new(None),
             action_lock: Arc::new(tokio::sync::Mutex::new(())),
             row_locks: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
             web_port,
@@ -790,6 +801,30 @@ impl ControlService {
 
     pub fn receiver_count(&self) -> usize {
         self.events.receiver_count()
+    }
+
+    pub fn touch_node_page_presence(&self, name: &str) -> AppResult<Value> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::bad_request("节点名称不能为空"));
+        }
+        let mut presence = self
+            .node_page_presence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *presence = Some(NodePagePresence {
+            node: name.to_string(),
+            seen_at: Instant::now(),
+        });
+        Ok(json!({ "ok": true }))
+    }
+
+    pub fn clear_node_page_presence(&self) {
+        let mut presence = self
+            .node_page_presence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *presence = None;
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -1409,6 +1444,8 @@ impl ControlService {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut nodes_tick = 0u32;
+            let mut node_auto_test_node: Option<String> = None;
+            let mut node_auto_test_at: Option<Instant> = None;
             let mut was_running = service.core.is_running();
             let mut last_failover_alert = false;
             loop {
@@ -1418,6 +1455,43 @@ impl ControlService {
                 }
                 let running = service.core.is_running();
                 let transitioning = service.core.is_transitioning();
+                let active_page_node = {
+                    let presence = service
+                        .node_page_presence
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    presence.and_then(|presence| {
+                        (presence.seen_at.elapsed() <= NODE_PAGE_PRESENCE_TTL)
+                            .then_some(presence.node)
+                    })
+                };
+                if node_auto_test_node.as_deref() != active_page_node.as_deref() {
+                    node_auto_test_node = active_page_node.clone();
+                    node_auto_test_at = active_page_node
+                        .as_ref()
+                        .map(|_| Instant::now() + NODE_PAGE_AUTO_TEST_INTERVAL);
+                }
+                if let Some(node) = active_page_node {
+                    let due = node_auto_test_at.is_some_and(|at| Instant::now() >= at);
+                    if due
+                        && running
+                        && !transitioning
+                        && !service.core.status().busy
+                    {
+                        if let Ok(guard) = service.node_test_lock.clone().try_lock_owned() {
+                            node_auto_test_at = Some(Instant::now() + NODE_PAGE_AUTO_TEST_INTERVAL);
+                            let service = service.clone();
+                            tokio::spawn(async move {
+                                let _guard = guard;
+                                let _ = service.core.test_node_triggered(&node, "page").await;
+                                let nodes = service.core.list_nodes().await;
+                                service.send(ServiceEvent::NodeTested(node));
+                                service.send(ServiceEvent::Nodes(nodes));
+                            });
+                        }
+                    }
+                }
                 if running && !transitioning {
                     service.core.attach_live_monitor();
                 }
@@ -1529,7 +1603,7 @@ impl ControlService {
                 }
 
                 nodes_tick = nodes_tick.wrapping_add(1);
-                if nodes_tick % 2 == 0 && !transitioning {
+                if nodes_tick % 3 == 0 && !transitioning {
                     let nodes = service.core.list_nodes().await;
                     if !service.core.is_transitioning() {
                         service.send(ServiceEvent::Nodes(nodes));
@@ -2033,6 +2107,16 @@ impl ControlService {
         };
         self.announce("success", &message);
         Ok(json!({ "ok": true, "result": result, "message": message, "nodes": nodes }))
+    }
+
+    pub fn node_delay_history(&self, name: &str, range: &str) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let range = crate::core::DelayRange::parse(range)?;
+        let history = self.core.delay_history(name, range)?;
+        Ok(json!({
+            "ok": true,
+            "history": history,
+        }))
     }
 
     pub async fn test_all(&self) -> AppResult<Value> {

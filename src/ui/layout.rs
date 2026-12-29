@@ -259,7 +259,7 @@ fn action_hint(view: View) -> &'static str {
     match view {
         View::Overview => "r 刷新 s 启动/停止核心 c 清理日志",
         View::Nodes => {
-            "↑↓ 选择 / 搜索 Enter 设为默认 b 设为备用 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速"
+            "↑↓ 选择 ←→ 时间范围 / 搜索 Enter 设为默认 b 设为备用 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速"
         }
         View::Connections => "r 刷新 s 启动/停止核心",
         View::Subscription => "↑↓ 选择设置项 Enter 确认/编辑 ←→ 切换选项 r 刷新选中 R 全部刷新 x 重置默认规则",

@@ -34,6 +34,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { useAction } from '@/hooks/use-action'
+import { NodeLatencyTrend } from '@/components/node-latency-trend'
 import { TableEmptyState } from '@/components/table-empty-state'
 import { api } from '@/lib/api'
 import { delayClass, formatDelay } from '@/lib/format'
@@ -132,6 +133,10 @@ export function NodesView({
   }, [data.nodes, search, protocol, statusFilter, sort])
 
   const activeNode = activeIndex === null ? undefined : filtered[activeIndex]
+  const trendNode = data.nodes.find((node) => node.selected)
+  const trendRefreshKey = trendNode
+    ? `${trendNode.name}:${trendNode.delay ?? 'none'}:${trendNode.alive ?? 'unknown'}:${data.config.delayTestProgress.finishedAt ?? ''}:${data.nodeTestRevision ?? 0}`
+    : ''
   const hasTestResult = data.nodes.some((node) => node.alive !== null)
   const aliveCount = data.nodes.filter((node) => node.alive === true).length
   const coreActionDisabled =
@@ -162,6 +167,20 @@ export function NodesView({
   const testingAll = busy === 'test-all'
   const progress = data.config.delayTestProgress
   const backgroundTesting = progress?.testing === true
+
+  useEffect(() => {
+    if (!connected || !trendNode?.name) return
+    const name = trendNode.name
+    const sendPresence = () => {
+      void api.nodePagePresence(name).catch(() => {})
+    }
+    sendPresence()
+    const timer = window.setInterval(sendPresence, 5_000)
+    return () => {
+      window.clearInterval(timer)
+      void api.clearNodePagePresence().catch(() => {})
+    }
+  }, [connected, trendNode?.name])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -641,6 +660,12 @@ export function NodesView({
           </div>
         </CardContent>
       </Card>
+      <div className="mt-4 shrink-0">
+        <NodeLatencyTrend
+          nodeName={trendNode?.name ?? null}
+          refreshKey={trendRefreshKey}
+        />
+      </div>
     </div>
   )
 }

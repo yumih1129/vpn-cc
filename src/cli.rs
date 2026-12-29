@@ -1037,6 +1037,7 @@ async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> A
                         let _ = core
                             .test_due_all_triggered(interval_secs, "schedule")
                             .await;
+                        let _ = core.list_nodes().await;
                     });
                 }
                 let due = {
@@ -1254,6 +1255,7 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
                         let _ = core
                             .test_due_all_triggered(interval_secs, "schedule")
                             .await;
+                        let _ = core.list_nodes().await;
                     });
                 }
                 let due = {
@@ -3331,6 +3333,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             }
                         }
                     };
+                    let _ = core.list_nodes().await;
                     if json {
                         print_json(&json!({
                             "nodes": results
@@ -3359,6 +3362,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     ));
                 };
                 let result = core.test_node(&name).await?;
+                let _ = core.list_nodes().await;
                 if json {
                     print_json(&json!({
                         "name": result.name,

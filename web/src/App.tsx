@@ -110,7 +110,8 @@ function clearRuntime(data: DashboardSnapshot): DashboardSnapshot {
 }
 
 function normalizeSnapshot(snapshot: DashboardSnapshot): DashboardSnapshot {
-  return snapshot.status.core.state === 'running' ? snapshot : clearRuntime(snapshot)
+  const normalized = snapshot.status.core.state === 'running' ? snapshot : clearRuntime(snapshot)
+  return { ...normalized, nodeTestRevision: normalized.nodeTestRevision ?? 0 }
 }
 
 export default function App() {
@@ -1287,6 +1288,13 @@ function handleEvent(
       break
     case 'nodes':
       setData((prev) => (prev ? { ...prev, nodes: payload } : prev))
+      break
+    case 'node-tested':
+      setData((prev) =>
+        prev
+          ? { ...prev, nodeTestRevision: (prev.nodeTestRevision ?? 0) + 1 }
+          : prev,
+      )
       break
     case 'connections':
       setData((prev) => {

@@ -46,7 +46,7 @@ pub struct ConfigOptions {
 
 pub(crate) const FAILOVER_DEFAULT_GROUP: &str = "VPNCC-AUTO-DEFAULT";
 pub(crate) const FAILOVER_BACKUP_GROUP: &str = "VPNCC-AUTO-BACKUP";
-const FALLBACK_INTERVAL_SECS: u64 = 5;
+const FALLBACK_INTERVAL_SECS: u64 = 86_400;
 
 fn text(value: impl Into<String>) -> Value {
     Value::String(value.into())
@@ -76,7 +76,7 @@ fn fallback_mapping(name: &str, members: &[&str], health_url: &str) -> Mapping {
         text("interval"),
         Value::Number(FALLBACK_INTERVAL_SECS.into()),
     );
-    group.insert(text("lazy"), Value::Bool(false));
+    group.insert(text("lazy"), Value::Bool(true));
     group
 }
 

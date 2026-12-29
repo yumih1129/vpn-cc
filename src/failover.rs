@@ -5,21 +5,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::{CoreKind, MihomoCore};
+use crate::core::MihomoCore;
 use crate::error::AppResult;
 use crate::runtime_lock::acquire_runtime_file_lock;
 use crate::store::{atomic_write_json_compact, lock_store, now_iso};
 
-pub const FAILOVER_CHECK_INTERVAL_SECS: u64 = 10;
-pub const FAILOVER_MIHOMO_CHECK_INTERVAL_SECS: u64 = 5;
-pub const FAILOVER_XRAY_CHECK_INTERVAL_SECS: u64 = 20;
-
-pub fn check_interval_secs(kind: CoreKind) -> u64 {
-    match kind {
-        CoreKind::Mihomo => FAILOVER_MIHOMO_CHECK_INTERVAL_SECS,
-        CoreKind::Xray => FAILOVER_XRAY_CHECK_INTERVAL_SECS,
-        CoreKind::SingBox => FAILOVER_CHECK_INTERVAL_SECS,
-    }
+pub fn check_interval_secs(refresh_minutes: u32) -> u64 {
+    u64::from(refresh_minutes.max(1)) * 60
 }
 
 pub(crate) fn should_recover_core(core: &Arc<MihomoCore>) -> bool {
@@ -259,6 +251,18 @@ async fn probe_health(
 }
 
 pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppResult<()> {
+    run_cycle_inner(core, generation, true).await
+}
+
+pub(crate) async fn run_cycle_reuse(core: &Arc<MihomoCore>, generation: u64) -> AppResult<()> {
+    run_cycle_inner(core, generation, false).await
+}
+
+async fn run_cycle_inner(
+    core: &Arc<MihomoCore>,
+    generation: u64,
+    restart_monitor: bool,
+) -> AppResult<()> {
     if !cycle_active(core, generation) {
         return Ok(());
     }
@@ -364,7 +368,9 @@ pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppRes
                     let _ = write_state(&settings_path, &state);
                     core.add_log(&format!("切回默认节点失败：{}", error.message), "error");
                     core.notify_nodes_changed();
-                    core.start_failover_monitor();
+                    if restart_monitor {
+                        core.start_failover_monitor();
+                    }
                     return Ok(());
                 }
             } else if let Err(error) = core.select_node(&default_node, false).await {
@@ -376,7 +382,9 @@ pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppRes
                 let _ = write_state(&settings_path, &state);
                 core.add_log(&format!("节点切换后迁移连接失败：{}", error.message), "warn");
                 if !core.is_running() {
-                    core.start_failover_monitor();
+                    if restart_monitor {
+                        core.start_failover_monitor();
+                    }
                 }
             }
         } else if previous.migration_failed && default_ok && core.is_running() {
@@ -388,7 +396,9 @@ pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppRes
                 core.add_log(&format!("节点切换后迁移连接失败：{}", error.message), "warn");
                 core.notify_nodes_changed();
                 if !core.is_running() {
-                    core.start_failover_monitor();
+                    if restart_monitor {
+                        core.start_failover_monitor();
+                    }
                 }
             } else {
                 core.add_log("旧连接迁移已恢复", "info");
@@ -430,7 +440,9 @@ pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppRes
                     let _ = write_state(&settings_path, &failed);
                     core.add_log(&format!("切回默认节点失败：{}", error.message), "error");
                     core.notify_nodes_changed();
-                    core.start_failover_monitor();
+                    if restart_monitor {
+                        core.start_failover_monitor();
+                    }
                     return Ok(());
                 }
             } else if let Err(error) = core.select_node(&default_node, false).await {
@@ -447,7 +459,9 @@ pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppRes
                 let _ = write_state(&settings_path, &failed);
                 core.add_log(&format!("节点切换后迁移连接失败：{}", error.message), "warn");
                 if !core.is_running() {
-                    core.start_failover_monitor();
+                    if restart_monitor {
+                        core.start_failover_monitor();
+                    }
                 }
             }
         }
@@ -601,7 +615,9 @@ pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppRes
                         "error",
                     );
                     core.notify_nodes_changed();
-                    core.start_failover_monitor();
+                    if restart_monitor {
+                        core.start_failover_monitor();
+                    }
                     return Ok(());
                 }
             }
@@ -672,7 +688,9 @@ pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppRes
                             let _ = write_state(&settings_path, &state);
                             core.add_log(&format!("节点切换失败：{}", error.message), "error");
                             core.notify_nodes_changed();
-                            core.start_failover_monitor();
+                            if restart_monitor {
+                                core.start_failover_monitor();
+                            }
                             return Ok(());
                         }
                     }
@@ -745,6 +763,13 @@ pub(crate) async fn run_cycle(core: &Arc<MihomoCore>, generation: u64) -> AppRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failover_interval_tracks_delay_test_minutes() {
+        assert_eq!(check_interval_secs(15), 15 * 60);
+        assert_eq!(check_interval_secs(30), 30 * 60);
+        assert_eq!(check_interval_secs(60), 60 * 60);
+    }
 
     #[test]
     fn decides_expected_failover_and_recovery_roles() {

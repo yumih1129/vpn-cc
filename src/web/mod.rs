@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -574,6 +574,10 @@ fn serialize_event(event: ServiceEvent) -> (&'static str, Option<String>) {
         ServiceEvent::Config(data) => ("config", serde_json::to_string(&data).ok()),
         ServiceEvent::Cores(data) => ("cores", serde_json::to_string(&data).ok()),
         ServiceEvent::Nodes(data) => ("nodes", serde_json::to_string(&data).ok()),
+        ServiceEvent::NodeTested(name) => (
+            "node-tested",
+            serde_json::to_string(&json!({ "name": name })).ok(),
+        ),
         ServiceEvent::DelayProgress(data) => {
             ("delay-progress", serde_json::to_string(&data).ok())
         }
@@ -786,6 +790,21 @@ struct NodeTestPayload {
     all: bool,
 }
 
+#[derive(Deserialize)]
+struct NodeHistoryQuery {
+    name: String,
+    #[serde(default)]
+    range: Option<String>,
+}
+
+async fn api_node_history(
+    State(state): State<WebState>,
+    Query(query): Query<NodeHistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let range = query.range.as_deref().unwrap_or("10min");
+    api_ok(state.service.node_delay_history(&query.name, range))
+}
+
 async fn api_node_test(
     State(state): State<WebState>,
     payload: Result<Json<NodeTestPayload>, JsonRejection>,
@@ -800,6 +819,21 @@ async fn api_node_test(
             "请指定节点名称，或使用 all: true 测速全部节点",
         )))
     }
+}
+
+async fn api_node_page_presence(
+    State(state): State<WebState>,
+    payload: Result<Json<NamePayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.touch_node_page_presence(&payload.name))
+}
+
+async fn api_node_page_presence_clear(
+    State(state): State<WebState>,
+) -> Result<Json<Value>, ApiError> {
+    state.service.clear_node_page_presence();
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1172,6 +1206,12 @@ fn build_router(state: WebState) -> Router {
         .route("/nodes/select", post(api_node_select))
         .route("/nodes/backup", post(api_node_backup))
         .route("/nodes/test", post(api_node_test))
+        .route("/nodes/page-presence", post(api_node_page_presence))
+        .route(
+            "/nodes/page-presence/clear",
+            post(api_node_page_presence_clear),
+        )
+        .route("/nodes/history", get(api_node_history))
         .route("/subscription/import", post(api_subscription_import))
         .route("/subscription/add", post(api_subscription_add))
         .route("/subscription/use", post(api_subscription_use))

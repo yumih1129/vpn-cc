@@ -1,4 +1,9 @@
-import type { DashboardSnapshot, MirrorProbe, StorageInfo } from './types'
+import type {
+  DashboardSnapshot,
+  DelayHistorySnapshot,
+  MirrorProbe,
+  StorageInfo,
+} from './types'
 
 const TOKEN_KEY = 'vpn-cc-token'
 const API_BASE = '/api/v1'
@@ -80,6 +85,17 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return data as T
 }
 
+function get<T = any>(
+  path: string,
+  options: { signal?: AbortSignal } = {},
+) {
+  return request<T>(path, {
+    method: 'GET',
+    signal: options.signal,
+    cache: 'no-store',
+  })
+}
+
 function post<T = any>(
   path: string,
   body?: unknown,
@@ -135,7 +151,14 @@ export const api = {
   selectNode: (name: string) => post('/nodes/select', { name }),
   setBackupNode: (name: string) => post('/nodes/backup', { name }),
   testNode: (name: string) => post('/nodes/test', { name }),
+  nodePagePresence: (name: string) => post('/nodes/page-presence', { name }),
+  clearNodePagePresence: () => post('/nodes/page-presence/clear'),
   testAllNodes: () => post('/nodes/test', { all: true }),
+  nodeHistory: (name: string, range: string, signal?: AbortSignal) =>
+    get<{ ok: boolean; history: DelayHistorySnapshot }>(
+      `/nodes/history?name=${encodeURIComponent(name)}&range=${encodeURIComponent(range)}`,
+      { signal },
+    ),
   importSubscription: (url: string) => post('/subscription/import', { url }),
   addSubscription: (url: string) => post('/subscription/add', { url }),
   useSubscription: (target: string) => post('/subscription/use', { target }),

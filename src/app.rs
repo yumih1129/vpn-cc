@@ -9,8 +9,8 @@ use ratatui::widgets::TableState;
 use crate::config::{CaptureMode, ProxyMode, PublicNode};
 use crate::core::asset::{self, AssetStatus};
 use crate::core::{
-    ConnectionSummary, Connections, CoreEvent, CoreKind, CoreState, CoreStatus, LogEntry,
-    MihomoCore,
+    ConnectionSummary, Connections, CoreEvent, CoreKind, CoreState, CoreStatus, DelayHistorySnapshot,
+    DelayRange, LogEntry, MihomoCore,
 };
 use crate::editor;
 use crate::error::AppResult;
@@ -411,6 +411,8 @@ pub struct App {
     pub nodes: Vec<PublicNode>,
     pub failover: crate::failover::FailoverState,
     pub node_selected: usize,
+    pub node_delay_range: DelayRange,
+    pub node_delay_history: Option<DelayHistorySnapshot>,
     pub node_table: TableState,
     pub node_search: String,
     pub search_active: bool,
@@ -494,6 +496,8 @@ impl App {
             nodes: Vec::new(),
             failover: crate::failover::FailoverState::default(),
             node_selected: 0,
+            node_delay_range: DelayRange::Minutes10,
+            node_delay_history: None,
             node_table: TableState::default(),
             node_search: String::new(),
             search_active: false,
@@ -867,6 +871,10 @@ impl App {
     pub fn apply_nodes(&mut self, nodes: Vec<PublicNode>) {
         self.nodes = nodes;
         self.clamp_selection();
+    }
+
+    pub fn current_node(&self) -> Option<PublicNode> {
+        self.nodes.iter().find(|node| node.selected).cloned()
     }
 
     pub fn apply_conns(&mut self, conns: Connections) {
@@ -1263,7 +1271,7 @@ impl App {
         }
     }
 
-    fn selected_node(&self) -> Option<PublicNode> {
+    pub fn selected_node(&self) -> Option<PublicNode> {
         let filtered = self.filtered_nodes();
         let index = *filtered.get(self.node_selected)?;
         self.nodes.get(index).cloned()
@@ -1779,6 +1787,12 @@ impl App {
             }
             KeyCode::Home => self.node_selected = 0,
             KeyCode::End => self.node_selected = filtered_len.saturating_sub(1),
+            KeyCode::Left => {
+                self.node_delay_range = self.node_delay_range.previous();
+            }
+            KeyCode::Right => {
+                self.node_delay_range = self.node_delay_range.next();
+            }
             KeyCode::Enter => {
                 if let Some(node) = self.selected_node() {
                     return vec![AppCommand::SelectNode(node.name)];

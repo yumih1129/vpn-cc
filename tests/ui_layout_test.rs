@@ -622,7 +622,7 @@ fn backup_key_and_three_node_states_render() {
     let terminal = render_sized(&mut app, 140, 32);
     let text = buffer_text(&terminal);
     let compact_text = compact(&text);
-    for expected in ["默认当前", "备用", "b设为备用"] {
+    for expected in ["●默认节点", "○备用节点", "○候选节点", "b设为备用"] {
         assert!(
             compact_text.contains(expected),
             "节点视图缺少：{expected}\n{text}"
@@ -649,7 +649,7 @@ fn renders_normalized_action_hints() {
         (View::Overview, "r 刷新 s 启动/停止核心 c 清理日志"),
         (
             View::Nodes,
-            "↑↓ 选择 / 搜索 Enter 设为默认 b 设为备用 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速",
+            "↑↓ 选择 ←→ 时间范围 / 搜索 Enter 设为默认 b 设为备用 p 切换协议 o 切换排序 f 切换状态 c 清除筛选 t 测速 a 全部测速",
         ),
         (View::Connections, "r 刷新 s 启动/停止核心"),
         (

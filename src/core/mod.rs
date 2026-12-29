@@ -8,7 +8,7 @@ pub mod proc;
 pub mod process;
 pub mod traffic;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -463,6 +463,89 @@ pub struct TestResult {
     pub alive: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelayRange {
+    Minutes10,
+    Minutes30,
+    Hours1,
+    Hours3,
+}
+
+impl DelayRange {
+    pub const ALL: [Self; 4] = [
+        Self::Minutes10,
+        Self::Minutes30,
+        Self::Hours1,
+        Self::Hours3,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Minutes10 => "10min",
+            Self::Minutes30 => "30min",
+            Self::Hours1 => "1h",
+            Self::Hours3 => "3h",
+        }
+    }
+
+    pub fn seconds(self) -> i64 {
+        match self {
+            Self::Minutes10 => 10 * 60,
+            Self::Minutes30 => 30 * 60,
+            Self::Hours1 => 60 * 60,
+            Self::Hours3 => 3 * 60 * 60,
+        }
+    }
+
+    pub fn parse(raw: &str) -> AppResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "10min" => Ok(Self::Minutes10),
+            "30min" => Ok(Self::Minutes30),
+            "1h" => Ok(Self::Hours1),
+            "3h" => Ok(Self::Hours3),
+            _ => Err(AppError::bad_request("时间范围仅支持 10min / 30min / 1h / 3h")),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Minutes10 => Self::Minutes30,
+            Self::Minutes30 => Self::Hours1,
+            Self::Hours1 => Self::Hours3,
+            Self::Hours3 => Self::Minutes10,
+        }
+    }
+
+    pub fn previous(self) -> Self {
+        match self {
+            Self::Minutes10 => Self::Hours3,
+            Self::Minutes30 => Self::Minutes10,
+            Self::Hours1 => Self::Minutes30,
+            Self::Hours3 => Self::Hours1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelayHistoryPoint {
+    pub at: i64,
+    pub delay: Option<u32>,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelayHistorySnapshot {
+    pub name: String,
+    pub range: String,
+    pub current: Option<u32>,
+    pub average: Option<u32>,
+    pub p95: Option<u32>,
+    pub success_rate: Option<f64>,
+    pub points: Vec<DelayHistoryPoint>,
+}
+
 #[derive(Clone, Debug)]
 pub enum CoreEvent {
     Status(CoreStatus),
@@ -913,6 +996,70 @@ fn delay_state_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join("node-delay-state.json")
 }
 
+const DELAY_HISTORY_RETENTION_SECS: i64 = 24 * 60 * 60;
+const MAX_DELAY_HISTORY_POINTS_PER_NODE: usize = 18_000;
+const DELAY_HISTORY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const DELAY_HISTORY_CLEANUP_INTERVAL_SECS: i64 = 5 * 60;
+
+fn delay_history_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("node-delay-history.jsonl")
+}
+
+fn delay_history_state_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("node-delay-history-state.json")
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DelayHistoryMaintenance {
+    #[serde(default)]
+    last_cleanup_at: i64,
+    #[serde(default)]
+    active_node: String,
+}
+
+fn read_delay_history_maintenance(runtime_dir: &Path) -> DelayHistoryMaintenance {
+    std::fs::read_to_string(delay_history_state_path(runtime_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_delay_history_maintenance(
+    runtime_dir: &Path,
+    maintenance: &DelayHistoryMaintenance,
+) -> AppResult<()> {
+    crate::store::atomic_write_json_compact(
+        &delay_history_state_path(runtime_dir),
+        maintenance,
+    )
+}
+
+fn delay_history_fingerprint(fingerprint: &str) -> &str {
+    fingerprint.get(..16).unwrap_or(fingerprint)
+}
+
+fn acquire_delay_history_lock(runtime_dir: &Path) -> AppResult<RuntimeFileLockGuard> {
+    acquire_runtime_file_lock(
+        &runtime_dir.join("node-delay-history.lock"),
+        "等待节点延迟历史锁超时，请稍后重试",
+    )
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredDelayHistoryPoint {
+    name: String,
+    at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delay: Option<u32>,
+    alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fingerprint: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DelayRecord {
@@ -921,6 +1068,8 @@ struct DelayRecord {
     success_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe_url_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delay: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -941,6 +1090,7 @@ impl From<StoredDelayRecord> for DelayRecord {
                 tested_at,
                 success_at: None,
                 fingerprint: None,
+                probe_url_fingerprint: None,
                 delay: None,
                 alive: None,
             },
@@ -982,6 +1132,17 @@ fn proxy_fingerprint(proxy: &Proxy) -> String {
     out
 }
 
+fn probe_url_fingerprint(url: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let digest = Sha256::digest(url.as_bytes());
+    let mut out = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 fn merge_delay_record(
     entries: &mut HashMap<String, DelayRecord>,
     name: String,
@@ -995,6 +1156,9 @@ fn merge_delay_record(
             }
             if record.fingerprint.is_some() {
                 existing.fingerprint = record.fingerprint;
+            }
+            if newer_or_equal && record.probe_url_fingerprint.is_some() {
+                existing.probe_url_fingerprint = record.probe_url_fingerprint;
             }
             if record.success_at.is_some()
                 && record.success_at > existing.success_at.or(Some(i64::MIN))
@@ -1010,6 +1174,20 @@ fn merge_delay_record(
             entries.insert(name, record);
         }
     }
+}
+
+fn prune_mismatched_probe_url_entries(
+    entries: &mut HashMap<String, DelayRecord>,
+    probe_url_fingerprint: &str,
+) -> bool {
+    let before = entries.len();
+    entries.retain(|_, record| {
+        record
+            .probe_url_fingerprint
+            .as_deref()
+            .is_none_or(|existing| existing == probe_url_fingerprint)
+    });
+    entries.len() != before
 }
 
 fn record_has_result(record: &DelayRecord) -> bool {
@@ -1037,6 +1215,255 @@ fn apply_delay_record(
     } else if let Some(delay) = record.delay {
         delays.insert(name.to_string(), (Some(delay), true));
     }
+}
+
+fn append_delay_history(
+    runtime_dir: &Path,
+    current: &HashMap<String, String>,
+    active_node: &str,
+    results: &[TestResult],
+    tested_at: i64,
+    trigger: &str,
+) -> AppResult<()> {
+    let observations: Vec<(String, i64, Option<u32>, bool)> = results
+        .iter()
+        .map(|result| {
+            (
+                result.name.clone(),
+                tested_at,
+                result.delay,
+                result.alive,
+            )
+        })
+        .collect();
+    append_delay_history_observations(
+        runtime_dir,
+        current,
+        active_node,
+        &observations,
+        trigger,
+    )
+}
+
+fn append_delay_history_observations(
+    runtime_dir: &Path,
+    current: &HashMap<String, String>,
+    active_node: &str,
+    observations: &[(String, i64, Option<u32>, bool)],
+    trigger: &str,
+) -> AppResult<()> {
+    let mut payload = String::new();
+    let mut newest_at = i64::MIN;
+    for (name, at, delay, alive) in observations {
+        if name != active_node {
+            continue;
+        }
+        let Some(fingerprint) = current.get(name) else {
+            continue;
+        };
+        newest_at = newest_at.max(*at);
+        let point = StoredDelayHistoryPoint {
+            name: name.clone(),
+            at: *at,
+            delay: *delay,
+            alive: *alive,
+            trigger: Some(trigger.to_string()),
+            fingerprint: Some(delay_history_fingerprint(fingerprint).to_string()),
+        };
+        let line = serde_json::to_string(&point).map_err(|error| {
+            AppError::internal(format!("节点延迟历史序列化失败：{error}"))
+        })?;
+        payload.push_str(&line);
+        payload.push('\n');
+    }
+    if payload.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(runtime_dir)?;
+    let _guard = acquire_delay_history_lock(runtime_dir)?;
+    let path = delay_history_path(runtime_dir);
+    let mut maintenance = read_delay_history_maintenance(runtime_dir);
+    let file_size = std::fs::metadata(&path)
+        .map(|meta| meta.len() as usize)
+        .unwrap_or(0);
+    let should_compact = file_size > DELAY_HISTORY_MAX_BYTES
+        || maintenance.last_cleanup_at == 0
+        || maintenance.active_node != active_node
+        || newest_at.saturating_sub(maintenance.last_cleanup_at)
+            >= DELAY_HISTORY_CLEANUP_INTERVAL_SECS;
+    if should_compact {
+        compact_delay_history_locked(
+            &path,
+            current,
+            newest_at.saturating_sub(DELAY_HISTORY_RETENTION_SECS),
+            active_node,
+        )?;
+        maintenance.last_cleanup_at = newest_at;
+        maintenance.active_node = active_node.to_string();
+        write_delay_history_maintenance(runtime_dir, &maintenance)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    use std::io::Write as _;
+    file.write_all(payload.as_bytes())?;
+    file.flush()?;
+    Ok(())
+}
+
+fn compact_delay_history_locked(
+    path: &Path,
+    current: &HashMap<String, String>,
+    cutoff: i64,
+    active_node: &str,
+) -> AppResult<()> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut points: BTreeMap<i64, StoredDelayHistoryPoint> = BTreeMap::new();
+    for line in text.lines() {
+        let Ok(point) = serde_json::from_str::<StoredDelayHistoryPoint>(line) else {
+            continue;
+        };
+        if point.name != active_node {
+            continue;
+        }
+        let Some(fingerprint) = current.get(&point.name) else {
+            continue;
+        };
+        if point.fingerprint.as_deref() != Some(delay_history_fingerprint(fingerprint))
+            || point.at < cutoff
+        {
+            continue;
+        }
+        points.insert(point.at, point);
+    }
+    while points.len() > MAX_DELAY_HISTORY_POINTS_PER_NODE {
+        let Some(oldest) = points.keys().next().copied() else {
+            break;
+        };
+        points.remove(&oldest);
+    }
+    let mut lines: VecDeque<String> = points
+        .values()
+        .filter_map(|point| serde_json::to_string(point).ok())
+        .collect();
+    let mut total_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
+    while total_bytes > DELAY_HISTORY_MAX_BYTES && lines.len() > 1 {
+        if let Some(line) = lines.pop_front() {
+            total_bytes = total_bytes.saturating_sub(line.len() + 1);
+        }
+    }
+    let mut output = String::with_capacity(total_bytes);
+    for line in lines {
+        output.push_str(&line);
+        output.push('\n');
+    }
+    if output.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else {
+        crate::store::atomic_write_text(path, &output, true)?;
+    }
+    Ok(())
+}
+
+fn read_delay_history_points(
+    runtime_dir: &Path,
+    name: &str,
+    fingerprint: &str,
+    range: DelayRange,
+) -> Vec<DelayHistoryPoint> {
+    let Ok(text) = std::fs::read_to_string(delay_history_path(runtime_dir)) else {
+        return Vec::new();
+    };
+    let cutoff = chrono::Local::now()
+        .timestamp()
+        .saturating_sub(range.seconds());
+    let mut by_at: BTreeMap<i64, DelayHistoryPoint> = BTreeMap::new();
+    for line in text.lines() {
+        let Ok(point) = serde_json::from_str::<StoredDelayHistoryPoint>(line) else {
+            continue;
+        };
+        if point.name != name
+            || point.fingerprint.as_deref() != Some(delay_history_fingerprint(fingerprint))
+            || point.at < cutoff
+        {
+            continue;
+        }
+        by_at.insert(
+            point.at,
+            DelayHistoryPoint {
+                at: point.at,
+                delay: point.delay.filter(|delay| *delay > 0),
+                alive: point.alive,
+            },
+        );
+    }
+    let mut points: Vec<DelayHistoryPoint> = by_at.into_values().collect();
+    if points.len() > MAX_DELAY_HISTORY_POINTS_PER_NODE {
+        let keep_from = points.len() - MAX_DELAY_HISTORY_POINTS_PER_NODE;
+        points = points.split_off(keep_from);
+    }
+    points
+}
+
+fn cached_delay_health(
+    persisted: &HashMap<String, DelayRecord>,
+    current: &HashMap<String, String>,
+    name: &str,
+    now: i64,
+    period_secs: i64,
+    probe_url_fingerprint: &str,
+) -> Option<bool> {
+    let record = persisted.get(name)?;
+    let fingerprint = current.get(name)?;
+    if record
+        .fingerprint
+        .as_deref()
+        .is_some_and(|existing| existing != fingerprint)
+    {
+        return None;
+    }
+    if record.probe_url_fingerprint.as_deref() != Some(probe_url_fingerprint) {
+        return None;
+    }
+    if record.tested_at > now.saturating_add(5)
+        || now.saturating_sub(record.tested_at) > period_secs.saturating_add(30)
+    {
+        return None;
+    }
+    let alive = record.alive?;
+    Some(alive && record.delay.is_some_and(|delay| delay > 0))
+}
+
+fn summarize_delay_history(
+    points: &[DelayHistoryPoint],
+) -> (Option<u32>, Option<u32>, Option<u32>, Option<f64>) {
+    if points.is_empty() {
+        return (None, None, None, None);
+    }
+    let current = points
+        .last()
+        .and_then(|point| if point.alive { point.delay } else { None });
+    let success_count = points.iter().filter(|point| point.alive).count();
+    let success_rate = Some(
+        (success_count as f64 / points.len() as f64 * 1000.0).round() / 10.0,
+    );
+    let mut delays: Vec<u32> = points
+        .iter()
+        .filter(|point| point.alive)
+        .filter_map(|point| point.delay)
+        .collect();
+    if delays.is_empty() {
+        return (current, None, None, success_rate);
+    }
+    let sum: u64 = delays.iter().map(|delay| *delay as u64).sum();
+    let average = Some((sum as f64 / delays.len() as f64).round() as u32);
+    delays.sort_unstable();
+    let index = ((95 * delays.len() + 99) / 100)
+        .saturating_sub(1)
+        .min(delays.len() - 1);
+    let p95 = Some(delays[index]);
+    (current, average, p95, success_rate)
 }
 
 struct DelayTestRound {
@@ -1098,7 +1525,12 @@ impl DelayTestRound {
             return;
         }
         if !self.pending.is_empty() {
-            core.persist_delay_results_at(&self.pending, self.started_ts);
+            let trigger = self
+                .progress
+                .trigger
+                .clone()
+                .unwrap_or_else(|| "schedule".to_string());
+            core.persist_delay_results_at(&self.pending, self.started_ts, &trigger);
             self.pending.clear();
         }
         self.last_flush = Instant::now();
@@ -4956,7 +5388,6 @@ impl MihomoCore {
             .transpose()
             .ok()
             .flatten();
-        let mut delays: Vec<(String, (Option<u32>, bool))> = Vec::new();
         if running && self.core_kind() != CoreKind::Xray {
             if let Ok(controller) = self.controller() {
                 if let Ok(data) = controller.get("/proxies", Duration::from_secs(6)).await {
@@ -4972,35 +5403,6 @@ impl MihomoCore {
                         .unwrap_or_default();
                     if !selected_now.is_empty() {
                         current_node = selected_now;
-                    }
-                    for node in proxies.iter() {
-                        let Some(runtime) = tags.as_ref().and_then(|tags| tags.tag(&node.name))
-                        else {
-                            continue;
-                        };
-                        if let Some(current) =
-                            data.get("proxies").and_then(|groups| groups.get(runtime))
-                        {
-                            if let Some(latest) = current
-                                .get("history")
-                                .and_then(|history| history.as_array())
-                                .and_then(|history| history.last())
-                            {
-                                let delay = latest
-                                    .get("delay")
-                                    .and_then(|value| value.as_u64())
-                                    .unwrap_or(0)
-                                    as u32;
-                                delays.push((
-                                    node.name.clone(),
-                                    ((delay > 0).then_some(delay), delay > 0),
-                                ));
-                            }
-                        }
-                    }
-                    let mut inner = self.lock();
-                    for (name, record) in delays {
-                        inner.delays.insert(name, record);
                     }
                 }
             }
@@ -5759,13 +6161,41 @@ impl MihomoCore {
         if names.is_empty() || !self.is_running() {
             return Ok(result);
         }
-        let kind = self.core_kind();
+        let period_secs = {
+            let guard = lock_store(&self.store);
+            i64::from(guard.settings().refresh_minutes.max(1)) * 60
+        };
+        let now = chrono::Local::now().timestamp();
+        let current = self.current_proxy_fingerprints();
+        let persisted = read_delay_state(&self.runtime_dir);
         let health_check_url = self.health_check_url();
+        let probe_url_fingerprint = probe_url_fingerprint(&health_check_url);
+        let mut pending: Vec<String> = Vec::new();
+        for name in names {
+            let cached = cached_delay_health(
+                &persisted,
+                &current,
+                name,
+                now,
+                period_secs,
+                &probe_url_fingerprint,
+            );
+            match cached {
+                Some(alive) => {
+                    result.insert(name.clone(), alive);
+                }
+                None => pending.push(name.clone()),
+            }
+        }
+        if pending.is_empty() {
+            return Ok(result);
+        }
+        let kind = self.core_kind();
         if kind == CoreKind::Xray {
             let proxies: Vec<Proxy> = {
                 let store = lock_store(&self.store);
                 let all = &store.settings().proxies;
-                names
+                pending
                     .iter()
                     .filter_map(|name| {
                         all.iter()
@@ -5794,7 +6224,7 @@ impl MihomoCore {
         let encoded_url: String =
             url::form_urlencoded::byte_serialize(health_check_url.as_bytes()).collect();
         let mut tasks = Vec::new();
-        for name in names {
+        for name in &pending {
             let Some(runtime) = tags.tag(name) else {
                 continue;
             };
@@ -5841,35 +6271,116 @@ impl MihomoCore {
     }
 
     pub async fn test_node(self: &Arc<Self>, name: &str) -> AppResult<TestResult> {
+        self.test_node_triggered(name, "manual").await
+    }
+
+    pub async fn test_node_triggered(
+        self: &Arc<Self>,
+        name: &str,
+        trigger: &str,
+    ) -> AppResult<TestResult> {
         self.ensure_running().await?;
-        let _guard = self.acquire_delay_test_lock().await?;
-        match self.test_node_ready(name).await {
-            Ok(result) => {
-                self.persist_delay_results(std::slice::from_ref(&result));
-                Ok(result)
+        let (outcome, evaluate_failover) = {
+            let _guard = self.acquire_delay_test_lock().await?;
+            let kind = self.core_kind();
+            match self.test_node_ready(name, trigger).await {
+                Ok(result) => {
+                    if kind != CoreKind::Xray {
+                        self.persist_delay_results(std::slice::from_ref(&result), trigger);
+                    }
+                    let outcome = if result.alive {
+                        Ok(result)
+                    } else {
+                        Err(AppError::bad_gateway("节点连接超时"))
+                    };
+                    (outcome, true)
+                }
+                Err(error) => {
+                    if kind != CoreKind::Xray {
+                        let failure = TestResult {
+                            name: name.to_string(),
+                            delay: None,
+                            alive: false,
+                        };
+                        self.persist_delay_results(std::slice::from_ref(&failure), trigger);
+                        (Err(error), true)
+                    } else {
+                        (Err(error), false)
+                    }
+                }
             }
-            Err(error) => {
-                let failure = TestResult {
-                    name: name.to_string(),
-                    delay: None,
-                    alive: false,
-                };
-                self.persist_delay_results(std::slice::from_ref(&failure));
-                Err(error)
-            }
+        };
+        if evaluate_failover {
+            self.maybe_update_failover_after_node_test(name).await;
+        }
+        outcome
+    }
+
+    async fn maybe_update_failover_after_node_test(self: &Arc<Self>, tested_node: &str) {
+        let (default_node, backup_node, period_secs) = {
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            (
+                settings.selected_node.trim().to_string(),
+                settings.backup_node.trim().to_string(),
+                i64::from(settings.refresh_minutes.max(1)) * 60,
+            )
+        };
+        if default_node.is_empty() || backup_node.is_empty() || default_node == backup_node {
+            return;
+        }
+        if tested_node != default_node && tested_node != backup_node {
+            return;
+        }
+        let now = chrono::Local::now().timestamp();
+        let current = self.current_proxy_fingerprints();
+        let persisted = read_delay_state(&self.runtime_dir);
+        let probe_url_fingerprint = probe_url_fingerprint(&self.health_check_url());
+        if cached_delay_health(
+            &persisted,
+            &current,
+            &default_node,
+            now,
+            period_secs,
+            &probe_url_fingerprint,
+        )
+        .is_none()
+            || cached_delay_health(
+                &persisted,
+                &current,
+                &backup_node,
+                now,
+                period_secs,
+                &probe_url_fingerprint,
+            )
+            .is_none()
+        {
+            return;
+        }
+        let generation = self.failover_generation();
+        if let Err(error) = crate::failover::run_cycle_reuse(self, generation).await {
+            self.add_log(
+                &format!("测速后更新节点故障切换状态失败：{}", error.message),
+                "warn",
+            );
         }
     }
 
-    async fn test_node_ready(self: &Arc<Self>, name: &str) -> AppResult<TestResult> {
+    async fn test_node_ready(
+        self: &Arc<Self>,
+        name: &str,
+        trigger: &str,
+    ) -> AppResult<TestResult> {
         self.ensure_node(name)?;
         if self.core_kind() == CoreKind::Xray {
             let results = self
-                .probe_xray_nodes(&[name.to_string()], "manual")
+                .probe_xray_nodes(&[name.to_string()], trigger)
                 .await?;
-            return match results.into_iter().next() {
-                Some(result) if result.alive => Ok(result),
-                _ => Err(AppError::bad_gateway("节点连接超时")),
-            };
+            return Ok(results.into_iter().next().unwrap_or(TestResult {
+                name: name.to_string(),
+                delay: None,
+                alive: false,
+            }));
         }
         let tags = self.runtime_node_tags()?;
         let runtime_name = tags
@@ -5970,10 +6481,13 @@ impl MihomoCore {
         }
         let mut round = DelayTestRound::start(self, trigger, names.len());
         let mut results: Vec<TestResult> = Vec::with_capacity(names.len());
-        let stream = futures_util::stream::iter(names.into_iter().map(|name| {
-            let core = self.clone();
+        let core = self.clone();
+        let trigger = trigger.to_string();
+        let stream = futures_util::stream::iter(names.into_iter().map(move |name| {
+            let core = core.clone();
+            let trigger = trigger.clone();
             async move {
-                match core.test_node_ready(&name).await {
+                match core.test_node_ready(&name, &trigger).await {
                     Ok(result) => result,
                     Err(_) => TestResult {
                         name,
@@ -6081,13 +6595,30 @@ impl MihomoCore {
             .collect()
     }
 
+    fn current_active_node_name(&self) -> String {
+        let store = lock_store(&self.store);
+        let settings = store.settings();
+        let default_node = settings.selected_node.trim().to_string();
+        let backup_node = settings.backup_node.trim().to_string();
+        let state = crate::failover::read_state(store.file_path());
+        state
+            .active_node
+            .filter(|name| name == &default_node || name == &backup_node)
+            .unwrap_or(default_node)
+    }
+
     fn load_delay_tested_at(&self) -> HashMap<String, i64> {
         let current = self.current_proxy_fingerprints();
+        let probe_url_fingerprint = probe_url_fingerprint(&self.health_check_url());
         let _guard = match acquire_delay_state_lock(&self.runtime_dir) {
             Ok(guard) => guard,
             Err(_) => {
                 let mut inner = self.lock();
                 prune_delay_entries(&mut inner.delay_tested_at, &current);
+                prune_mismatched_probe_url_entries(
+                    &mut inner.delay_tested_at,
+                    &probe_url_fingerprint,
+                );
                 return inner
                     .delay_tested_at
                     .iter()
@@ -6098,7 +6629,9 @@ impl MihomoCore {
             }
         };
         let mut persisted = read_delay_state(&self.runtime_dir);
-        if prune_delay_entries(&mut persisted, &current) {
+        let mut changed = prune_delay_entries(&mut persisted, &current);
+        changed |= prune_mismatched_probe_url_entries(&mut persisted, &probe_url_fingerprint);
+        if changed {
             let path = delay_state_path(&self.runtime_dir);
             if persisted.is_empty() {
                 let _ = std::fs::remove_file(path);
@@ -6108,6 +6641,7 @@ impl MihomoCore {
         }
         let mut inner = self.lock();
         prune_delay_entries(&mut inner.delay_tested_at, &current);
+        prune_mismatched_probe_url_entries(&mut inner.delay_tested_at, &probe_url_fingerprint);
         for (name, record) in persisted {
             let apply = inner
                 .delay_tested_at
@@ -6127,13 +6661,22 @@ impl MihomoCore {
 
     fn hydrate_delays_from_persisted(&self) {
         let current = self.current_proxy_fingerprints();
+        let probe_url_fingerprint = probe_url_fingerprint(&self.health_check_url());
         let persisted = read_delay_state(&self.runtime_dir);
+        let mut inner = self.lock();
+        prune_delay_entries(&mut inner.delay_tested_at, &current);
+        prune_mismatched_probe_url_entries(&mut inner.delay_tested_at, &probe_url_fingerprint);
         if persisted.is_empty() {
             return;
         }
-        let mut inner = self.lock();
-        prune_delay_entries(&mut inner.delay_tested_at, &current);
         for (name, mut record) in persisted {
+            if record
+                .probe_url_fingerprint
+                .as_deref()
+                .is_some_and(|existing| existing != probe_url_fingerprint)
+            {
+                continue;
+            }
             let Some(fingerprint) = current.get(&name) else {
                 continue;
             };
@@ -6156,11 +6699,75 @@ impl MihomoCore {
         }
     }
 
-    fn persist_delay_results(&self, results: &[TestResult]) {
-        self.persist_delay_results_at(results, chrono::Local::now().timestamp());
+    pub fn delay_history(
+        &self,
+        name: &str,
+        range: DelayRange,
+    ) -> AppResult<DelayHistorySnapshot> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::bad_request("节点名称不能为空"));
+        }
+        let current = self.current_proxy_fingerprints();
+        let Some(fingerprint) = current.get(name) else {
+            return Err(AppError::not_found("节点不存在或已被订阅更新移除"));
+        };
+        let active_node = self.current_active_node_name();
+        let mut points = if active_node == name {
+            read_delay_history_points(&self.runtime_dir, name, fingerprint, range)
+        } else {
+            Vec::new()
+        };
+        if self.is_running() && active_node == name {
+            let live = self.lock().delays.get(name).copied();
+            if let Some((delay, alive)) = live {
+                let live_delay = if alive {
+                    delay.filter(|delay| *delay > 0)
+                } else {
+                    None
+                };
+                let same_as_last = points.last().is_some_and(|point| {
+                    point.alive == alive && point.delay == live_delay
+                });
+                if !same_as_last {
+                    points.push(DelayHistoryPoint {
+                        at: chrono::Local::now().timestamp(),
+                        delay: live_delay,
+                        alive,
+                    });
+                    if points.len() > MAX_DELAY_HISTORY_POINTS_PER_NODE {
+                        let keep_from = points.len() - MAX_DELAY_HISTORY_POINTS_PER_NODE;
+                        points = points.split_off(keep_from);
+                    }
+                }
+            }
+        }
+        let (current, average, p95, success_rate) = summarize_delay_history(&points);
+        Ok(DelayHistorySnapshot {
+            name: name.to_string(),
+            range: range.code().to_string(),
+            current,
+            average,
+            p95,
+            success_rate,
+            points,
+        })
     }
 
-    fn persist_delay_results_at(&self, results: &[TestResult], tested_at: i64) {
+    fn persist_delay_results(&self, results: &[TestResult], trigger: &str) {
+        self.persist_delay_results_at(
+            results,
+            chrono::Local::now().timestamp(),
+            trigger,
+        );
+    }
+
+    fn persist_delay_results_at(
+        &self,
+        results: &[TestResult],
+        tested_at: i64,
+        trigger: &str,
+    ) {
         let current = self.current_proxy_fingerprints();
         let updates: HashMap<String, (Option<u32>, bool)> = results
             .iter()
@@ -6170,10 +6777,12 @@ impl MihomoCore {
         if updates.is_empty() {
             return;
         }
+        let probe_url_fingerprint = probe_url_fingerprint(&self.health_check_url());
         let result = (|| -> AppResult<()> {
             let _guard = acquire_delay_state_lock(&self.runtime_dir)?;
             let mut persisted = read_delay_state(&self.runtime_dir);
             prune_delay_entries(&mut persisted, &current);
+            prune_mismatched_probe_url_entries(&mut persisted, &probe_url_fingerprint);
             {
                 let inner = self.lock();
                 for (name, record) in &inner.delay_tested_at {
@@ -6184,6 +6793,13 @@ impl MihomoCore {
                         .fingerprint
                         .as_deref()
                         .is_some_and(|existing| existing != fingerprint)
+                    {
+                        continue;
+                    }
+                    if record
+                        .probe_url_fingerprint
+                        .as_deref()
+                        .is_some_and(|existing| existing != probe_url_fingerprint)
                     {
                         continue;
                     }
@@ -6224,14 +6840,40 @@ impl MihomoCore {
                         tested_at,
                         success_at,
                         fingerprint: Some(fingerprint.clone()),
+                        probe_url_fingerprint: Some(probe_url_fingerprint.clone()),
                         delay: *delay,
                         alive: Some(*alive),
                     },
                 );
             }
             crate::store::atomic_write_json_compact(&delay_state_path(&self.runtime_dir), &persisted)?;
+            let active_node = self.current_active_node_name();
+            let history_results: Vec<TestResult> = results
+                .iter()
+                .filter(|result| result.name == active_node)
+                .cloned()
+                .collect();
+            if !history_results.is_empty() {
+                if let Err(error) = append_delay_history(
+                    &self.runtime_dir,
+                    &current,
+                    &active_node,
+                    &history_results,
+                    tested_at,
+                    trigger,
+                ) {
+                    self.add_log(
+                        &format!("保存节点延迟历史失败：{}", error.message),
+                        "warn",
+                    );
+                }
+            }
             let mut inner = self.lock();
             prune_delay_entries(&mut inner.delay_tested_at, &current);
+            prune_mismatched_probe_url_entries(
+                &mut inner.delay_tested_at,
+                &probe_url_fingerprint,
+            );
             for (name, record) in &persisted {
                 let apply = inner
                     .delay_tested_at
@@ -6283,6 +6925,10 @@ impl MihomoCore {
         }
         if let Ok(_guard) = acquire_delay_state_lock(&self.runtime_dir) {
             let _ = std::fs::remove_file(delay_state_path(&self.runtime_dir));
+        }
+        if let Ok(_guard) = acquire_delay_history_lock(&self.runtime_dir) {
+            let _ = std::fs::remove_file(delay_history_path(&self.runtime_dir));
+            let _ = std::fs::remove_file(delay_history_state_path(&self.runtime_dir));
         }
         let _ = crate::delay_progress::remove(&self.runtime_dir);
     }
@@ -6348,17 +6994,8 @@ impl MihomoCore {
                 .await;
             if let Err(error) = probe_result {
                 self.add_log(&format!("xray 端到端测速不可用：{}", error.message), "warn");
-                for proxy in &pending[index - batch.len()..] {
-                    self.lock().delays.insert(proxy.name.clone(), (None, false));
-                    let result = TestResult {
-                        name: proxy.name.clone(),
-                        delay: None,
-                        alive: false,
-                    };
-                    results.push(result.clone());
-                    round.record(self, result);
-                }
-                break;
+                round.finish(self);
+                return Err(error);
             }
         }
         round.finish(self);
@@ -6876,8 +7513,12 @@ impl MihomoCore {
                 if *cancel_rx.borrow() {
                     break;
                 }
-                let kind = core.core_kind();
-                let base_interval = crate::failover::check_interval_secs(kind);
+                let refresh_minutes = {
+                    let store = core.store();
+                    let guard = lock_store(&store);
+                    guard.settings().refresh_minutes.max(1)
+                };
+                let base_interval = crate::failover::check_interval_secs(refresh_minutes);
                 let sleep_secs = if core.is_running()
                     && !core.is_transitioning()
                     && !core.status().busy
@@ -6914,13 +7555,37 @@ impl MihomoCore {
                     consecutive_errors = 0;
                     base_interval
                 };
-                tokio::select! {
-                    changed = cancel_rx.changed() => {
-                        if changed.is_err() || *cancel_rx.borrow() {
-                            break;
+                let track_config = sleep_secs >= 60;
+                let mut remaining = sleep_secs;
+                let mut tracked_minutes = refresh_minutes;
+                let mut cancelled = false;
+                while remaining > 0 {
+                    let step = remaining.min(1);
+                    tokio::select! {
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(step)) => {
+                            remaining = remaining.saturating_sub(step);
+                            if track_config {
+                                let latest_minutes = {
+                                    let store = core.store();
+                                    let guard = lock_store(&store);
+                                    guard.settings().refresh_minutes.max(1)
+                                };
+                                if latest_minutes != tracked_minutes {
+                                    tracked_minutes = latest_minutes;
+                                    remaining = crate::failover::check_interval_secs(latest_minutes);
+                                }
+                            }
                         }
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                }
+                if cancelled {
+                    break;
                 }
             }
         });
@@ -7535,6 +8200,7 @@ mod tests {
                     tested_at: 1,
                     success_at: None,
                     fingerprint: Some("old".to_string()),
+                    probe_url_fingerprint: None,
                     delay: None,
                     alive: None,
                 },
@@ -7545,6 +8211,7 @@ mod tests {
                     tested_at: 2,
                     success_at: None,
                     fingerprint: Some("fp-b".to_string()),
+                    probe_url_fingerprint: None,
                     delay: None,
                     alive: None,
                 },
@@ -7555,6 +8222,7 @@ mod tests {
                     tested_at: 3,
                     success_at: None,
                     fingerprint: None,
+                    probe_url_fingerprint: None,
                     delay: None,
                     alive: None,
                 },
@@ -7575,6 +8243,46 @@ mod tests {
     }
 
     #[test]
+    fn delay_state_cache_requires_matching_probe_url() {
+        let current = HashMap::from([("A".to_string(), "fp-a".to_string())]);
+        let persisted = HashMap::from([(
+            "A".to_string(),
+            DelayRecord {
+                tested_at: 100,
+                success_at: Some(100),
+                fingerprint: Some("fp-a".to_string()),
+                probe_url_fingerprint: Some(probe_url_fingerprint(
+                    "http://www.gstatic.com/generate_204",
+                )),
+                delay: Some(120),
+                alive: Some(true),
+            },
+        )]);
+        assert_eq!(
+            cached_delay_health(
+                &persisted,
+                &current,
+                "A",
+                130,
+                600,
+                &probe_url_fingerprint("http://www.gstatic.com/generate_204"),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            cached_delay_health(
+                &persisted,
+                &current,
+                "A",
+                130,
+                600,
+                &probe_url_fingerprint("https://example.com/health"),
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn delay_state_accepts_legacy_and_fingerprinted_records() {
         let parsed =
             parse_delay_state(r#"{"A":123,"B":{"testedAt":456,"fingerprint":"fp"}}"#);
@@ -7589,6 +8297,75 @@ mod tests {
                 .and_then(|record| record.fingerprint.as_deref()),
             Some("fp")
         );
+    }
+
+    #[test]
+    fn delay_history_stats_and_ranges_are_consistent() {
+        let points = vec![
+            DelayHistoryPoint {
+                at: 1,
+                delay: Some(100),
+                alive: true,
+            },
+            DelayHistoryPoint {
+                at: 2,
+                delay: None,
+                alive: false,
+            },
+            DelayHistoryPoint {
+                at: 3,
+                delay: Some(200),
+                alive: true,
+            },
+        ];
+        let (current, average, p95, success_rate) = summarize_delay_history(&points);
+        assert_eq!(current, Some(200));
+        assert_eq!(average, Some(150));
+        assert_eq!(p95, Some(200));
+        assert_eq!(success_rate, Some(66.7));
+        assert_eq!(
+            DelayRange::parse("10min").expect("10min"),
+            DelayRange::Minutes10
+        );
+        assert_eq!(
+            DelayRange::parse("30min").expect("30min"),
+            DelayRange::Minutes30
+        );
+        assert_eq!(DelayRange::parse("1h").expect("1h"), DelayRange::Hours1);
+        assert_eq!(DelayRange::parse("3h").expect("3h"), DelayRange::Hours3);
+        assert!(DelayRange::parse("6h").is_err());
+        assert!(DelayRange::parse("12h").is_err());
+        assert!(DelayRange::parse("24h").is_err());
+        assert!(DelayRange::parse("2h").is_err());
+        assert_eq!(DelayRange::Hours3.next(), DelayRange::Minutes10);
+        assert_eq!(DelayRange::Minutes10.previous(), DelayRange::Hours3);
+    }
+
+    #[test]
+    fn delay_history_appends_and_reads_by_fingerprint() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-delay-history-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let now = chrono::Local::now().timestamp();
+        let current = HashMap::from([("A".to_string(), "fp-a".to_string())]);
+        let results = vec![TestResult {
+            name: "A".to_string(),
+            delay: Some(120),
+            alive: true,
+        }];
+        append_delay_history(&dir, &current, "A", &results, now - 60, "schedule")
+            .expect("追加历史");
+        append_delay_history(&dir, &current, "A", &results, now - 30, "manual")
+            .expect("追加历史");
+        let points = read_delay_history_points(&dir, "A", "fp-a", DelayRange::Hours3);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points.last().and_then(|point| point.delay), Some(120));
+        assert!(read_delay_history_points(&dir, "A", "fp-other", DelayRange::Hours3)
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

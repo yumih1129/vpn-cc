@@ -21,7 +21,8 @@ use crate::app::{
 };
 use crate::config::PublicNode;
 use crate::core::{
-    geo, ConnectionSummary, Connections, CoreEvent, CoreState, LogEntry, MihomoCore,
+    geo, ConnectionSummary, Connections, CoreEvent, CoreState, DelayHistorySnapshot, DelayRange,
+    LogEntry, MihomoCore,
 };
 use crate::error::{AppError, AppResult};
 use crate::paths;
@@ -39,6 +40,11 @@ enum UiEvent {
     Conns(Connections),
     ConnsSummary(ConnectionSummary),
     Nodes(Vec<PublicNode>),
+    DelayHistory {
+        name: String,
+        range: DelayRange,
+        snapshot: Option<DelayHistorySnapshot>,
+    },
     Lan(crate::lan::LanSnapshot),
     Background(u64, BackgroundResult),
     Install(u64, InstallProgress),
@@ -482,6 +488,27 @@ fn spawn_node_test(
     true
 }
 
+fn spawn_current_node_test(
+    core: &Arc<MihomoCore>,
+    sender: &mpsc::Sender<UiEvent>,
+    busy: &Arc<AtomicBool>,
+    name: String,
+) -> bool {
+    if busy.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let core = core.clone();
+    let sender = sender.clone();
+    let busy = busy.clone();
+    tokio::spawn(async move {
+        let _ = core.test_node_triggered(&name, "page").await;
+        let nodes = core.list_nodes().await;
+        busy.store(false, Ordering::SeqCst);
+        let _ = sender.send(UiEvent::Nodes(nodes)).await;
+    });
+    true
+}
+
 fn spawn_command(
     future: BackgroundFuture,
     generation: u64,
@@ -568,6 +595,38 @@ fn spawn_nodes_refresh(
         let nodes = core.list_nodes().await;
         busy.store(false, Ordering::SeqCst);
         let _ = sender.send(UiEvent::Nodes(nodes)).await;
+    });
+    true
+}
+
+fn spawn_history_refresh(
+    core: &Arc<MihomoCore>,
+    sender: &mpsc::Sender<UiEvent>,
+    busy: &Arc<AtomicBool>,
+    name: String,
+    range: DelayRange,
+) -> bool {
+    if busy.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let core = core.clone();
+    let sender = sender.clone();
+    let busy = busy.clone();
+    tokio::spawn(async move {
+        let lookup_name = name.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            core.delay_history(&lookup_name, range).ok()
+        })
+        .await
+        .unwrap_or(None);
+        busy.store(false, Ordering::SeqCst);
+        let _ = sender
+            .send(UiEvent::DelayHistory {
+                name,
+                range,
+                snapshot,
+            })
+            .await;
     });
     true
 }
@@ -689,6 +748,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     let conns_busy = Arc::new(AtomicBool::new(false));
     let conns_summary_busy = Arc::new(AtomicBool::new(false));
     let nodes_busy = Arc::new(AtomicBool::new(false));
+    let history_busy = Arc::new(AtomicBool::new(false));
     let node_test_busy = Arc::new(AtomicBool::new(false));
     let control_busy = Arc::new(AtomicBool::new(false));
     let owner = std::process::id();
@@ -719,6 +779,10 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         crate::service::scheduler::SubscriptionRefreshScheduler::new(),
     ));
     let mut nodes_refresh_pending = false;
+    let mut nodes_periodic_tick = 0u32;
+    let mut node_auto_test_ticks = 30u32;
+    let mut history_refresh_pending = false;
+    let mut last_history_key: Option<(String, DelayRange)> = None;
     let mut lan_pending = false;
     let mut external_logs_tick = 0u32;
     let mut last_delay_progress_sig = app.core.delay_test_progress_signature();
@@ -892,6 +956,31 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
             if nodes_refresh_pending && spawn_nodes_refresh(&core, &sender, &nodes_busy) {
                 nodes_refresh_pending = false;
             }
+            let current_history_key = if app.view == View::Nodes {
+                app.current_node()
+                    .map(|node| (node.name, app.node_delay_range))
+            } else {
+                None
+            };
+            if current_history_key.is_some() && current_history_key != last_history_key {
+                history_refresh_pending = true;
+            }
+            last_history_key = current_history_key.clone();
+            if history_refresh_pending {
+                if let Some((name, range)) = current_history_key {
+                    if spawn_history_refresh(
+                        &core,
+                        &sender,
+                        &history_busy,
+                        name,
+                        range,
+                    ) {
+                        history_refresh_pending = false;
+                    }
+                } else {
+                    history_refresh_pending = false;
+                }
+            }
             if !lan_pending && app.lan_due() {
                 let (port, program) = app.lan_query();
                 lan_pending = true;
@@ -926,6 +1015,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 last_view = app.view;
                 if entered_nodes {
                     nodes_refresh_pending = true;
+                    history_refresh_pending = true;
                     if node_test_at.is_none() {
                         node_test_pending = true;
                     }
@@ -1079,9 +1169,6 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 maybe = receiver.recv() => {
                     match maybe {
                         Some(UiEvent::Key(key)) => {
-                            if app.poll_store_changes() {
-                                nodes_refresh_pending = true;
-                            }
                             for command in app.handle_key(key) {
                                 match app.execute(command)? {
                                     CommandOutcome::Quit => return Ok(()),
@@ -1128,7 +1215,25 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         Some(UiEvent::Nodes(nodes)) => {
                             let affects_view = matches!(app.view, View::Overview | View::Nodes);
                             app.apply_nodes(nodes);
+                            if app.view == View::Nodes {
+                                history_refresh_pending = true;
+                            }
                             if affects_view {
+                                dirty = true;
+                            }
+                        }
+                        Some(UiEvent::DelayHistory {
+                            name,
+                            range,
+                            snapshot,
+                        }) => {
+                            let matches = app.view == View::Nodes
+                                && app.node_delay_range == range
+                                && app
+                                    .current_node()
+                                    .is_some_and(|node| node.name == name);
+                            if matches {
+                                app.node_delay_history = snapshot;
                                 dirty = true;
                             }
                         }
@@ -1313,6 +1418,32 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                             }
                         }
                     }
+                    if app.view == View::Nodes && app.status.state == CoreState::Running {
+                        nodes_periodic_tick = nodes_periodic_tick.wrapping_add(1);
+                        if nodes_periodic_tick % 3 == 0 {
+                            nodes_refresh_pending = true;
+                        }
+                        if node_auto_test_ticks > 0 {
+                            node_auto_test_ticks -= 1;
+                        }
+                        if node_auto_test_ticks == 0 {
+                            if let Some(node) = app.current_node() {
+                                if spawn_current_node_test(
+                                    &core,
+                                    &sender,
+                                    &node_test_busy,
+                                    node.name,
+                                ) {
+                                    node_auto_test_ticks = 30;
+                                }
+                            } else {
+                                node_auto_test_ticks = 30;
+                            }
+                        }
+                    } else {
+                        nodes_periodic_tick = 0;
+                        node_auto_test_ticks = 30;
+                    }
                     if core.external_running() && app.view == View::Overview {
                         external_logs_tick = external_logs_tick.wrapping_add(1);
                         if external_logs_tick % 5 == 0 {
@@ -1334,6 +1465,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                         }
                     }
                 }
+                _ = tokio::time::sleep_until(last_draw + MIN_FRAME_INTERVAL), if dirty => {}
             }
         }
     }
