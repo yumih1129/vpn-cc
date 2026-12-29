@@ -2594,6 +2594,168 @@ impl ControlService {
         }))
     }
 
+    async fn apply_refreshed_subscription(
+        self: &Arc<Self>,
+        url: &str,
+        result: crate::subscription::SubResult,
+        current_url: &str,
+        notify: bool,
+    ) -> AppResult<Value> {
+        if url == current_url {
+            let _guard = self.try_action_guard()?;
+            let previous_config = {
+                let store = lock_store(&self.store);
+                crate::store::subscription_config_fingerprint(store.settings())
+            };
+            let applied = {
+                let mut store = lock_store(&self.store);
+                store.refresh_subscription_if_current(url, &result)?
+            };
+            if !applied {
+                let message = "当前订阅已变更，已取消本次刷新".to_string();
+                drop(_guard);
+                if notify {
+                    self.emit_state();
+                    self.emit_nodes().await;
+                    self.announce("warning", &message);
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "url": url,
+                    "cancelled": true,
+                    "message": message,
+                }));
+            }
+            let config_unchanged = {
+                let store = lock_store(&self.store);
+                previous_config
+                    == crate::store::subscription_config_fingerprint(store.settings())
+            };
+            let (existing_traffic, next_refresh_at) = {
+                let store = lock_store(&self.store);
+                let existing_traffic = store
+                    .settings()
+                    .subscriptions
+                    .iter()
+                    .find(|entry| entry.url == url)
+                    .and_then(|entry| entry.traffic.clone());
+                (existing_traffic, store.subscription_next_refresh_at())
+            };
+            let restart_error = if config_unchanged {
+                None
+            } else {
+                self.core.restart().await.err()
+            };
+            let geo_missing = !geo::is_ready_for(&paths::runtime_dir(), self.core.core_kind());
+            drop(_guard);
+            if geo_missing {
+                self.spawn_geo_prepare();
+            }
+            let mut message = format!(
+                "订阅已刷新：更新 {} 个节点，跳过 {} 个",
+                result.proxies.len(),
+                result.skipped.len()
+            );
+            let traffic_note = crate::subscription::userinfo::refresh_traffic_note(
+                result.traffic.as_ref(),
+                existing_traffic.as_ref(),
+            );
+            message.push_str(&traffic_note);
+            if config_unchanged {
+                message.push_str("；配置未变化，无需重启核心");
+            }
+            if geo_missing {
+                message.push_str(
+                    "；Geo 数据不可用，已在后台开始下载；规则模式下载完成后会尝试自动重启核心",
+                );
+            }
+            let warning = restart_error.map(|error| {
+                let detail = format!("订阅已保存，但重启核心失败：{}", error.message);
+                message.push_str(&format!("；{detail}"));
+                detail
+            });
+            let restart_failed = warning.is_some();
+            if notify {
+                if !restart_failed {
+                    scheduler::record_subscription_refresh_completed(&self.store);
+                }
+                self.emit_state();
+                self.emit_nodes().await;
+                self.announce(
+                    if restart_failed {
+                        "warning"
+                    } else {
+                        "success"
+                    },
+                    &message,
+                );
+            }
+            return Ok(json!({
+                "ok": true,
+                "url": url,
+                "message": message,
+                "warning": warning,
+                "restartFailed": restart_failed,
+                "imported": result.proxies.len(),
+                "skipped": result.skipped.len(),
+                "sourceType": result.source_type,
+                "trafficUpdated": result.traffic.is_some(),
+                "traffic": result.traffic.as_ref(),
+                "trafficNote": traffic_note,
+                "nextRefreshAt": next_refresh_at.as_deref(),
+            }));
+        }
+        let _guard = self.try_action_guard()?;
+        let stamp = crate::store::now_iso();
+        let (existing_traffic, next_refresh_at) = {
+            let mut store = lock_store(&self.store);
+            let existing_traffic = store
+                .settings()
+                .subscriptions
+                .iter()
+                .find(|entry| entry.url == url)
+                .and_then(|entry| entry.traffic.clone());
+            store.set_subscription_updated_at(url, &stamp, &result)?;
+            let next_refresh_at = store.subscription_next_refresh_at();
+            (existing_traffic, next_refresh_at)
+        };
+        drop(_guard);
+        let entries = {
+            let store = lock_store(&self.store);
+            subscription_entries_dto(&store.settings().subscriptions)
+        };
+        let traffic_note = crate::subscription::userinfo::refresh_traffic_note(
+            result.traffic.as_ref(),
+            existing_traffic.as_ref(),
+        );
+        let message = format!(
+            "订阅已刷新：更新 {} 个节点，跳过 {} 个（未切换当前订阅）{}",
+            result.proxies.len(),
+            result.skipped.len(),
+            traffic_note
+        );
+        if notify {
+            scheduler::record_subscription_refresh_completed(&self.store);
+            self.emit_state();
+            self.announce("success", &message);
+        }
+        Ok(json!({
+            "ok": true,
+            "url": url,
+            "refreshed": true,
+            "switched": false,
+            "imported": result.proxies.len(),
+            "skipped": result.skipped.len(),
+            "sourceType": result.source_type,
+            "subscriptions": entries,
+            "message": message,
+            "trafficUpdated": result.traffic.is_some(),
+            "traffic": result.traffic.as_ref(),
+            "trafficNote": traffic_note,
+            "nextRefreshAt": next_refresh_at.as_deref(),
+        }))
+    }
+
     pub async fn refresh_all_subscriptions(self: &Arc<Self>) -> AppResult<Value> {
         self.reload_store_if_changed();
         let (urls, current_url) = {
@@ -2619,11 +2781,26 @@ impl ControlService {
             &paths::runtime_dir(),
             urls.len(),
         );
-        for url in urls {
-            match self
-                .refresh_subscription_target_inner(Some(&url), false)
-                .await
-            {
+        let fetched = crate::subscription::fetch_subscriptions_concurrently(
+            self.core.clone(),
+            self.store.clone(),
+            urls,
+        )
+        .await;
+        for (url, fetched_result) in fetched {
+            let outcome = match fetched_result {
+                Ok(result) => {
+                    self.apply_refreshed_subscription(
+                        &url,
+                        result,
+                        &current_url,
+                        false,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            match outcome {
                 Ok(value) => {
                     let cancelled = value
                         .get("cancelled")

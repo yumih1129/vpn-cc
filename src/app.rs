@@ -3884,14 +3884,21 @@ pub(crate) fn background_refresh_all_subscriptions(
             &crate::paths::runtime_dir(),
             urls.len(),
         );
-        for url in urls {
-            let result = apply_subscription(
+        let fetched = crate::subscription::fetch_subscriptions_concurrently(
+            core.clone(),
+            store.clone(),
+            urls,
+        )
+        .await;
+        for (url, fetch_result) in fetched {
+            let result = apply_subscription_result(
                 core.clone(),
                 store.clone(),
                 url,
                 SubscriptionAction::Refresh,
                 None,
                 action_lock.clone(),
+                fetch_result,
             )
             .await;
             if result.settings_saved {
@@ -4080,6 +4087,15 @@ impl SubscriptionAction {
     }
 }
 
+async fn fetch_subscription_result(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+    url: &str,
+) -> Result<crate::subscription::SubResult, crate::error::AppError> {
+    let policy = SubscriptionFetchPolicy::for_core(core, store);
+    fetch_subscription_with_policy(url, &policy).await
+}
+
 async fn apply_subscription(
     core: Arc<MihomoCore>,
     store: Arc<Mutex<Store>>,
@@ -4088,8 +4104,29 @@ async fn apply_subscription(
     replacing: Option<String>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> BackgroundResult {
-    let policy = SubscriptionFetchPolicy::for_core(&core, &store);
-    let result = match fetch_subscription_with_policy(&url, &policy).await {
+    let fetched = fetch_subscription_result(&core, &store, &url).await;
+    apply_subscription_result(
+        core,
+        store,
+        url,
+        action,
+        replacing,
+        action_lock,
+        fetched,
+    )
+    .await
+}
+
+async fn apply_subscription_result(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    url: String,
+    action: SubscriptionAction,
+    replacing: Option<String>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+    fetched: Result<crate::subscription::SubResult, crate::error::AppError>,
+) -> BackgroundResult {
+    let result = match fetched {
         Ok(result) => result,
         Err(error) => {
             let mut failed = background_result(ToastLevel::Error, error.message, false);

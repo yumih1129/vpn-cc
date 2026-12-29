@@ -395,32 +395,20 @@ impl DelayTestScheduler {
     }
 }
 
-pub async fn refresh_current_subscription(
+async fn apply_current_subscription_result(
     core: &Arc<MihomoCore>,
     store: &Arc<Mutex<Store>>,
+    url: &str,
+    result: crate::subscription::SubResult,
 ) -> AppResult<()> {
-    let (url, previous_config) = {
+    let (applied, previous_config) = {
         let mut guard = lock_store(store);
         if guard.needs_reload() {
             guard.reload()?;
         }
-        let url = guard.settings().subscription_url.trim().to_string();
-        if url.is_empty() {
-            return Err(AppError::conflict("尚未配置当前订阅"));
-        }
-        (
-            url,
-            crate::store::subscription_config_fingerprint(guard.settings()),
-        )
-    };
-    let policy = crate::subscription::SubscriptionFetchPolicy::for_core(core, store);
-    let result = crate::subscription::fetch_subscription_with_policy(&url, &policy).await?;
-    let applied = {
-        let mut guard = lock_store(store);
-        if guard.needs_reload() {
-            guard.reload()?;
-        }
-        guard.refresh_subscription_if_current(&url, &result)?
+        let previous_config = crate::store::subscription_config_fingerprint(guard.settings());
+        let applied = guard.refresh_subscription_if_current(url, &result)?;
+        (applied, previous_config)
     };
     if !applied {
         core.add_log("定时刷新已取消：当前订阅已变更", "info");
@@ -455,10 +443,7 @@ pub async fn refresh_current_subscription(
                 Ok(false) => {}
                 Err(error) => {
                     geo_core.add_log(
-                        &format!(
-                            "Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
-                            error.message
-                        ),
+                        &format!("Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试", error.message),
                         "warn",
                     );
                     eprintln!(
@@ -480,13 +465,11 @@ pub async fn refresh_current_subscription(
     Ok(())
 }
 
-async fn refresh_subscription_metadata(
-    core: &Arc<MihomoCore>,
+fn apply_subscription_metadata_result(
     store: &Arc<Mutex<Store>>,
     url: &str,
+    result: crate::subscription::SubResult,
 ) -> AppResult<()> {
-    let policy = crate::subscription::SubscriptionFetchPolicy::for_core(core, store);
-    let result = crate::subscription::fetch_subscription_with_policy(url, &policy).await?;
     let stamp = crate::store::now_iso();
     let mut guard = lock_store(store);
     if guard.needs_reload() {
@@ -508,7 +491,10 @@ pub async fn refresh_all_subscriptions(
     store: &Arc<Mutex<Store>>,
 ) -> AppResult<(usize, usize)> {
     let (urls, current_url) = {
-        let guard = lock_store(store);
+        let mut guard = lock_store(store);
+        if guard.needs_reload() {
+            guard.reload()?;
+        }
         let settings = guard.settings();
         (
             settings
@@ -528,11 +514,22 @@ pub async fn refresh_all_subscriptions(
         &crate::paths::runtime_dir(),
         urls.len(),
     );
-    for url in urls {
-        let result = if url == current_url {
-            refresh_current_subscription(core, store).await
-        } else {
-            refresh_subscription_metadata(core, store, &url).await
+    let fetched = crate::subscription::fetch_subscriptions_concurrently(
+        core.clone(),
+        store.clone(),
+        urls,
+    )
+    .await;
+    for (url, fetched_result) in fetched {
+        let result = match fetched_result {
+            Ok(result) => {
+                if url == current_url {
+                    apply_current_subscription_result(core, store, &url, result).await
+                } else {
+                    apply_subscription_metadata_result(store, &url, result)
+                }
+            }
+            Err(error) => Err(error),
         };
         match result {
             Ok(()) => {

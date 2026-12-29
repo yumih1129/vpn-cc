@@ -7,6 +7,7 @@ pub mod yaml;
 use std::time::Duration;
 
 use base64::Engine;
+use futures_util::StreamExt;
 
 use crate::config::{Proxy, SkippedNode};
 use crate::error::{AppError, AppResult};
@@ -28,6 +29,7 @@ const RESERVED_NAMES: [&str; 7] = [
 ];
 const FETCH_TIMEOUT_SECONDS: u64 = 15;
 const SUBSCRIPTION_USER_AGENT: &str = "clash-verge/v2.0.0";
+const SUBSCRIPTION_REFRESH_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct SubResult {
@@ -782,6 +784,35 @@ pub async fn fetch_subscription_with_policy(
         Ok(result) => Ok(result),
         Err(proxy_error) => Err(combine_fallback_error(&direct_error, &proxy_error)),
     }
+}
+
+pub async fn fetch_subscriptions_concurrently(
+    core: std::sync::Arc<crate::core::MihomoCore>,
+    store: std::sync::Arc<std::sync::Mutex<crate::store::Store>>,
+    urls: Vec<String>,
+) -> Vec<(String, AppResult<SubResult>)> {
+    let total = urls.len();
+    let stream = futures_util::stream::iter(urls.into_iter().enumerate().map(
+        move |(index, url)| {
+            let core = core.clone();
+            let store = store.clone();
+            async move {
+                let policy = SubscriptionFetchPolicy::for_core(&core, &store);
+                let result = fetch_subscription_with_policy(&url, &policy).await;
+                (index, url, result)
+            }
+        },
+    ))
+    .buffer_unordered(SUBSCRIPTION_REFRESH_CONCURRENCY);
+    tokio::pin!(stream);
+    let mut fetched: Vec<Option<(String, AppResult<SubResult>)>> =
+        (0..total).map(|_| None).collect();
+    while let Some((index, url, result)) = stream.next().await {
+        if let Some(slot) = fetched.get_mut(index) {
+            *slot = Some((url, result));
+        }
+    }
+    fetched.into_iter().flatten().collect()
 }
 
 pub async fn fetch_subscription_userinfo(
