@@ -25,6 +25,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { ConnectionsTopology } from '@/components/connections-topology'
+import { api } from '@/lib/api'
 import { TableEmptyState } from '@/components/table-empty-state'
 import {
   ConnectionsEmptyIllustration,
@@ -44,6 +45,31 @@ type ConnectionsViewProps = ViewProps & {
 
 const COMPACT_TAB_TRIGGER_CLASS =
   "h-[18px] gap-1 rounded-md px-2 py-0 text-xs leading-none [&_svg:not([class*='size-'])]:size-3"
+
+const VIEW_STORAGE_KEY = 'vpn-cc-connections-view'
+
+type ConnectionsViewMode = 'table' | 'topology'
+
+function readConnectionsView(): ConnectionsViewMode {
+  try {
+    return localStorage.getItem(VIEW_STORAGE_KEY) === 'topology' ? 'topology' : 'table'
+  } catch {
+    return 'table'
+  }
+}
+
+function writeConnectionsView(view: ConnectionsViewMode) {
+  try {
+    localStorage.setItem(VIEW_STORAGE_KEY, view)
+  } catch {
+    // 存储不可用时仅保留当前会话状态
+  }
+}
+
+function persistConnectionsView(view: ConnectionsViewMode) {
+  writeConnectionsView(view)
+  void api.setConnectionsView(view).catch(() => {})
+}
 
 function proxyNodeLabel(chain: string) {
   const key = chain.trim().toUpperCase()
@@ -118,7 +144,8 @@ export function ConnectionsView({
   const { connections, status } = data
   const rows = connections.connections
   const [activeIndex, setActiveIndex] = useState<number | null>(null)
-  const [view, setView] = useState<'table' | 'topology'>('table')
+  const [view, setView] = useState<ConnectionsViewMode>(() => readConnectionsView())
+  const viewTouchedRef = useRef(false)
   const activeRowRef = useRef<HTMLTableRowElement>(null)
   const rateState = useConnectionRates(connections)
   const history =
@@ -132,6 +159,23 @@ export function ConnectionsView({
     (status.core.running
       ? status.core.state !== 'running'
       : status.core.state !== 'stopped')
+
+  useEffect(() => {
+    let cancelled = false
+    void api
+      .getUiState()
+      .then((state) => {
+        if (cancelled || viewTouchedRef.current) return
+        const saved = state.connectionsView
+        if (saved !== 'table' && saved !== 'topology') return
+        writeConnectionsView(saved)
+        setView(saved)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     if (rows.length === 0) {
@@ -277,7 +321,12 @@ export function ConnectionsView({
 
       <Tabs
         value={view}
-        onValueChange={(value) => setView(value === 'topology' ? 'topology' : 'table')}
+        onValueChange={(value) => {
+          const next: ConnectionsViewMode = value === 'topology' ? 'topology' : 'table'
+          viewTouchedRef.current = true
+          setView(next)
+          persistConnectionsView(next)
+        }}
         className="flex min-h-0 flex-1 flex-col"
       >
         <Card className="min-h-0 flex-1 flex-col">

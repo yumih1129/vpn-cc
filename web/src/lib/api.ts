@@ -136,6 +136,10 @@ export const api = {
   snapshot: (signal?: AbortSignal) =>
     request<DashboardSnapshot>('/snapshot', { signal, cache: 'no-store' }),
   clearLogs: () => post<{ ok: boolean; message?: string }>('/logs/clear'),
+  getUiState: () =>
+    get<{ ok: boolean; connectionsView?: 'table' | 'topology' | null }>('/ui-state'),
+  setConnectionsView: (connectionsView: 'table' | 'topology') =>
+    put('/ui-state', { connectionsView }),
   startCore: () => post('/core/start'),
   stopCore: () =>
     post<{

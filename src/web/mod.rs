@@ -20,7 +20,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use rust_embed::RustEmbed;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
@@ -1208,11 +1208,75 @@ async fn api_download_restart(
     Ok(Json(json!({ "ok": true, "job": job })))
 }
 
+const UI_STATE_FILE: &str = "web-ui-state.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UiState {
+    connections_view: String,
+}
+
+fn normalize_connections_view(value: &str) -> Option<&'static str> {
+    match value {
+        "table" => Some("table"),
+        "topology" => Some("topology"),
+        _ => None,
+    }
+}
+
+fn ui_state_path() -> PathBuf {
+    paths::data_directory().join(UI_STATE_FILE)
+}
+
+fn read_ui_state() -> Option<UiState> {
+    let raw = std::fs::read_to_string(ui_state_path()).ok()?;
+    let state: UiState = serde_json::from_str(&raw).ok()?;
+    let connections_view = normalize_connections_view(&state.connections_view)?;
+    Some(UiState {
+        connections_view: connections_view.to_string(),
+    })
+}
+
+fn write_ui_state(state: &UiState) -> AppResult<()> {
+    let path = ui_state_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut raw = serde_json::to_string_pretty(state)?;
+    raw.push('\n');
+    crate::store::atomic_write_text(&path, &raw, false)
+}
+
+async fn api_ui_state() -> Result<Json<Value>, ApiError> {
+    let state = read_ui_state();
+    Ok(Json(json!({
+        "ok": true,
+        "connectionsView": state.map(|value| value.connections_view),
+    })))
+}
+
+async fn api_ui_state_set(
+    payload: Result<Json<UiState>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    let connections_view = normalize_connections_view(&payload.connections_view)
+        .ok_or_else(|| ApiError(AppError::bad_request("连接监控视图仅支持：table / topology")))?;
+    let state = UiState {
+        connections_view: connections_view.to_string(),
+    };
+    write_ui_state(&state).map_err(ApiError)?;
+    Ok(Json(json!({
+        "ok": true,
+        "connectionsView": state.connections_view,
+    })))
+}
+
 fn build_router(state: WebState) -> Router {
     let api = Router::new()
         .route("/health", get(api_health))
         .route("/snapshot", get(api_snapshot))
         .route("/logs/clear", post(api_logs_clear))
+        .route("/ui-state", get(api_ui_state).put(api_ui_state_set))
         .route("/events", get(api_events))
         .route("/core/start", post(api_core_start))
         .route("/core/stop", post(api_core_stop))
