@@ -63,9 +63,7 @@ fn parse_json_log(line: &str, stream_level: &str) -> Option<ParsedLog> {
         )
         .filter(|text| !text.is_empty())
         .unwrap_or_else(now_iso);
-    let chain = detect_chain(&message)
-        .or_else(|| detect_xray_chain(&message))
-        .or_else(|| detect_singbox_chain(&message));
+    let chain = detect_chain_from_message(&message);
     Some(ParsedLog {
         timestamp,
         level,
@@ -260,6 +258,12 @@ fn detect_singbox_chain(message: &str) -> Option<&'static str> {
     let rest = &message[index + "outbound/".len()..];
     let end = rest.find(['[', ']', ':', ' ']).unwrap_or(rest.len());
     classify_outbound(&rest[..end])
+}
+
+pub(crate) fn detect_chain_from_message(message: &str) -> Option<&'static str> {
+    detect_chain(message)
+        .or_else(|| detect_xray_chain(message))
+        .or_else(|| detect_singbox_chain(message))
 }
 
 fn sanitize(message: &str) -> String {

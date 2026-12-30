@@ -101,9 +101,9 @@ function assetStatusClass(status: AssetStatus) {
 function assetStatusTextClass(status: AssetStatus) {
   switch (status) {
     case 'ready':
-      return 'text-emerald-500'
+      return 'text-emerald-600 dark:text-emerald-400'
     case 'downloading':
-      return 'text-sky-500'
+      return 'text-sky-600 dark:text-sky-400'
     case 'invalid':
       return 'text-destructive'
     default:
@@ -780,10 +780,10 @@ export function CoreView({
 
   return (
     <div className="space-y-4">
-      <Card className="gap-0">
-        <CardHeader className="pb-2">
+      <Card>
+        <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Cpu className="h-4 w-4" /> 核心信息
+            <Cpu className="h-4 w-4 text-muted-foreground" /> 核心信息
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -822,7 +822,7 @@ export function CoreView({
                   editing.current.coreDir = true
                 }}
                 placeholder="core"
-                className="min-w-0 flex-1 font-mono text-xs"
+                className="min-w-0 flex-1 font-mono"
                 disabled={coreLocked || coreDirBusy}
               />
             </div>
@@ -830,7 +830,7 @@ export function CoreView({
               <span className="shrink-0 text-sm text-muted-foreground">核心文件：</span>
               <span
                 className={cn(
-                  'truncate font-mono text-xs',
+                  'truncate font-mono',
                   assetStatusTextClass(status.coreFileStatus),
                 )}
                 title={status.corePath}
@@ -887,7 +887,7 @@ export function CoreView({
                   setPort(event.target.value)
                   editing.current.port = true
                 }}
-                className="h-8 w-28 text-right font-mono text-xs [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                className="h-8 w-28 text-right font-mono [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                 disabled={coreLocked || portBusy}
               />
             </div>
@@ -909,10 +909,10 @@ export function CoreView({
         </Item>
       </div>
 
-      <Card className="gap-0">
-        <CardHeader className="pb-2">
+      <Card>
+        <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Monitor className="h-4 w-4" /> 系统平台
+            <Monitor className="h-4 w-4 text-muted-foreground" /> 系统平台
           </CardTitle>
         </CardHeader>
         <CardContent className="grid gap-x-8 gap-y-2 text-sm sm:grid-cols-2">
@@ -923,10 +923,10 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card className="gap-0">
-        <CardHeader className="pb-2">
+      <Card>
+        <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Network className="h-4 w-4" /> 流量接管
+            <Network className="h-4 w-4 text-muted-foreground" /> 流量接管
           </CardTitle>
         </CardHeader>
         <CardContent className="grid gap-3 sm:grid-cols-2">
@@ -986,10 +986,10 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card className="gap-0">
-        <CardHeader className="pb-2">
+      <Card>
+        <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <FolderOpen className="h-4 w-4" /> 存储位置
+            <FolderOpen className="h-4 w-4 text-muted-foreground" /> 存储位置
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-2 gap-x-8 gap-y-2 text-sm">
@@ -1005,7 +1005,7 @@ export function CoreView({
                     value.trim() !== (status.storage[item.infoKey] ?? '').trim()
                   setStorageDrafts((current) => ({ ...current, [item.key]: value }))
                 }}
-                className="min-w-0 flex-1 font-mono text-xs"
+                className="min-w-0 flex-1 font-mono"
                 disabled={coreLocked || isBusy(`storage-${item.key}`)}
               />
             </div>
@@ -1013,10 +1013,10 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card className="gap-0">
-        <CardHeader className="pb-2">
+      <Card>
+        <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Globe2 className="h-4 w-4" /> CDN 加速
+            <Globe2 className="h-4 w-4 text-muted-foreground" /> CDN 加速
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -1051,7 +1051,7 @@ export function CoreView({
                 value={mirrorInput}
                 onChange={(event) => setMirrorInput(event.target.value)}
                 placeholder="https://mirror.example.com/ 或 https://mirror.example.com/{url}"
-                className="pl-8 font-mono text-xs"
+                className="pl-8 font-mono"
               />
             </div>
             <div className="flex shrink-0 gap-2">
@@ -1099,7 +1099,7 @@ export function CoreView({
                           <span
                             className={
                               probe.ok
-                                ? 'text-emerald-500'
+                                ? 'text-emerald-600 dark:text-emerald-400'
                                 : 'text-destructive'
                             }
                           >
@@ -1142,11 +1142,11 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card className="gap-0">
-        <CardHeader className="pb-2">
+      <Card>
+        <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-2 text-base">
-              <Server className="h-4 w-4" /> 核心列表
+              <Server className="h-4 w-4 text-muted-foreground" /> 核心列表
             </CardTitle>
             <div className="flex flex-wrap items-center gap-2">
               <Button
@@ -1219,17 +1219,19 @@ export function CoreView({
                       ref={index === selectedIndex ? selectedListRowRef : undefined}
                       className={cn(index === selectedIndex && 'bg-muted/60')}
                     >
-                      <TableCell className="text-center">
-                        <input
-                          type="checkbox"
-                          className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
-                          aria-label={`选择 ${core.label}`}
-                          checked={selected}
-                          disabled={!selectable || rowInstallBusy || rowRefreshBusy || rowCancelBusy}
-                          onChange={(event) =>
-                            toggleTargetSelection(core.kind, event.target.checked)
-                          }
-                        />
+                      <TableCell className="text-center align-middle">
+                        <div className="flex items-center justify-center">
+                          <input
+                            type="checkbox"
+                            className="block size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
+                            aria-label={`选择 ${core.label}`}
+                            checked={selected}
+                            disabled={!selectable || rowInstallBusy || rowRefreshBusy || rowCancelBusy}
+                            onChange={(event) =>
+                              toggleTargetSelection(core.kind, event.target.checked)
+                            }
+                          />
+                        </div>
                       </TableCell>
                       <TableCell className="font-medium">{core.label}</TableCell>
                       <TableCell>
@@ -1303,7 +1305,10 @@ export function CoreView({
                               <Button
                                 size="icon-sm"
                                 variant="ghost"
-                                className={cn(core.active && 'text-emerald-500 disabled:opacity-100')}
+                                className={cn(
+                                  core.active &&
+                                    'text-emerald-600 disabled:opacity-100 dark:text-emerald-400',
+                                )}
                                 disabled={rowUseBusy || coreKindLocked || coreSwitchBusy || core.active}
                                 onClick={() =>
                                   void run(`use-${core.kind}`, () => api.useCore(core.kind))
@@ -1346,15 +1351,17 @@ export function CoreView({
                   ref={coreList.length === selectedIndex ? selectedListRowRef : undefined}
                   className={cn(coreList.length === selectedIndex && 'bg-muted/60')}
                 >
-                  <TableCell className="text-center">
-                    <input
-                      type="checkbox"
-                      className="size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
-                      aria-label="选择 Geo 数据"
-                      checked={!geoBusy && selectedTargets.includes('geo')}
-                      disabled={geoBusy || isBusy('install-geo')}
-                      onChange={(event) => toggleTargetSelection('geo', event.target.checked)}
-                    />
+                  <TableCell className="text-center align-middle">
+                    <div className="flex items-center justify-center">
+                      <input
+                        type="checkbox"
+                        className="block size-4 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
+                        aria-label="选择 Geo 数据"
+                        checked={!geoBusy && selectedTargets.includes('geo')}
+                        disabled={geoBusy || isBusy('install-geo')}
+                        onChange={(event) => toggleTargetSelection('geo', event.target.checked)}
+                      />
+                    </div>
                   </TableCell>
                   <TableCell className="font-medium">Geo 数据</TableCell>
                   <TableCell>
@@ -1455,10 +1462,10 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card className="gap-0">
-        <CardHeader className="pb-2">
+      <Card>
+        <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Wifi className="h-4 w-4" /> 局域共享
+            <Wifi className="h-4 w-4 text-muted-foreground" /> 局域共享
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -1514,9 +1521,9 @@ export function CoreView({
                         <span
                           className={
                             entry.state === '可用'
-                              ? 'text-emerald-500'
+                              ? 'text-emerald-600 dark:text-emerald-400'
                               : entry.state === '未放行'
-                                ? 'text-amber-500'
+                                ? 'text-amber-600 dark:text-amber-400'
                                 : 'text-muted-foreground'
                           }
                         >

@@ -1,7 +1,7 @@
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Padding, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{App, SubscriptionField};
@@ -21,12 +21,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let editing_new = app.subscription_editing && app.subscription_edit_index.is_none();
     let row_count = entries + usize::from(editing_new);
     let body_width = area.width.saturating_sub(3) as usize;
-    let show_header = body_width >= 60;
+    let has_rows = entries > 0 || editing_new;
+    let show_header = body_width >= 60 && has_rows;
     let want = 4u16 + u16::from(show_header) + row_count.max(1) as u16;
     let compact = area.height < 24;
-    let delay_height = if compact { 3 } else { 5 };
+    let delay_height = if compact { 3 } else { 4 };
     let health_height = 3u16;
-    let refresh_height = if compact { 3 } else { 5 };
+    let refresh_height = if compact { 3 } else { 4 };
     let avail = area.height.saturating_sub(
         4 + 3 + delay_height + health_height + refresh_height,
     );
@@ -160,9 +161,14 @@ fn subscription_block(frame: &mut Frame, area: Rect, app: &App) {
             height: 1,
         },
     );
+    let editing_existing = app
+        .subscription_editing
+        .then_some(app.subscription_edit_index)
+        .flatten();
+    let editing_new = app.subscription_editing && app.subscription_edit_index.is_none();
     let body_width = inner.width.saturating_sub(1);
     let width = body_width as usize;
-    let show_header = width >= 60;
+    let show_header = width >= 60 && (!entries.is_empty() || app.subscription_editing);
     let show_traffic = width >= 68;
     let time_width = 16usize;
     let traffic_width = 10usize;
@@ -227,11 +233,6 @@ fn subscription_block(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(shown, Style::default().fg(theme.accent)),
         ])
     };
-    let editing_existing = app
-        .subscription_editing
-        .then_some(app.subscription_edit_index)
-        .flatten();
-    let editing_new = app.subscription_editing && app.subscription_edit_index.is_none();
     let mut items: Vec<(Option<usize>, Line)> = Vec::new();
     let mut edit_pos: Option<usize> = None;
     for (index, entry) in entries.iter().enumerate() {
@@ -430,7 +431,9 @@ fn edit_hint(width: usize) -> &'static str {
 
 fn rules_block(frame: &mut Frame, area: Rect, app: &mut App) {
     let theme = app.theme;
-    let focused = app.subscription_focus == SubscriptionField::Rules;
+    let rules_focused = app.subscription_focus == SubscriptionField::Rules;
+    let test_focused = app.subscription_focus == SubscriptionField::RuleTest;
+    let focused = rules_focused || test_focused;
     let title = if app.rules_editing {
         " 分流规则（编辑中） "
     } else {
@@ -438,16 +441,71 @@ fn rules_block(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     let block = Block::bordered()
         .title(title)
-        .padding(Padding::horizontal(1))
         .border_style(block_style(focused, app))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height == 0 {
+    if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
-    let capacity = rows[0].height as usize;
+    let test_height = if app.rules_editing {
+        0
+    } else {
+        4.min(inner.height.saturating_sub(3))
+    };
+    let rule_height = inner.height.saturating_sub(test_height);
+    let rule_rect = Rect {
+        x: inner.x + 1,
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: rule_height,
+    };
+    let test_rect = Rect {
+        x: inner.x,
+        y: inner.y + rule_height,
+        width: inner.width,
+        height: test_height,
+    };
+    render_rules_editor(frame, rule_rect, app, rules_focused);
+    if test_height > 0 {
+        render_rule_test(frame, test_rect, app, test_focused);
+    }
+}
+
+fn render_rules_editor(frame: &mut Frame, area: Rect, app: &mut App, focused: bool) {
+    let theme = app.theme;
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let title_style = Style::default()
+        .fg(if focused { theme.accent } else { theme.fg })
+        .add_modifier(Modifier::BOLD);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled("规则列表", title_style))),
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+    );
+    if area.height == 1 {
+        return;
+    }
+    let content_height = area.height.saturating_sub(2);
+    let content_rect = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: content_height,
+    };
+    let hint_rect = Rect {
+        x: area.x,
+        y: area.y + area.height - 1,
+        width: area.width,
+        height: 1,
+    };
+    let capacity = content_height as usize;
     let text_lines: Vec<&str> = editor::split_lines(&app.rules_text);
     let (cursor_line, cursor_col) = editor::cursor_line_col(&app.rules_text, app.rules_cursor);
     let glyph = cursor::glyph(app.cursor_glyph_fallback);
@@ -472,7 +530,7 @@ fn rules_block(frame: &mut Frame, area: Rect, app: &mut App) {
             ])
         })
         .collect();
-    let scroll = if app.rules_editing {
+    let scroll = if app.rules_editing && capacity > 0 {
         let mut scroll = app.rules_scroll.min(lines.len().saturating_sub(capacity));
         if cursor_line < scroll {
             scroll = cursor_line;
@@ -485,20 +543,25 @@ fn rules_block(frame: &mut Frame, area: Rect, app: &mut App) {
         app.rules_scroll = 0;
         0
     };
-    let visible: Vec<Line> = lines.into_iter().skip(scroll).take(capacity).collect();
-    frame.render_widget(Paragraph::new(visible), rows[0]);
-    if app.rules_editing && !app.cursor_glyph_fallback && capacity > 0 {
-        let row_index = cursor_line.saturating_sub(scroll);
-        if cursor_line >= scroll && row_index < capacity {
-            let text = text_lines.get(cursor_line).copied().unwrap_or_default();
-            let before: String = text.chars().take(cursor_col).collect();
-            let x = (rows[0].x + display_width(&before) as u16)
-                .min(rows[0].x + rows[0].width.saturating_sub(1));
-            frame.set_cursor_position(Position::new(x, rows[0].y + row_index as u16));
+    if capacity > 0 {
+        let visible: Vec<Line> = lines.into_iter().skip(scroll).take(capacity).collect();
+        frame.render_widget(Paragraph::new(visible), content_rect);
+        if app.rules_editing && !app.cursor_glyph_fallback {
+            let row_index = cursor_line.saturating_sub(scroll);
+            if cursor_line >= scroll && row_index < capacity {
+                let text = text_lines.get(cursor_line).copied().unwrap_or_default();
+                let before: String = text.chars().take(cursor_col).collect();
+                let x = (content_rect.x + display_width(&before) as u16)
+                    .min(content_rect.x + content_rect.width.saturating_sub(1));
+                frame.set_cursor_position(Position::new(
+                    x,
+                    content_rect.y + row_index as u16,
+                ));
+            }
         }
     }
     let hint = if app.rules_editing {
-        edit_hint(rows[1].width as usize)
+        edit_hint(hint_rect.width as usize)
     } else if focused {
         "Enter 编辑规则 x 重置默认规则"
     } else {
@@ -510,8 +573,210 @@ fn rules_block(frame: &mut Frame, area: Rect, app: &mut App) {
         } else {
             theme.muted
         })),
-        rows[1],
+        hint_rect,
     );
+}
+
+fn render_rule_test(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
+    let theme = app.theme;
+    let show_blank = area.height >= 4;
+    let start_y = area.y + u16::from(show_blank);
+    let available = area.height.saturating_sub(u16::from(show_blank));
+    let content = Rect {
+        x: area.x + 1,
+        y: start_y,
+        width: area.width.saturating_sub(2),
+        height: available,
+    };
+    if content.width == 0 || content.height == 0 {
+        return;
+    }
+    let cells = |row: Rect| {
+        let columns = Layout::horizontal([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+            .spacing(1)
+            .split(row);
+        (columns[0], columns[1])
+    };
+    if available >= 1 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "分流测试",
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            ))),
+            Rect {
+                x: content.x,
+                y: start_y,
+                width: content.width,
+                height: 1,
+            },
+        );
+    }
+    if available >= 2 {
+        let row = Rect {
+            x: content.x,
+            y: start_y + 1,
+            width: content.width,
+            height: 1,
+        };
+        let (left_cell, right_cell) = cells(row);
+        let editing = app.rule_test_editing;
+        let active = focused || editing;
+        let label = "测试地址：";
+        let label_width = display_width(label);
+        let glyph = cursor::glyph(app.cursor_glyph_fallback);
+        let value_width = (left_cell.width as usize)
+            .saturating_sub(label_width)
+            .max(1);
+        let (shown, value_style) = if editing {
+            (
+                tail_fit(
+                    &format!("{}{}", app.rule_test_target, glyph),
+                    value_width,
+                ),
+                Style::default().fg(theme.accent),
+            )
+        } else if app.rule_test_target.trim().is_empty() {
+            (
+                truncate_width("--", value_width),
+                Style::default().fg(theme.muted),
+            )
+        } else {
+            (
+                truncate_width(app.rule_test_target.trim(), value_width),
+                Style::default().fg(theme.fg),
+            )
+        };
+        let label_style = if active {
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(label, label_style),
+                Span::styled(shown.clone(), value_style),
+            ])),
+            left_cell,
+        );
+        if active {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "›",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Rect {
+                    x: area.x,
+                    y: row.y,
+                    width: 1,
+                    height: 1,
+                },
+            );
+        }
+        if editing && !app.cursor_glyph_fallback {
+            let text_width = display_width(&shown).saturating_sub(display_width(glyph));
+            let cursor_x = left_cell.x + label_width as u16 + text_width as u16;
+            frame.set_cursor_position(Position::new(
+                cursor_x.min(left_cell.x + left_cell.width.saturating_sub(1)),
+                row.y,
+            ));
+        }
+        let mode_label = "出口模式：";
+        let mode_label_width = display_width(mode_label);
+        let mode_width = (right_cell.width as usize)
+            .saturating_sub(mode_label_width)
+            .max(1);
+        let mode_text = app.rule_test_mode.as_deref().unwrap_or("--");
+        let mode_style = match app.rule_test_mode.as_deref() {
+            Some("PROXY") => Style::default().fg(theme.accent),
+            Some("DIRECT") => Style::default().fg(theme.muted),
+            Some("REJECT") => Style::default().fg(theme.danger),
+            _ => Style::default().fg(theme.muted),
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(mode_label, Style::default().fg(theme.muted)),
+                Span::styled(truncate_width(mode_text, mode_width), mode_style),
+            ])),
+            right_cell,
+        );
+    }
+    if available >= 3 {
+        let row = Rect {
+            x: content.x,
+            y: start_y + 2,
+            width: content.width,
+            height: 1,
+        };
+        let (left_cell, right_cell) = cells(row);
+        let label = "命中规则：";
+        let label_width = display_width(label);
+        let value_width = (left_cell.width as usize)
+            .saturating_sub(label_width)
+            .max(1);
+        let (value, value_style) = if app.rule_test_pending && !app.rule_test_editing {
+            (
+                "测试中…".to_string(),
+                Style::default().fg(theme.accent),
+            )
+        } else if let Some(error) = app.rule_test_error.as_deref() {
+            (
+                truncate_width(&format!("错误：{error}"), value_width),
+                Style::default().fg(theme.danger),
+            )
+        } else if let Some(result) = app.rule_test_result.as_deref() {
+            if result == "--" {
+                (
+                    "--".to_string(),
+                    Style::default().fg(theme.muted),
+                )
+            } else {
+                (
+                    truncate_width(result, value_width),
+                    Style::default().fg(theme.fg),
+                )
+            }
+        } else {
+            (
+                "--".to_string(),
+                Style::default().fg(theme.muted),
+            )
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(label, Style::default().fg(theme.muted)),
+                Span::styled(value, value_style),
+            ])),
+            left_cell,
+        );
+        let chain_label = "代理链路：";
+        let chain_label_width = display_width(chain_label);
+        let chain_width = (right_cell.width as usize)
+            .saturating_sub(chain_label_width)
+            .max(1);
+        let chain_text = if app.rule_test_pending && !app.rule_test_editing {
+            "--".to_string()
+        } else if app.rule_test_error.is_some() || app.rule_test_chain.is_empty() {
+            "--".to_string()
+        } else {
+            truncate_width(&app.rule_test_chain.join(" → "), chain_width)
+        };
+        let chain_style = if chain_text == "--" {
+            Style::default().fg(theme.muted)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(chain_label, Style::default().fg(theme.muted)),
+                Span::styled(chain_text, chain_style),
+            ])),
+            right_cell,
+        );
+    }
 }
 
 fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
@@ -539,34 +804,34 @@ fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
         let label = crate::store::refresh_period_label(value).replace(' ', "");
         spans.push(chip_span(theme, current == value, &label));
     }
-    let progress_line = if progress.testing {
+    let next_line = Span::styled(
         format!(
-            " 正在检测：{}/{}（可用 {}，失败 {}）",
-            progress.completed, progress.total, progress.alive, progress.failed
-        )
-    } else if let Some(finished_at) = progress.finished_at.as_deref() {
-        format!(" 上次完成：{}", format_next_refresh_at(Some(finished_at)))
-    } else {
-        String::new()
-    };
-    let lines = vec![
-        Line::from(spans),
-        Line::from(Span::styled(
-            progress_line,
-            Style::default().fg(if progress.testing {
-                theme.accent
-            } else {
-                theme.muted
-            }),
-        )),
-        Line::from(Span::styled(
+            " 下次检测时间：{}",
+            format_next_refresh_at(next_delay.as_deref())
+        ),
+        Style::default().fg(theme.muted),
+    );
+    let status_span = if progress.testing {
+        Span::styled(
             format!(
-                " 下次检测时间：{}",
-                format_next_refresh_at(next_delay.as_deref())
+                "正在检测：{}/{}（可用 {}，失败 {}）",
+                progress.completed, progress.total, progress.alive, progress.failed
+            ),
+            Style::default().fg(theme.accent),
+        )
+    } else {
+        Span::styled(
+            format!(
+                "上次完成：{}",
+                format_next_refresh_at(progress.finished_at.as_deref())
             ),
             Style::default().fg(theme.muted),
-        )),
-    ];
+        )
+    };
+    let mut lines = vec![Line::from(spans)];
+    if inner.height > 1 {
+        lines.push(Line::from(vec![next_line, Span::raw("  "), status_span]));
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -735,7 +1000,6 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
     };
     let lines = vec![
         Line::from(spans),
-        Line::from(""),
         Line::from(vec![next_line, Span::raw("  "), status_span]),
     ];
     frame.render_widget(Paragraph::new(lines), inner);

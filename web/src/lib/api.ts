@@ -170,6 +170,17 @@ export const api = {
   refreshAllSubscriptions: () => post('/subscription/refresh-all'),
   saveRules: (rules: string[]) => put('/rules', { rules }),
   resetRules: () => post('/rules/reset'),
+  testRules: (target: string, rules: string[]) =>
+    post<{
+      ok: boolean
+      target: string
+      rule: string | null
+      outboundMode: string | null
+      proxyChain: string[]
+    }>('/rules/test', {
+      target,
+      rules,
+    }),
   patchConfig: (patch: Record<string, unknown>) => put('/config', patch),
   setStorageField: (field: string, value: string) =>
     put<{ ok: boolean; fieldLabel: string; storage: StorageInfo; message?: string }>(

@@ -6,17 +6,16 @@ if /I "%~1"=="--help" goto :help
 if "%~1"=="/?" goto :help
 
 where powershell.exe >nul 2>nul
-if errorlevel 1 (
-    echo powershell.exe not found; Windows PowerShell 5.1 or later is required.
-    exit /b 1
-)
-
+if errorlevel 1 goto :missing
 powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0package.ps1" %*
-set "package_exit=%errorlevel%"
-exit /b %package_exit%
+exit /b %errorlevel%
 
 :help
-echo usage: scripts\windows\package.cmd [output-name] [package.ps1 options]
-echo   output-name defaults to vpn-cc; written to dist\output-name.exe
-echo   package.ps1 options are forwarded, e.g. -Name name, -SkipBuild, -StopOnly
-exit /b 0
+where powershell.exe >nul 2>nul
+if errorlevel 1 goto :missing
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0package.ps1" -Help
+exit /b %errorlevel%
+
+:missing
+echo 未找到 powershell.exe，请先安装 Windows PowerShell 5.1 或更高版本。
+exit /b 1

@@ -4,11 +4,15 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 
+log_scope="${VPN_CC_LOG_SCOPE:-打包}"
+source "$root/scripts/common/log.sh"
+source "$root/scripts/common/process-prompt.sh"
+
 usage() {
-  echo "usage: bash scripts/macos/package.sh [--stop-only|--check-only] [output-name]"
-  echo "  output-name defaults to vpn-cc; written to dist/<output-name>"
-  echo "  --stop-only   stop running vpn-cc instances and exit"
-  echo "  --check-only  check for running vpn-cc instances and exit without stopping"
+  echo "用法：bash scripts/macos/package.sh [--stop-only|--check-only] [输出名]"
+  echo "  输出名默认为 vpn-cc，写入 dist/<输出名>"
+  echo "  --stop-only   停止运行中的实例并退出"
+  echo "  --check-only  仅检查运行中的实例，不自动停止"
 }
 
 stop_only=0
@@ -27,8 +31,11 @@ case "${1:-}" in
     shift
     ;;
 esac
+if [ "$check_only" -ne 0 ] && [ -z "${VPN_CC_LOG_SCOPE:-}" ]; then
+  log_scope="清理"
+fi
 if { [ "$stop_only" -ne 0 ] || [ "$check_only" -ne 0 ]; } && [ "$#" -gt 0 ]; then
-  echo "unexpected argument: '$1'" >&2
+  log_error "未知参数：'$1'"
   usage >&2
   exit 1
 fi
@@ -43,31 +50,31 @@ case "$name" in
   *[!A-Za-z0-9._+-]*) invalid_name=1 ;;
 esac
 if [ "$invalid_name" -ne 0 ]; then
-  echo "invalid output name: '${name}' (expected letters, digits, '.', '_', '+', '-'; first character must be a letter or digit)" >&2
+  log_error "输出名无效：'${name}'（仅允许字母、数字、.、_、+、-，且首字符须为字母或数字）"
   usage >&2
   exit 1
 fi
 
 if [ "$(uname -s)" != "Darwin" ]; then
-  echo "package.sh runs on macOS only (current: $(uname -s))" >&2
+  log_error "仅支持在 macOS 上运行（当前：$(uname -s)）"
   exit 1
 fi
 
 if [ "$stop_only" -eq 0 ] && [ "$check_only" -eq 0 ]; then
   if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-    echo "cargo/rustc not found; install the Rust toolchain first (see README: 安装)" >&2
+    log_error "未找到 cargo 或 rustc，请先安装 Rust 工具链（见 README：安装）"
     exit 1
   fi
 
   host="$(rustc -vV | awk '/^host:/ { print $2 }')"
   if [ -z "$host" ]; then
-    echo "cannot resolve rustc host target" >&2
+    log_error "无法解析 rustc 主机目标"
     exit 1
   fi
 
   if command -v rustup >/dev/null 2>&1; then
     if ! rustup target list --installed | grep -qx "$host"; then
-      echo "rust target not installed: $host (run: rustup target add $host)" >&2
+      log_error "未安装 Rust 目标：$host（请执行 rustup target add $host）"
       exit 1
     fi
   fi
@@ -151,6 +158,12 @@ pid_is_running() {
   esac
 }
 
+process_name_for_pid() {
+  local comm
+  comm="$(ps -o comm= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
+  printf '%s' "${comm##*/}"
+}
+
 process_exe() {
   local pid="$1" comm exe
   comm="$(ps -o comm= -p "$pid" 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true)"
@@ -197,6 +210,23 @@ EOF
   return 1
 }
 
+running_record_pids() {
+  local records="$1" pid exe start result=""
+  while IFS=$'\t' read -r pid exe start; do
+    [ -n "$pid" ] || continue
+    if pid_matches_identity "$pid" "$exe" "$start"; then
+      if [ -n "$result" ]; then
+        result="${result}"$'\n'"${pid}"
+      else
+        result="$pid"
+      fi
+    fi
+  done <<EOF
+$records
+EOF
+  printf '%s' "$result"
+}
+
 collect_descendants() {
   local parent="$1" child
   while read -r child; do
@@ -224,24 +254,24 @@ EOF
 }
 
 stop_running_vpn() {
-  local pids pid child raw_pids target_records exe start i suspected
+  local pids pid child raw_pids target_records exe start i suspected remaining_pids current_pids
   suspected="$(collect_suspected_vpn_pids)"
   if [ -n "$suspected" ]; then
-    echo "detected vpn-cc process(es) that cannot be inspected (PID $(printf '%s' "$suspected" | tr '\n' ' ')); they may be running as root. Stop them with 'vpn-cc web stop' / 'vpn-cc stop' or rerun packaging as root." >&2
+    show_uninspectable_prompt "$suspected"
     return 1
   fi
   pids="$(collect_vpn_pids)"
   if [ -z "$pids" ]; then
-    echo "vpn-cc is not running."
+    log_info "未检测到运行中的实例"
     return 0
   fi
   for pid in $pids; do
     if ! kill -0 "$pid" 2>/dev/null && pid_is_running "$pid"; then
-      echo "detected vpn-cc process(es) that cannot be stopped (PID $pid); they may be running as root. Stop them with 'vpn-cc web stop' / 'vpn-cc stop' or rerun packaging as root." >&2
+      show_unstoppable_prompt "$pid" "该进程可能以 root 或其他用户身份运行，当前用户无法停止它。"
       return 1
     fi
   done
-  echo "vpn-cc is running (PID $(printf '%s' "$pids" | tr '\n' ' ')); stopping..."
+  log_info "检测到运行中的实例：PID $(format_pid_list "$pids")"
   raw_pids=""
   for pid in $pids; do
     raw_pids="$raw_pids $pid"
@@ -266,7 +296,7 @@ EOF
   i=0
   while [ "$i" -lt 15 ]; do
     if ! tracked_pids_running "$target_records" && [ -z "$(collect_vpn_pids)" ]; then
-      echo "vpn-cc and child processes stopped."
+      log_info "已停止运行中的实例"
       return 0
     fi
     sleep 1
@@ -276,7 +306,7 @@ EOF
   while IFS=$'\t' read -r pid exe start; do
     [ -n "$pid" ] || continue
     if pid_matches_identity "$pid" "$exe" "$start"; then
-      echo "force stopping vpn-cc process PID $pid"
+      log_info "强制结束实例：PID $pid"
       kill -KILL "$pid" 2>/dev/null || true
     fi
   done <<EOF
@@ -285,13 +315,19 @@ EOF
   i=0
   while [ "$i" -lt 5 ]; do
     if ! tracked_pids_running "$target_records" && [ -z "$(collect_vpn_pids)" ]; then
-      echo "vpn-cc and child processes stopped."
+      log_info "已停止运行中的实例"
       return 0
     fi
     sleep 1
     i=$((i + 1))
   done
-  echo "failed to stop vpn-cc processes or children; stop them manually and retry" >&2
+  remaining_pids="$(running_record_pids "$target_records")"
+  current_pids="$(collect_vpn_pids || true)"
+  if [ -n "$current_pids" ]; then
+    remaining_pids="$(printf '%s\n%s\n' "$remaining_pids" "$current_pids" | sed '/^$/d' | sort -u)"
+  fi
+  [ -n "$remaining_pids" ] || remaining_pids="$pids"
+  show_unstoppable_prompt "$remaining_pids" "已尝试正常停止和强制结束相关进程，但进程仍在运行，可能以 root 或其他用户身份运行或受系统保护。"
   return 1
 }
 
@@ -299,15 +335,15 @@ check_running_vpn() {
   local suspected pids
   suspected="$(collect_suspected_vpn_pids)"
   if [ -n "$suspected" ]; then
-    echo "detected vpn-cc process(es) that cannot be inspected (PID $(printf '%s' "$suspected" | tr '\n' ' ')); they may be running as root. Stop them with 'vpn-cc web stop' / 'vpn-cc stop' or rerun as root." >&2
+    show_uninspectable_prompt "$suspected"
     return 1
   fi
   pids="$(collect_vpn_pids)"
   if [ -n "$pids" ]; then
-    echo "vpn-cc is running (PID $(printf '%s' "$pids" | tr '\n' ' ')); stop it before cleaning, or run cleanup without --no-stop." >&2
+    show_check_only_running_prompt "$pids"
     return 1
   fi
-  echo "vpn-cc is not running."
+  log_info "未检测到运行中的实例"
   return 0
 }
 
@@ -323,34 +359,35 @@ if [ "$stop_only" -ne 0 ]; then
   exit 0
 fi
 
-if ! bash "$root/scripts/common/build-web.sh"; then
-  echo "Web UI build failed" >&2
+log_info "开始构建 Web UI"
+if ! VPN_CC_LOG_SCOPE="$log_scope" bash "$root/scripts/common/build-web.sh"; then
   exit 1
 fi
+log_info "开始编译 Release"
 if ! cargo build --release --message-format short; then
-  echo "cargo build --release failed" >&2
+  log_error "Release 编译失败"
   exit 1
 fi
 
 dist="$root/dist"
 if ! mkdir -p "$dist"; then
-  echo "cannot create output directory: $dist" >&2
+  log_error "无法创建输出目录：$dist"
   exit 1
 fi
 
 exe="$root/build/release/vpn-cc"
 if [ ! -f "$exe" ]; then
-  echo "build artifact not found: $exe" >&2
+  log_error "未找到构建产物：$exe"
   exit 1
 fi
 target="$dist/$name"
 if [ -e "$target" ] && [ ! -f "$target" ]; then
-  echo "output target is not a regular file: $target" >&2
+  log_error "输出目标不是普通文件：$target"
   exit 1
 fi
 
 if ! temporary="$(mktemp "$dist/.${name}.tmp.XXXXXX")"; then
-  echo "cannot create temporary artifact in: $dist" >&2
+  log_error "无法在输出目录创建临时产物：$dist"
   exit 1
 fi
 cleanup() {
@@ -360,42 +397,48 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 if ! cp "$exe" "$temporary"; then
-  echo "cannot copy build artifact to: $temporary" >&2
+  log_error "无法复制构建产物：$temporary"
   exit 1
 fi
 if ! chmod 755 "$temporary"; then
-  echo "cannot set executable permissions: $temporary" >&2
+  log_error "无法设置可执行权限：$temporary"
   exit 1
 fi
 if command -v codesign >/dev/null 2>&1; then
   if ! codesign --force --sign - "$temporary" >/dev/null 2>&1; then
-    echo "ad-hoc codesign failed: $temporary" >&2
+    log_error "临时签名失败：$temporary"
     exit 1
   fi
 fi
 if ! xattr -d com.apple.quarantine "$temporary" >/dev/null 2>&1; then
   if xattr "$temporary" 2>/dev/null | grep -q 'com.apple.quarantine'; then
-    echo "cannot remove quarantine attribute: $temporary" >&2
+    log_error "无法移除隔离属性：$temporary"
     exit 1
   fi
 fi
 if ! mv -f "$temporary" "$target"; then
-  echo "cannot replace packaged artifact: $target" >&2
+  log_error "无法替换产物：$target"
   exit 1
 fi
 trap - EXIT HUP INT TERM
 
 if [ "$name" != "vpn" ] && { [ -f "$dist/vpn" ] || [ -L "$dist/vpn" ]; }; then
   if ! rm -f "$dist/vpn"; then
-    echo "cannot remove stale alias: $dist/vpn" >&2
+    log_error "无法移除旧版别名：$dist/vpn"
     exit 1
   fi
 fi
 
-size="$(du -h "$target" 2>/dev/null | awk '{ print $1 }' || true)"
 version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
-echo "packaged single executable: $target"
-echo "version: ${version:-unknown}, author: Yumih"
-echo "arch: $(uname -m) ($host), size: ${size:-unknown}"
-echo "first run initializes empty bin/, config/ and data/ next to the exe"
-echo "run: $target"
+if [ -z "$version" ]; then
+  log_error "无法读取 Cargo.toml 中的版本号"
+  exit 1
+fi
+if [ "${VPN_CC_SKIP_PACKAGE_SUMMARY:-0}" != "1" ]; then
+  log_info "产物：$target"
+  log_info "版本：$version"
+  log_info "作者：Yumih"
+  log_info "平台：macOS $(uname -m)"
+  log_info "运行：$target"
+  log_info "说明：首次运行时将在同级目录初始化 bin/、config/、data/"
+fi

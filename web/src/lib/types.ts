@@ -257,6 +257,7 @@ export interface ConnectionRow {
   process: string
   chains: string[]
   rawChains?: string[]
+  rule?: string | null
   upload: number
   download: number
   start: string

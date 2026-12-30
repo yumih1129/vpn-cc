@@ -18,8 +18,8 @@ import {
   Card,
   CardAction,
   CardContent,
-  CardDescription,
   CardHeader,
+  CardTitle,
 } from '@/components/ui/card'
 import {
   Item,
@@ -75,21 +75,43 @@ function InfoItem({ icon: Icon, label, value, mono }: InfoItemProps) {
   )
 }
 
+function formatLogTimestamp(timestamp: string) {
+  const value = timestamp.trim()
+  if (value.length >= 19 && value[10] === 'T') {
+    return `${value.slice(0, 10)} ${value.slice(11, 19)}`
+  }
+  return value
+}
+
+function formatLogLevel(level: string) {
+  const value = level.toLowerCase()
+  if (['error', 'err', 'fatal', 'panic'].includes(value)) return 'ERROR'
+  if (value === 'warn' || value === 'warning') return 'WARN'
+  if (value === 'debug' || value === 'trace') return 'DEBUG'
+  return 'INFO'
+}
+
 function logLevelClass(level: string) {
-  switch (level.toLowerCase()) {
-    case 'error':
+  switch (formatLogLevel(level)) {
+    case 'ERROR':
       return 'text-destructive'
-    case 'warn':
-    case 'warning':
-      return 'text-amber-500'
+    case 'WARN':
+      return 'text-amber-600 dark:text-amber-400'
+    case 'DEBUG':
+      return 'text-muted-foreground'
     default:
-      return 'text-foreground'
+      return 'text-sky-600 dark:text-sky-400'
   }
 }
 
+function formatLogChain(chain?: string | null) {
+  if (!chain) return '[--]'
+  return `[${chain.toUpperCase()}]`
+}
+
 function logChainClass(chain?: string | null) {
-  if (chain === 'DIRECT') return 'text-emerald-500'
-  if (chain === 'PROXY') return 'text-destructive'
+  if (chain === 'DIRECT') return 'text-emerald-600 dark:text-emerald-400'
+  if (chain === 'PROXY') return 'text-violet-600 dark:text-violet-400'
   return 'text-muted-foreground'
 }
 
@@ -212,7 +234,7 @@ export function OverviewView({
             <ItemTitle className="text-sm font-normal text-muted-foreground">活动连接</ItemTitle>
           </ItemContent>
           <ItemActions>
-            <span className="font-mono text-base font-semibold tabular-nums text-amber-500">
+            <span className="font-mono text-base font-semibold tabular-nums text-amber-600 dark:text-amber-400">
               {connections.connections.length}
             </span>
           </ItemActions>
@@ -229,7 +251,7 @@ export function OverviewView({
           </ItemContent>
           <ItemActions>
             <span className="font-mono text-base font-semibold tabular-nums">
-              <span className="text-emerald-500">{availableNodes}</span>
+              <span className="text-emerald-600 dark:text-emerald-400">{availableNodes}</span>
               <span> / {totalNodes}</span>
             </span>
           </ItemActions>
@@ -252,11 +274,11 @@ export function OverviewView({
         <InfoItem icon={Timer} label="转发延迟" value={forwardDelay} />
       </div>
 
-      <Card className="min-h-0 flex-1 flex-col gap-0 py-0 [--card-spacing:--spacing(4)]">
-        <CardHeader className="shrink-0 px-4 pt-4 pb-2">
-          <CardDescription className="flex items-center gap-2">
-            <Activity className="h-4 w-4" /> 运行日志
-          </CardDescription>
+      <Card className="min-h-0 flex-1 flex-col">
+        <CardHeader className="shrink-0">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Activity className="h-4 w-4 text-muted-foreground" /> 运行日志
+          </CardTitle>
           <CardAction>
             <Button
               variant="ghost"
@@ -270,7 +292,7 @@ export function OverviewView({
             </Button>
           </CardAction>
         </CardHeader>
-        <CardContent className="min-h-0 flex-1 overflow-hidden px-4 pb-4">
+        <CardContent className="min-h-0 flex-1 overflow-hidden">
           <div className="h-full overflow-x-hidden overflow-y-auto rounded-xl border border-border/60 bg-muted/30 p-4 font-mono text-sm leading-6">
             {logs.length === 0 ? (
               <div className="text-muted-foreground">暂无运行日志</div>
@@ -279,24 +301,28 @@ export function OverviewView({
                 {logs.map((entry, index) => (
                   <div
                     key={`${entry.timestamp}-${index}`}
-                    className="flex items-start"
+                    className="flex flex-wrap items-start gap-x-2 gap-y-0.5"
                   >
-                    <span className="w-[72px] shrink-0 text-muted-foreground">
-                      {entry.timestamp.slice(11, 19) || entry.timestamp}
+                    <span className="w-[19ch] shrink-0 text-muted-foreground">
+                      {formatLogTimestamp(entry.timestamp)}
                     </span>
-                    {(entry.chain === 'DIRECT' || entry.chain === 'PROXY') && (
-                      <span
-                        className={cn('w-[72px] shrink-0', logChainClass(entry.chain))}
-                      >
-                        [{entry.chain}]
-                      </span>
-                    )}
                     <span
                       className={cn(
-                        'min-w-0 flex-1 whitespace-pre-wrap break-all',
+                        'w-[7ch] shrink-0 font-semibold',
                         logLevelClass(entry.level),
                       )}
                     >
+                      [{formatLogLevel(entry.level)}]
+                    </span>
+                    <span
+                      className={cn(
+                        'w-[8ch] shrink-0 font-semibold',
+                        logChainClass(entry.chain),
+                      )}
+                    >
+                      {formatLogChain(entry.chain)}
+                    </span>
+                    <span className="min-w-[24ch] flex-1 whitespace-pre-wrap break-all text-foreground">
                       {entry.message}
                     </span>
                   </div>

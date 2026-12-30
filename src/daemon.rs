@@ -73,6 +73,8 @@ pub struct CoreSwitchResultFile {
     pub started: bool,
     #[serde(default)]
     pub fallback_to_system_proxy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_switch_error: Option<String>,
     #[serde(default)]
     pub message: String,
 }

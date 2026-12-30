@@ -309,6 +309,7 @@ fn spawn_install(
             update_versions: None,
             rules_saved: false,
             core_kind_changed: false,
+            rule_test: None,
         };
         let _ = sender.try_send(UiEvent::InstallDone(generation, result));
         return;
@@ -460,6 +461,7 @@ fn spawn_install(
                 update_versions: None,
                 rules_saved: false,
                 core_kind_changed: false,
+                rule_test: None,
             },
         ));
     });
@@ -541,6 +543,7 @@ fn control_result(
         update_versions: None,
         rules_saved: false,
         core_kind_changed: false,
+        rule_test: None,
     }
 }
 

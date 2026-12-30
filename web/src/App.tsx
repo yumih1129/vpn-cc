@@ -697,7 +697,7 @@ export default function App() {
                 <LogOut className="h-5 w-5" />
               )}
             </div>
-            <h1 className="mt-4 text-[22px] font-semibold tracking-tight">
+            <h1 className="mt-4 text-base font-semibold tracking-tight">
               {exitTimedOut ? 'Web 服务退出超时' : 'Web 控制台已退出'}
             </h1>
             <p className="mt-1.5 text-sm text-muted-foreground">{exitNotice}</p>
@@ -706,7 +706,7 @@ export default function App() {
           <div className="mt-7">
             {exitTimedOut ? (
               <div className="flex items-start gap-2.5 text-sm">
-                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                 <div>
                   <p className="font-medium text-amber-700 dark:text-amber-300">
                     Web 服务未在预期时间内退出
@@ -718,7 +718,7 @@ export default function App() {
               </div>
             ) : exitCloseBlocked ? (
               <div className="flex items-start gap-2.5 text-sm">
-                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                 <div>
                   <p className="font-medium text-amber-700 dark:text-amber-300">
                     浏览器阻止了自动关闭
@@ -822,7 +822,7 @@ export default function App() {
             <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-primary text-primary-foreground">
               <ShieldCheck className="h-5 w-5" />
             </div>
-            <CardTitle className="text-[19px]">VPN-CC Web 控制台</CardTitle>
+            <CardTitle>VPN-CC Web 控制台</CardTitle>
             <CardDescription>无法加载控制台状态</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4 p-6 pt-0">

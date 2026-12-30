@@ -495,6 +495,9 @@ fn storage_block(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
     let selected_style = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
+    let caret_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
     let glyph = cursor::glyph(app.cursor_glyph_fallback);
     for (index, pair) in pairs.iter().enumerate() {
         let Some(row) = rows.get(index) else {
@@ -511,12 +514,11 @@ fn storage_block(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
             let item_selected = focused && selected == *field_index;
             let editing = item_selected && app.storage_editing;
             let label = format!("{}：", field.label());
-            let value_width = (cell.width as usize)
-                .saturating_sub(1 + display_width(&label));
+            let value_width = (cell.width as usize).saturating_sub(display_width(&label));
             let mut cursor_offset = None;
             let (value_text, value_style) = if editing {
                 let tail = tail_fit(&app.storage_input, value_width.saturating_sub(1));
-                cursor_offset = Some(1 + display_width(&label) + display_width(&tail));
+                cursor_offset = Some(display_width(&label) + display_width(&tail));
                 (
                     format!("{tail}{glyph}"),
                     Style::default().fg(theme.accent),
@@ -527,7 +529,6 @@ fn storage_block(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
                     Style::default().fg(theme.fg),
                 )
             };
-            let caret = if item_selected { "›" } else { " " };
             let label_style = if item_selected {
                 selected_style
             } else {
@@ -535,12 +536,6 @@ fn storage_block(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
             };
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        caret,
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
                     Span::styled(label, label_style),
                     Span::styled(value_text, value_style),
                 ])),
@@ -553,6 +548,17 @@ fn storage_block(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
                     frame.set_cursor_position(Position::new(cursor_x, cell.y));
                 }
             }
+        }
+        if focused && pair.contains(&selected) && inner.x > 0 {
+            frame.render_widget(
+                Paragraph::new(Span::styled("›", caret_style)),
+                Rect {
+                    x: inner.x,
+                    y: row.y,
+                    width: 1,
+                    height: 1,
+                },
+            );
         }
     }
 }

@@ -334,11 +334,13 @@ export function NodesView({
         </div>
       )}
       <Card className="min-h-0 flex-1 flex-col">
-        <CardHeader className="shrink-0 gap-4">
+        <CardHeader className="shrink-0">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Globe2 className="h-4 w-4" /> 代理节点
+            <Globe2 className="h-4 w-4 text-muted-foreground" /> 代理节点
           </CardTitle>
-          <div className="flex flex-col gap-3 min-[1360px]:flex-row min-[1360px]:items-center min-[1360px]:justify-between">
+        </CardHeader>
+        <CardContent className="flex min-h-0 flex-1 flex-col">
+          <div className="mb-3 flex shrink-0 flex-col gap-3 min-[1360px]:flex-row min-[1360px]:items-center min-[1360px]:justify-between">
             <div className="flex flex-wrap items-center gap-2 min-[1360px]:flex-nowrap">
               <div className="relative w-full max-w-[320px] shrink-0">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -435,8 +437,6 @@ export function NodesView({
               </Button>
             </div>
           </div>
-        </CardHeader>
-        <CardContent className="flex min-h-0 flex-1 flex-col">
           <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/60 bg-background/25 [&_[data-slot=table-container]]:overflow-visible">
             <Table className="min-w-[1200px] table-fixed">
               <colgroup>
@@ -493,7 +493,7 @@ export function NodesView({
                               className={cn(
                                 'inline-flex shrink-0 items-center',
                                 node.selected
-                                  ? 'text-emerald-500'
+                                  ? 'text-emerald-600 dark:text-emerald-400'
                                   : 'text-muted-foreground/60',
                               )}
                               title={node.selected ? '当前节点' : '未选中'}

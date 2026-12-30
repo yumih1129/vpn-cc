@@ -4,10 +4,13 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 
+log_scope="清理"
+source "$root/scripts/common/log.sh"
+
 usage() {
-  echo "usage: bash scripts/macos/clean.sh [--deps] [--no-stop]"
-  echo "  --deps     also remove web/node_modules"
-  echo "  --no-stop  skip stopping running vpn-cc processes; cleanup still aborts if any are detected"
+  echo "用法：bash scripts/macos/clean.sh [--deps] [--no-stop]"
+  echo "  --deps     同时移除 web/node_modules"
+  echo "  --no-stop  不自动停止运行中的实例；发现实例时仍中止清理"
 }
 
 deps=0
@@ -25,7 +28,7 @@ for arg in "$@"; do
       no_stop=1
       ;;
     *)
-      echo "unknown option: '$arg'" >&2
+      log_error "未知参数：'$arg'"
       usage >&2
       exit 1
       ;;
@@ -33,14 +36,14 @@ for arg in "$@"; do
 done
 
 if [ "$(uname -s)" != "Darwin" ]; then
-  echo "clean.sh runs on macOS only (current: $(uname -s))" >&2
+  log_error "仅支持在 macOS 上运行（当前：$(uname -s)）"
   exit 1
 fi
 
 if [ "$no_stop" -eq 0 ]; then
-  bash "$root/scripts/macos/package.sh" --stop-only
+  VPN_CC_LOG_SCOPE="清理" bash "$root/scripts/macos/package.sh" --stop-only
 else
-  bash "$root/scripts/macos/package.sh" --check-only
+  VPN_CC_LOG_SCOPE="清理" bash "$root/scripts/macos/package.sh" --check-only
 fi
 
 targets=(build dist web/dist)
@@ -54,15 +57,15 @@ for target in "${targets[@]}"; do
     continue
   fi
   if ! rm -rf -- "$target"; then
-    echo "cannot remove: $target" >&2
+    log_error "无法移除：$target"
     exit 1
   fi
-  echo "removed: $target"
+  log_info "移除：$target"
   removed=$((removed + 1))
 done
 
 if [ "$removed" -eq 0 ]; then
-  echo "nothing to clean."
+  log_info "无需清理"
 else
-  echo "clean completed ($removed removed)."
+  log_info "完成：共移除 $removed 项"
 fi

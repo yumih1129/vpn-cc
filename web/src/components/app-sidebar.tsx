@@ -66,7 +66,7 @@ export function AppSidebar({
             aria-label="VPN-CC"
           />
           <div className="flex min-w-0 items-center font-semibold tracking-[-0.025em]">
-            <span className="text-[17px]">VPN-CC</span>
+            <span className="text-base">VPN-CC</span>
             <span aria-hidden="true" className="mx-2.5 h-3.5 w-px bg-border" />
             <span className="text-sm font-medium text-muted-foreground">操作台</span>
           </div>
@@ -109,7 +109,7 @@ export function AppSidebar({
             <Badge
               variant="outline"
               className={cn(
-                'h-5 px-2 text-[11px] font-semibold',
+                'h-5 px-2 text-xs font-semibold',
                 captureMode === 'tun'
                   ? 'border-violet-500/30 bg-violet-500/15 text-violet-800 dark:bg-violet-500/20 dark:text-violet-200'
                   : 'border-slate-500/30 bg-slate-500/15 text-slate-800 dark:bg-slate-500/20 dark:text-slate-200',
@@ -123,7 +123,7 @@ export function AppSidebar({
             <Badge
               variant="outline"
               className={cn(
-                'h-5 px-2 text-[11px] font-semibold',
+                'h-5 px-2 text-xs font-semibold',
                 core.proxyMode === 'rule'
                   ? 'border-sky-500/30 bg-sky-500/15 text-sky-800 dark:bg-sky-500/20 dark:text-sky-200'
                   : 'border-orange-500/30 bg-orange-500/15 text-orange-800 dark:bg-orange-500/20 dark:text-orange-200',
@@ -137,7 +137,7 @@ export function AppSidebar({
             <Badge
               variant="outline"
               className={cn(
-                'h-5 gap-1.5 px-2 text-[11px]',
+                'h-5 gap-1.5 px-2 text-xs',
                 core.running
                   ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
                   : transitioning
@@ -160,7 +160,7 @@ export function AppSidebar({
           </div>
           <div className="mt-2 flex items-center justify-between gap-3">
             <span className="text-muted-foreground">本地代理</span>
-            <span className="font-mono text-[11px] tabular-nums text-foreground/80">
+            <span className="font-mono text-xs tabular-nums text-foreground/80">
               {core.proxyAddress}
             </span>
           </div>

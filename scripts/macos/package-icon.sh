@@ -4,10 +4,13 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 
+log_scope="打包"
+source "$root/scripts/common/log.sh"
+
 usage() {
-  echo "usage: bash scripts/macos/package-icon.sh [--stop-only] [output-name]"
-  echo "  output-name defaults to vpn-cc; writes dist/<output-name>.app and dist/<output-name>.app.zip"
-  echo "  --stop-only  stop running vpn-cc instances and exit"
+  echo "用法：bash scripts/macos/package-icon.sh [--stop-only] [输出名]"
+  echo "  输出名默认为 vpn-cc，生成 dist/<输出名>.app 与 dist/<输出名>.app.zip"
+  echo "  --stop-only  停止运行中的实例并退出"
 }
 
 case "${1:-}" in
@@ -17,38 +20,43 @@ case "${1:-}" in
     ;;
   --stop-only)
     if [ "$#" -gt 1 ]; then
-      echo "unexpected argument: '$2'" >&2
+      log_error "未知参数：'$2'"
       usage >&2
       exit 1
     fi
-    bash "$root/scripts/macos/package.sh" --stop-only
+    VPN_CC_LOG_SCOPE="打包" bash "$root/scripts/macos/package.sh" --stop-only
     exit 0
     ;;
 esac
 
 if [ "$(uname -s)" != "Darwin" ]; then
-  echo "package-icon.sh runs on macOS only (current: $(uname -s))" >&2
+  log_error "仅支持在 macOS 上运行（当前：$(uname -s)）"
   exit 1
 fi
 
 if [ "$#" -gt 1 ]; then
-  echo "unexpected argument: '$2'" >&2
+  log_error "未知参数：'$2'"
   usage >&2
   exit 1
 fi
 
 name="${1:-vpn-cc}"
-bash "$root/scripts/macos/package.sh" "$name"
+version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+if [ -z "$version" ]; then
+  log_error "无法读取 Cargo.toml 中的版本号"
+  exit 1
+fi
+VPN_CC_LOG_SCOPE="打包" VPN_CC_SKIP_PACKAGE_SUMMARY=1 bash "$root/scripts/macos/package.sh" "$name"
 
 dist="$root/dist"
 binary="$dist/$name"
 icon="$root/src/assets/icons/macos/vpn-cc.icns"
 if [ ! -f "$binary" ]; then
-  echo "packaged executable not found: $binary" >&2
+  log_error "未找到构建产物：$binary"
   exit 1
 fi
 if [ ! -f "$icon" ]; then
-  echo "icon file not found: $icon" >&2
+  log_error "未找到图标资源：$icon"
   exit 1
 fi
 
@@ -56,12 +64,12 @@ app="$dist/$name.app"
 zip="$dist/$name.app.zip"
 if [ -e "$app" ] || [ -L "$app" ]; then
   if [ ! -d "$app" ] || [ -L "$app" ]; then
-    echo "output target is not a directory: $app" >&2
+    log_error "输出目标不是目录：$app"
     exit 1
   fi
 fi
 if [ -d "$zip" ]; then
-  echo "output archive path is a directory: $zip" >&2
+  log_error "压缩包路径为目录：$zip"
   exit 1
 fi
 
@@ -74,24 +82,22 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 if ! mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources"; then
-  echo "cannot create app bundle: $stage" >&2
+  log_error "无法创建应用包目录：$stage"
   exit 1
 fi
 if ! cp "$binary" "$stage/Contents/MacOS/$name"; then
-  echo "cannot copy executable into app bundle" >&2
+  log_error "无法复制可执行文件到应用包"
   exit 1
 fi
 if ! chmod 755 "$stage/Contents/MacOS/$name"; then
-  echo "cannot set executable permissions: $stage/Contents/MacOS/$name" >&2
+  log_error "无法设置可执行权限：$stage/Contents/MacOS/$name"
   exit 1
 fi
 if ! cp "$icon" "$stage/Contents/Resources/AppIcon.icns"; then
-  echo "cannot copy app icon" >&2
+  log_error "无法复制应用图标"
   exit 1
 fi
 
-version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
-version="${version:-0.0.0}"
 if ! cat > "$stage/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -127,13 +133,13 @@ if ! cat > "$stage/Contents/Info.plist" <<EOF
 </plist>
 EOF
 then
-  echo "cannot write Info.plist" >&2
+  log_error "无法写入 Info.plist"
   exit 1
 fi
 
 if command -v codesign >/dev/null 2>&1; then
   if ! codesign --force --sign - "$stage" >/dev/null 2>&1; then
-    echo "ad-hoc codesign failed: $stage" >&2
+    log_error "临时签名失败：$stage"
     exit 1
   fi
 fi
@@ -143,34 +149,37 @@ fi
 
 zip_stage="$stage_parent/$name.app.zip"
 if ! ditto -c -k --sequesterRsrc --keepParent "$stage" "$zip_stage"; then
-  echo "cannot create zip archive: $zip_stage" >&2
+  log_error "无法生成压缩包：$zip_stage"
   exit 1
 fi
 
 if [ -e "$app" ] || [ -L "$app" ]; then
   backup="$stage_parent/previous.app"
   if ! mv "$app" "$backup"; then
-    echo "cannot replace existing app bundle: $app" >&2
+    log_error "无法替换现有应用包：$app"
     exit 1
   fi
   if ! mv "$stage" "$app"; then
     mv "$backup" "$app" 2>/dev/null || true
-    echo "cannot replace existing app bundle: $app" >&2
+    log_error "无法替换现有应用包：$app"
     exit 1
   fi
 else
   if ! mv "$stage" "$app"; then
-    echo "cannot write app bundle: $app" >&2
+    log_error "无法写入应用包：$app"
     exit 1
   fi
 fi
 if ! mv -f "$zip_stage" "$zip"; then
-  echo "cannot write zip archive: $zip" >&2
+  log_error "无法写入压缩包：$zip"
   exit 1
 fi
 trap - EXIT HUP INT TERM
 cleanup
 
-echo "packaged macOS app bundle: $app"
-echo "packaged zip archive: $zip"
-echo "version: $version, author: Yumih"
+log_info "可执行文件：$binary"
+log_info "应用包：$app"
+log_info "压缩包：$zip"
+log_info "版本：$version"
+log_info "作者：Yumih"
+log_info "平台：macOS $(uname -m)"

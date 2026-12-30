@@ -1,6 +1,8 @@
 pub mod geo_ruleset;
 pub mod mihomo;
+pub mod mmdb;
 pub mod profile;
+pub mod rule_test;
 pub mod singbox;
 pub mod xray;
 

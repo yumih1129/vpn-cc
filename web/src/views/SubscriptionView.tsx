@@ -20,9 +20,15 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { TableEmptyState } from '@/components/table-empty-state'
 import { SubscriptionEmptyIllustration } from '@/components/table-empty-illustrations'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from '@/components/ui/input-group'
 import {
   Item,
   ItemContent,
@@ -40,7 +46,7 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { useAction } from '@/hooks/use-action'
 import { api } from '@/lib/api'
-import { formatBytes } from '@/lib/format'
+import { errorMessage, formatBytes } from '@/lib/format'
 import { toast } from '@/lib/toast'
 import type { SubscriptionTraffic } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -187,6 +193,12 @@ export function SubscriptionView({
   const [url, setUrl] = useState('')
   const [healthUrl, setHealthUrl] = useState(config.healthCheckUrl)
   const [rulesText, setRulesText] = useState(config.rules.join('\n'))
+  const [ruleTestTarget, setRuleTestTarget] = useState('')
+  const [ruleTestResult, setRuleTestResult] = useState<string | null>(null)
+  const [ruleTestMode, setRuleTestMode] = useState<string | null>(null)
+  const [ruleTestChain, setRuleTestChain] = useState<string[]>([])
+  const [ruleTestError, setRuleTestError] = useState<string | null>(null)
+  const [ruleTestBusy, setRuleTestBusy] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [editingTarget, setEditingTarget] = useState<string | null>(null)
@@ -206,12 +218,25 @@ export function SubscriptionView({
 
   const rulesSignature = config.rules.join('\n')
 
+  const clearRuleTestResult = () => {
+    setRuleTestResult(null)
+    setRuleTestMode(null)
+    setRuleTestChain([])
+    setRuleTestError(null)
+  }
+
   useEffect(() => {
-    if (!editing.current.rules) setRulesText(rulesSignature)
+    if (!editing.current.rules) {
+      setRulesText(rulesSignature)
+      clearRuleTestResult()
+    }
   }, [rulesSignature])
   useEffect(() => {
     setHealthUrl(config.healthCheckUrl)
   }, [config.healthCheckUrl])
+  useEffect(() => {
+    clearRuleTestResult()
+  }, [config.coreType])
   useEffect(() => {
     if (
       editingTarget &&
@@ -229,6 +254,7 @@ export function SubscriptionView({
       .filter(Boolean)
 
   const saveRules = async () => {
+    if (ruleTestBusy) return
     const rules = parseLines(rulesText)
     const result = await run('rules-save', () => api.saveRules(rules))
     if (result) {
@@ -237,16 +263,52 @@ export function SubscriptionView({
         : rules.join('\n')
       setRulesText(normalized)
       editing.current.rules = false
+      clearRuleTestResult()
     }
   }
 
   const resetRules = async () => {
+    if (ruleTestBusy) return
     const result = await run('rules-reset', () => api.resetRules())
     if (result) {
       if (Array.isArray(result.rules)) setRulesText(result.rules.join('\n'))
       editing.current.rules = false
+      clearRuleTestResult()
     }
     setConfirmReset(false)
+  }
+
+  const testRules = async () => {
+    const target = ruleTestTarget.trim()
+    if (!target) {
+      clearRuleTestResult()
+      setRuleTestError('请输入测试地址')
+      return
+    }
+    if (ruleTestBusy || busy !== null) return
+    setRuleTestBusy(true)
+    clearRuleTestResult()
+    try {
+      const result = await api.testRules(target, parseLines(rulesText))
+      setRuleTestResult(
+        typeof result.rule === 'string' && result.rule.trim() ? result.rule : '--',
+      )
+      setRuleTestMode(
+        typeof result.outboundMode === 'string' ? result.outboundMode : null,
+      )
+      setRuleTestChain(
+        Array.isArray(result.proxyChain)
+          ? result.proxyChain.filter(
+              (item): item is string => typeof item === 'string' && item.length > 0,
+            )
+          : [],
+      )
+    } catch (error) {
+      clearRuleTestResult()
+      setRuleTestError(errorMessage(error))
+    } finally {
+      setRuleTestBusy(false)
+    }
   }
 
   const applyMode = (mode: 'global' | 'rule') => {
@@ -384,7 +446,7 @@ export function SubscriptionView({
       if (event.ctrlKey) {
         if (event.key.toLowerCase() === 's' && editable === rulesRef.current) {
           event.preventDefault()
-          if (busy === null && rulesDirty) void saveRules()
+          if (busy === null && !ruleTestBusy && rulesDirty) void saveRules()
         }
         return
       }
@@ -468,7 +530,7 @@ export function SubscriptionView({
       }
       if (lower === 'x') {
         event.preventDefault()
-        setConfirmReset(true)
+        if (!ruleTestBusy) setConfirmReset(true)
         return
       }
       if (lower === 's') {
@@ -500,6 +562,7 @@ export function SubscriptionView({
     rulesDirty,
     rulesSignature,
     rulesText,
+    ruleTestBusy,
     status.core.running,
     status.subscription.configured,
     subscriptions.length,
@@ -510,13 +573,12 @@ export function SubscriptionView({
     <div className="space-y-4">
       <Card
         className={cn(
-          'gap-0',
           activeField === 'subscription' && 'border-primary/50 ring-2 ring-primary/20',
         )}
       >
-        <CardHeader className="pb-2">
+        <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <Rss className="h-4 w-4" /> 订阅列表
+            <Rss className="h-4 w-4 text-muted-foreground" /> 订阅列表
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -524,7 +586,7 @@ export function SubscriptionView({
             <span className="shrink-0 text-muted-foreground">当前订阅：</span>
             <span
               className={cn(
-                'truncate font-mono text-xs',
+                'truncate font-mono',
                 !status.subscription.configured && 'text-muted-foreground',
               )}
               title={config.subscriptionUrl || undefined}
@@ -543,7 +605,7 @@ export function SubscriptionView({
                 onFocus={() => setActiveField(null)}
                 onChange={(event) => setUrl(event.target.value)}
                 placeholder="https://example.com/subscription"
-                className="pl-8 font-mono text-xs"
+                className="pl-8 font-mono"
                 disabled={busy !== null}
               />
             </div>
@@ -597,7 +659,9 @@ export function SubscriptionView({
                       <span
                         className={cn(
                           'inline-flex shrink-0 items-center',
-                          isCurrent ? 'text-emerald-500' : 'text-muted-foreground/60',
+                          isCurrent
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-muted-foreground/60',
                         )}
                         title={isCurrent ? '当前订阅' : '未选中'}
                       >
@@ -752,7 +816,7 @@ export function SubscriptionView({
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <Route className="h-4 w-4" /> 代理模式
+            <Route className="h-4 w-4 text-muted-foreground" /> 代理模式
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
@@ -792,46 +856,153 @@ export function SubscriptionView({
           activeField === 'rules' && 'border-primary/50 ring-2 ring-primary/20',
         )}
       >
-        <ItemHeader className="basis-auto flex-wrap">
+        <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <ListFilter className="h-4 w-4" /> 分流规则
+            <ListFilter className="h-4 w-4 text-muted-foreground" /> 分流规则
           </ItemTitle>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              disabled={busy !== null}
-              onClick={() => setConfirmReset(true)}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              {busy === 'rules-reset' ? '重置中…' : '重置'}
-            </Button>
-            <Button
-              disabled={busy !== null || !rulesDirty}
-              onClick={() => void saveRules()}
-            >
-              <Save className="h-3.5 w-3.5" />
-              {busy === 'rules-save' ? '保存中…' : '保存'}
-            </Button>
-          </div>
         </ItemHeader>
         <ItemContent>
-          <div className="overflow-hidden rounded-2xl border border-transparent bg-input/50 focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-medium">规则列表</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                disabled={busy !== null || ruleTestBusy}
+                onClick={() => setConfirmReset(true)}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {busy === 'rules-reset' ? '重置中…' : '重置'}
+              </Button>
+              <Button
+                disabled={busy !== null || ruleTestBusy || !rulesDirty}
+                onClick={() => void saveRules()}
+              >
+                <Save className="h-3.5 w-3.5" />
+                {busy === 'rules-save' ? '保存中…' : '保存'}
+              </Button>
+            </div>
+          </div>
+          <div className="mt-2 overflow-hidden rounded-2xl border border-transparent bg-input/50 focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/30">
             <Textarea
               ref={rulesRef}
               value={rulesText}
               onFocus={() => setActiveField(null)}
               onChange={(event) => {
                 setRulesText(event.target.value)
+                clearRuleTestResult()
                 editing.current.rules = true
               }}
-              disabled={busy === 'rules-save' || busy === 'rules-reset'}
-              className="max-h-[420px] min-h-[220px] overflow-y-auto rounded-none border-0 bg-transparent font-mono text-[12px] leading-relaxed focus-visible:ring-0"
+              disabled={busy === 'rules-save' || busy === 'rules-reset' || ruleTestBusy}
+              className="max-h-[420px] min-h-[220px] overflow-y-auto rounded-none border-0 bg-transparent font-mono leading-relaxed focus-visible:ring-0"
               spellCheck={false}
             />
           </div>
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>共 {parseLines(rulesText).length} 条</span>
             <span>每行一条规则，保存后立即生效</span>
+          </div>
+
+          <div className="mt-4">
+            <div className="text-sm font-medium">分流测试</div>
+            <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <label
+                  htmlFor="rule-test-target"
+                  className="shrink-0 text-sm text-muted-foreground"
+                >
+                  测试地址：
+                </label>
+                <InputGroup className="min-w-0 flex-1">
+                  <InputGroupInput
+                    id="rule-test-target"
+                    value={ruleTestTarget}
+                    onChange={(event) => {
+                      setRuleTestTarget(event.target.value)
+                      clearRuleTestResult()
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        void testRules()
+                      }
+                    }}
+                    placeholder="输入域名或 IP，例如 api.example.com"
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={ruleTestBusy || busy !== null}
+                  />
+                  <InputGroupAddon align="inline-end">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => void testRules()}
+                      disabled={ruleTestBusy || busy !== null}
+                    >
+                      {ruleTestBusy ? '测试中…' : '测试'}
+                    </Button>
+                  </InputGroupAddon>
+                </InputGroup>
+              </div>
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 text-sm text-muted-foreground">出口模式：</span>
+                <div className="flex min-h-8 min-w-0 items-center">
+                  {ruleTestMode ? (
+                    <Badge
+                      variant={
+                        ruleTestMode === 'REJECT'
+                          ? 'destructive'
+                          : ruleTestMode === 'PROXY'
+                            ? 'outline'
+                            : 'secondary'
+                      }
+                      className={cn(
+                        ruleTestMode === 'PROXY' &&
+                          'border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-400',
+                      )}
+                    >
+                      {ruleTestMode}
+                    </Badge>
+                  ) : (
+                    <span className="text-sm text-muted-foreground">--</span>
+                  )}
+                </div>
+              </div>
+              <div className="flex min-w-0 items-start gap-2 text-sm">
+                <span className="shrink-0 text-muted-foreground">命中规则：</span>
+                <span
+                  className={cn(
+                    'min-w-0 break-all',
+                    ruleTestError
+                      ? 'text-destructive'
+                      : ruleTestResult && ruleTestResult !== '--'
+                        ? 'font-mono'
+                        : 'text-muted-foreground',
+                  )}
+                >
+                  {ruleTestError
+                    ? `错误：${ruleTestError}`
+                    : ruleTestBusy
+                      ? '测试中…'
+                      : (ruleTestResult ?? '--')}
+                </span>
+              </div>
+              <div className="flex min-w-0 items-start gap-2 text-sm">
+                <span className="shrink-0 text-muted-foreground">代理链路：</span>
+                <span
+                  className={cn(
+                    'min-w-0 break-all',
+                    ruleTestChain.length > 0 && !ruleTestBusy && !ruleTestError
+                      ? 'font-mono'
+                      : 'text-muted-foreground',
+                  )}
+                >
+                  {ruleTestBusy || ruleTestError || ruleTestChain.length === 0
+                    ? '--'
+                    : ruleTestChain.join(' → ')}
+                </span>
+              </div>
+            </div>
           </div>
         </ItemContent>
       </Item>
@@ -845,7 +1016,7 @@ export function SubscriptionView({
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <Timer className="h-4 w-4" /> 延迟检测
+            <Timer className="h-4 w-4 text-muted-foreground" /> 延迟检测
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
@@ -890,7 +1061,7 @@ export function SubscriptionView({
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <Globe2 className="h-4 w-4" /> 探测地址
+            <Globe2 className="h-4 w-4 text-muted-foreground" /> 探测地址
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
@@ -904,7 +1075,7 @@ export function SubscriptionView({
                 onFocus={() => setActiveField(null)}
                 onChange={(event) => setHealthUrl(event.target.value)}
                 placeholder="http://www.gstatic.com/generate_204"
-                className="pl-8 font-mono text-xs"
+                className="pl-8 font-mono"
                 disabled={busy !== null}
               />
             </div>
@@ -936,7 +1107,7 @@ export function SubscriptionView({
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <RefreshCw className="h-4 w-4" /> 定时刷新
+            <RefreshCw className="h-4 w-4 text-muted-foreground" /> 定时刷新
           </ItemTitle>
         </ItemHeader>
         <ItemContent>

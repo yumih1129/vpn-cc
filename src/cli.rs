@@ -3594,6 +3594,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "switched": outcome.switched,
                         "started": outcome.started,
                         "fallbackToSystemProxy": outcome.fallback_to_system_proxy,
+                        "nodeSwitchError": outcome.node_switch_error.as_deref(),
                         "path": expected.display().to_string(),
                         "fileStatus": file_status,
                         "fileStatusLabel": file_status.label(),
@@ -3623,6 +3624,9 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     }
                 }
                 if !json {
+                    if let Some(error) = outcome.node_switch_error {
+                        eprintln!("{error}");
+                    }
                     if let Some(notice) = node_notice {
                         println!("{notice}");
                     }

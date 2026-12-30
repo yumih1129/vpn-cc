@@ -4,16 +4,18 @@ use ratatui::widgets::{Block, Cell, Padding, Row, Table};
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::config::ProxyMode;
 use crate::ui::widgets::{self, table};
 
-const COLUMNS: [Constraint; 7] = [
-    Constraint::Percentage(28),
-    Constraint::Percentage(18),
-    Constraint::Percentage(7),
-    Constraint::Percentage(25),
-    Constraint::Percentage(8),
-    Constraint::Percentage(8),
-    Constraint::Percentage(8),
+const COLUMNS: [Constraint; 8] = [
+    Constraint::Percentage(22),
+    Constraint::Percentage(13),
+    Constraint::Percentage(6),
+    Constraint::Percentage(24),
+    Constraint::Percentage(17),
+    Constraint::Percentage(6),
+    Constraint::Percentage(6),
+    Constraint::Percentage(6),
 ];
 
 pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -43,7 +45,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             let chain_text = if row.chains.is_empty() {
                 "—".to_string()
             } else {
-                row.chains.join(" → ")
+                row.chains
+                    .iter()
+                    .map(|chain| proxy_node_label(chain))
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            };
+            let (rule_text, rule_style) = if app.status.proxy_mode == ProxyMode::Global {
+                (
+                    "全局代理".to_string(),
+                    Style::default().fg(theme.muted),
+                )
+            } else if let Some(rule) = row
+                .rule
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                (rule.to_string(), Style::default().fg(theme.fg))
+            } else {
+                ("--".to_string(), Style::default().fg(theme.muted))
             };
             Row::new(vec![
                 Cell::from(widgets::truncate_width(
@@ -52,9 +73,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 )),
                 Cell::from(widgets::truncate_width(&row.process, widths[1] as usize)),
                 Cell::from(row.network.clone()),
+                Cell::from(widgets::truncate_width(&rule_text, widths[3] as usize))
+                    .style(rule_style),
                 Cell::from(widgets::truncate_width(
                     &chain_text,
-                    widths[3] as usize,
+                    widths[4] as usize,
                 )),
                 Cell::from(if app.conns.bytes_known {
                     widgets::format_bytes(row.download)
@@ -76,7 +99,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             "目标地址",
             "进程",
             "网络",
-            "代理链路",
+            "命中规则",
+            "代理节点",
             "下载",
             "上传",
             "开始时间",
@@ -101,6 +125,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     };
     app.conn_table.select(selected);
     frame.render_stateful_widget(table, chunks[1], &mut app.conn_table);
+}
+
+fn proxy_node_label(chain: &str) -> String {
+    match chain.trim().to_ascii_uppercase().as_str() {
+        "DIRECT" | "PASS" | "COMPATIBLE" => "直连".to_string(),
+        "REJECT" | "REJECT-DROP" | "REJECT-TINYGIF" => "拒绝".to_string(),
+        _ => chain.trim().to_string(),
+    }
 }
 
 fn column_widths(area_width: u16) -> Vec<u16> {

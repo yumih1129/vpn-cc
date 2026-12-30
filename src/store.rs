@@ -16,6 +16,68 @@ use crate::subscription::id::next_subscription_id;
 use crate::subscription::userinfo::SubscriptionTraffic;
 use crate::subscription::SubResult;
 
+#[derive(Clone, Debug)]
+pub struct RuleTestResult {
+    pub rule: Option<String>,
+    pub outbound_mode: Option<String>,
+    pub proxy_chain: Vec<String>,
+}
+
+struct RuleSourcePair {
+    runtime: String,
+    original: String,
+}
+
+fn rule_source_pairs(rules: Vec<String>, source_lines: &[String]) -> Vec<RuleSourcePair> {
+    rules
+        .into_iter()
+        .enumerate()
+        .map(|(index, runtime)| {
+            let original = source_lines
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| runtime.clone());
+            RuleSourcePair { runtime, original }
+        })
+        .collect()
+}
+
+fn apply_effective_rule_pairs(pairs: Vec<RuleSourcePair>, block_ads: bool) -> Vec<RuleSourcePair> {
+    let mut last_match = None;
+    let mut output = Vec::new();
+    for pair in pairs {
+        if crate::config::is_match_rule(&pair.runtime) {
+            if last_match.is_none() {
+                last_match = Some(pair);
+            }
+        } else {
+            output.push(pair);
+        }
+    }
+    match last_match {
+        Some(pair) => output.push(pair),
+        None => output.push(RuleSourcePair {
+            runtime: crate::config::DEFAULT_FALLBACK.to_string(),
+            original: crate::config::DEFAULT_FALLBACK.to_string(),
+        }),
+    }
+    if block_ads
+        && output.len() < crate::config::MAX_RULES
+        && !output
+            .iter()
+            .any(|pair| pair.runtime.trim().eq_ignore_ascii_case(crate::config::ADS_RULE))
+    {
+        output.insert(
+            0,
+            RuleSourcePair {
+                runtime: crate::config::ADS_RULE.to_string(),
+                original: crate::config::ADS_RULE.to_string(),
+            },
+        );
+    }
+    output
+}
+
 pub fn now_iso() -> String {
     chrono::Local::now()
         .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
@@ -1771,6 +1833,178 @@ impl Store {
         self.persist(previous)
     }
 
+    pub fn test_rules(
+        &self,
+        raw: &[String],
+        target: &str,
+        runtime_dir: &Path,
+    ) -> AppResult<RuleTestResult> {
+        let settings = &self.settings;
+        let kind = settings.core_type;
+        let profile_yaml = settings.profile_yaml.as_deref();
+        let source_lines: Vec<String> = raw
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        let mut pairs = if kind == CoreKind::Mihomo && profile_yaml.is_some() && !settings.rules_override
+        {
+            let profile_rules = profile_yaml
+                .map(crate::config::profile::extract_rules)
+                .unwrap_or_default();
+            if !profile_rules.is_empty() && source_lines == settings.rules {
+                let mut pairs: Vec<RuleSourcePair> = profile_rules
+                    .into_iter()
+                    .map(|rule| RuleSourcePair {
+                        runtime: rule.clone(),
+                        original: rule,
+                    })
+                    .collect();
+                if !pairs
+                    .iter()
+                    .any(|pair| crate::config::is_match_rule(&pair.runtime))
+                {
+                    pairs.push(RuleSourcePair {
+                        runtime: crate::config::DEFAULT_FALLBACK.to_string(),
+                        original: crate::config::DEFAULT_FALLBACK.to_string(),
+                    });
+                }
+                pairs
+            } else {
+                let normalized = crate::config::profile::normalize_rules(raw)?;
+                apply_effective_rule_pairs(
+                    rule_source_pairs(normalized, &source_lines),
+                    settings.block_ads,
+                )
+            }
+        } else {
+            let normalized = if profile_yaml.is_some() {
+                crate::config::profile::normalize_rules(raw)?
+            } else {
+                Self::validate_rules_for_settings(settings, raw)?
+            };
+            apply_effective_rule_pairs(
+                rule_source_pairs(normalized, &source_lines),
+                settings.block_ads,
+            )
+        };
+        if let Some(profile_yaml) = profile_yaml {
+            if kind != CoreKind::Mihomo {
+                let proxy_names: Vec<String> =
+                    settings.proxies.iter().map(|proxy| proxy.name.clone()).collect();
+                let runtime_rules: Vec<String> =
+                    pairs.iter().map(|pair| pair.runtime.clone()).collect();
+                let adapted = crate::config::profile::adapt_rules_with_sources_for_core_with_nodes(
+                    kind,
+                    &runtime_rules,
+                    profile_yaml,
+                    &proxy_names,
+                );
+                let previous_pairs = std::mem::take(&mut pairs);
+                pairs = adapted
+                    .into_iter()
+                    .map(|(source_index, runtime)| {
+                        let original = source_index
+                            .and_then(|index| {
+                                previous_pairs
+                                    .get(index)
+                                    .map(|pair| pair.original.clone())
+                            })
+                            .unwrap_or_else(|| runtime.clone());
+                        RuleSourcePair { runtime, original }
+                    })
+                    .collect();
+            }
+        }
+        if kind == CoreKind::Xray {
+            for pair in &mut pairs {
+                if let Some(runtime) =
+                    crate::config::xray::without_no_resolve(std::slice::from_ref(&pair.runtime))
+                        .into_iter()
+                        .next()
+                {
+                    pair.runtime = runtime;
+                }
+            }
+        }
+        let runtime_rules: Vec<String> = pairs.iter().map(|pair| pair.runtime.clone()).collect();
+        let Some(matched) = crate::config::rule_test::test_rule_match_for_core(
+            &runtime_rules,
+            target,
+            runtime_dir,
+            Some(kind),
+        )?
+        else {
+            return Ok(RuleTestResult {
+                rule: None,
+                outbound_mode: None,
+                proxy_chain: Vec::new(),
+            });
+        };
+        let rule = pairs
+            .get(matched.index)
+            .map(|pair| pair.original.clone())
+            .or_else(|| runtime_rules.get(matched.index).cloned());
+        let (outbound_mode, proxy_chain) = self.rule_test_outbound(&matched.outbound);
+        Ok(RuleTestResult {
+            rule,
+            outbound_mode,
+            proxy_chain,
+        })
+    }
+
+    fn rule_test_outbound(&self, outbound: &str) -> (Option<String>, Vec<String>) {
+        let trimmed = outbound.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        match upper.as_str() {
+            "" => (None, Vec::new()),
+            "DIRECT" | "PASS" | "COMPATIBLE" => {
+                (Some("DIRECT".to_string()), vec!["直连".to_string()])
+            }
+            "REJECT" | "REJECT-DROP" | "REJECT-TINYGIF" => {
+                (Some("REJECT".to_string()), vec!["拒绝".to_string()])
+            }
+            _ => {
+                if upper != "PROXY"
+                    && self
+                        .settings
+                        .proxies
+                        .iter()
+                        .any(|proxy| proxy.name.trim() == trimmed)
+                {
+                    return (Some("PROXY".to_string()), vec![trimmed.to_string()]);
+                }
+                let default_node = self.settings.selected_node.trim();
+                let backup_node = self.settings.backup_node.trim();
+                let active_node = if default_node.is_empty() {
+                    String::new()
+                } else {
+                    crate::failover::read_state(self.file_path())
+                        .active_node
+                        .filter(|node| {
+                            !backup_node.is_empty()
+                                && (node == default_node || node == backup_node)
+                        })
+                        .unwrap_or_else(|| default_node.to_string())
+                };
+                let target = if upper == "PROXY" {
+                    "PROXY".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+                let mut chain = Vec::new();
+                if !active_node.is_empty() && active_node != target {
+                    chain.push(active_node);
+                }
+                if !target.is_empty() {
+                    chain.push(target);
+                }
+                (Some("PROXY".to_string()), chain)
+            }
+        }
+    }
+
     pub fn set_rules(&mut self, raw: &[String]) -> AppResult<Vec<String>> {
         let rules = if self.settings.profile_yaml.is_some() {
             crate::config::profile::normalize_rules(raw)?
@@ -3127,6 +3361,134 @@ mod tests {
             .expect("保存运行时节点出口");
         assert_eq!(rules, vec!["MATCH,DIRECT (2)".to_string()]);
         assert_eq!(store.settings().rules, rules);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_test_preserves_original_rule_and_returns_outbound_chain() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-store-rule-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
+        let mut settings = store.settings().clone();
+        settings.core_type = CoreKind::Xray;
+        settings.selected_node = "日本02".to_string();
+        replace_settings_for_test(&mut store, settings).expect("保存设置");
+        let raw = vec![
+            "DOMAIN-SUFFIX,example.com,DIRECT".to_string(),
+            "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve".to_string(),
+            "MATCH,PROXY".to_string(),
+        ];
+
+        let domain = store
+            .test_rules(&raw, "api.example.com", &dir)
+            .expect("域名测试");
+        assert_eq!(
+            domain.rule.as_deref(),
+            Some("DOMAIN-SUFFIX,example.com,DIRECT")
+        );
+        assert_eq!(domain.outbound_mode.as_deref(), Some("DIRECT"));
+        assert_eq!(domain.proxy_chain, vec!["直连".to_string()]);
+
+        let ip = store
+            .test_rules(&raw, "10.1.2.3", &dir)
+            .expect("IP 规则测试");
+        assert_eq!(
+            ip.rule.as_deref(),
+            Some("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
+        );
+        assert_eq!(ip.outbound_mode.as_deref(), Some("DIRECT"));
+
+        let fallback = store
+            .test_rules(&raw, "other.invalid", &dir)
+            .expect("兜底规则测试");
+        assert_eq!(fallback.rule.as_deref(), Some("MATCH,PROXY"));
+        assert_eq!(fallback.outbound_mode.as_deref(), Some("PROXY"));
+        assert_eq!(
+            fallback.proxy_chain,
+            vec!["日本02".to_string(), "PROXY".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_test_explicit_node_target_uses_only_node_chain() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-store-rule-test-node-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
+        let mut settings = store.settings().clone();
+        settings.core_type = CoreKind::Xray;
+        settings.selected_node = "其他".to_string();
+        for name in ["日本02", "其他"] {
+            settings.proxies.push(Proxy {
+                name: name.to_string(),
+                kind: "http".to_string(),
+                server: "example.com".to_string(),
+                port: 443,
+                options: std::collections::BTreeMap::new(),
+            });
+        }
+        replace_settings_for_test(&mut store, settings).expect("保存节点");
+        let raw = vec![
+            "DOMAIN-SUFFIX,node.example,日本02".to_string(),
+            "MATCH,PROXY".to_string(),
+        ];
+        let node = store
+            .test_rules(&raw, "a.node.example", &dir)
+            .expect("显式节点测试");
+        assert_eq!(
+            node.rule.as_deref(),
+            Some("DOMAIN-SUFFIX,node.example,日本02")
+        );
+        assert_eq!(node.proxy_chain, vec!["日本02".to_string()]);
+        let fallback = store
+            .test_rules(&raw, "other.invalid", &dir)
+            .expect("默认节点测试");
+        assert_eq!(
+            fallback.proxy_chain,
+            vec!["其他".to_string(), "PROXY".to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_test_profile_unsupported_rule_returns_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-store-rule-test-profile-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("创建临时目录");
+        let mut store = Store::load(None, Some(dir.as_path())).expect("加载设置");
+        let mut settings = store.settings().clone();
+        settings.core_type = CoreKind::Mihomo;
+        let profile_yaml = "rules:\n  - DOMAIN-SUFFIX,example.com,DIRECT\n  - RULE-SET,ads,REJECT\n  - MATCH,PROXY\n";
+        settings.profile_yaml = Some(profile_yaml.to_string());
+        settings.rules = crate::config::profile::normalize_rules(
+            &crate::config::profile::extract_rules(profile_yaml),
+        )
+        .expect("规范化 profile 规则");
+        settings.rules_override = false;
+        replace_settings_for_test(&mut store, settings).expect("保存 profile 配置");
+        let raw = store.settings().rules.clone();
+        let matched = store
+            .test_rules(&raw, "a.example.com", &dir)
+            .expect("命中前序规则");
+        assert_eq!(
+            matched.rule.as_deref(),
+            Some("DOMAIN-SUFFIX,example.com,DIRECT")
+        );
+        let error = store
+            .test_rules(&raw, "other.invalid", &dir)
+            .expect_err("RULE-SET 应返回不支持提示");
+        assert!(error.message.contains("分流测试"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -92,16 +92,18 @@ pub enum SubscriptionField {
     Subscription,
     Mode,
     Rules,
+    RuleTest,
     DelayTest,
     HealthCheck,
     SubscriptionRefresh,
 }
 
 impl SubscriptionField {
-    pub const ALL: [SubscriptionField; 6] = [
+    pub const ALL: [SubscriptionField; 7] = [
         SubscriptionField::Subscription,
         SubscriptionField::Mode,
         SubscriptionField::Rules,
+        SubscriptionField::RuleTest,
         SubscriptionField::DelayTest,
         SubscriptionField::HealthCheck,
         SubscriptionField::SubscriptionRefresh,
@@ -344,6 +346,10 @@ pub enum AppCommand {
     SetCaptureMode(CaptureMode),
     SaveRules(Vec<String>),
     ResetRules,
+    TestRules {
+        target: String,
+        rules: Vec<String>,
+    },
     SetCoreKind(CoreKind),
     SetCoreDir(String),
     SetStorageField {
@@ -367,6 +373,15 @@ pub struct UpdateCheckOutcome {
     pub failed_latest: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct RuleTestOutcome {
+    pub target: String,
+    pub rule: Option<String>,
+    pub outbound_mode: Option<String>,
+    pub proxy_chain: Vec<String>,
+    pub error: Option<String>,
+}
+
 pub struct BackgroundResult {
     pub level: ToastLevel,
     pub message: String,
@@ -381,6 +396,7 @@ pub struct BackgroundResult {
     pub update_versions: Option<UpdateCheckOutcome>,
     pub rules_saved: bool,
     pub core_kind_changed: bool,
+    pub rule_test: Option<RuleTestOutcome>,
 }
 
 pub type BackgroundFuture = Pin<Box<dyn Future<Output = BackgroundResult> + Send>>;
@@ -446,6 +462,13 @@ pub struct App {
     pub subscription_selected: usize,
     pub rules_text: String,
     pub rules_editing: bool,
+    pub rule_test_target: String,
+    pub rule_test_result: Option<String>,
+    pub rule_test_mode: Option<String>,
+    pub rule_test_chain: Vec<String>,
+    pub rule_test_error: Option<String>,
+    pub rule_test_editing: bool,
+    pub rule_test_pending: bool,
     rules_pending_save: Option<String>,
     pub rules_cursor: usize,
     pub rules_goal_column: Option<usize>,
@@ -531,6 +554,13 @@ impl App {
             subscription_selected: 0,
             rules_text: String::new(),
             rules_editing: false,
+            rule_test_target: String::new(),
+            rule_test_result: None,
+            rule_test_mode: None,
+            rule_test_chain: Vec::new(),
+            rule_test_error: None,
+            rule_test_editing: false,
+            rule_test_pending: false,
             rules_pending_save: None,
             rules_cursor: 0,
             rules_goal_column: None,
@@ -599,18 +629,29 @@ impl App {
         if state == self.failover {
             return false;
         }
-        let was_alert = self.failover.has_alert();
+        let previous_alert = self.failover.alert_signature();
         self.failover = state;
-        if self.failover.has_alert() && !was_alert {
+        let next_alert = self.failover.alert_signature();
+        if next_alert.is_some() && next_alert != previous_alert {
             self.push_toast(ToastLevel::Error, self.failover.alert_message());
         }
         true
     }
 
     pub fn handle_core_kind_changed(&mut self) {
+        let failover = {
+            let store = lock_store(&self.store);
+            crate::failover::read_state(store.file_path())
+        };
+        self.failover = failover;
         self.reset_core_runtime_state();
         self.reload_core_stamp();
         self.invalidate_lan();
+        self.rule_test_result = None;
+        self.rule_test_mode = None;
+        self.rule_test_chain.clear();
+        self.rule_test_error = None;
+        self.rule_test_pending = false;
     }
 
     pub fn sync_external_status(&mut self, status: CoreStatus) -> bool {
@@ -733,7 +774,29 @@ impl App {
         if let Some(failed) = result.install_failed {
             self.install_failed.push(failed);
         }
+        if let Some(outcome) = result.rule_test.take() {
+            if outcome.target == self.rule_test_target.trim() {
+                self.rule_test_pending = false;
+                if let Some(error) = outcome.error {
+                    self.rule_test_error = Some(error);
+                    self.rule_test_result = None;
+                    self.rule_test_mode = None;
+                    self.rule_test_chain.clear();
+                } else {
+                    self.rule_test_error = None;
+                    self.rule_test_result =
+                        Some(outcome.rule.unwrap_or_else(|| "--".to_string()));
+                    self.rule_test_mode = outcome.outbound_mode;
+                    self.rule_test_chain = outcome.proxy_chain;
+                }
+            }
+        }
         if result.rules_saved {
+            self.rule_test_result = None;
+            self.rule_test_mode = None;
+            self.rule_test_chain.clear();
+            self.rule_test_error = None;
+            self.rule_test_pending = false;
             let current = self.rules_text.clone();
             match self.rules_pending_save.take() {
                 Some(snapshot) if snapshot == current => {
@@ -1444,6 +1507,9 @@ impl App {
         if self.health_check_editing {
             return self.handle_health_check_edit(key);
         }
+        if self.rule_test_editing {
+            return self.handle_rule_test_edit(key);
+        }
         if self.rules_editing {
             return self.handle_rules_edit(key);
         }
@@ -1658,6 +1724,83 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    fn clear_rule_test_output(&mut self) {
+        self.rule_test_result = None;
+        self.rule_test_mode = None;
+        self.rule_test_chain.clear();
+        self.rule_test_error = None;
+    }
+
+    fn handle_rule_test_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        match key.code {
+            KeyCode::Esc => {
+                self.rule_test_editing = false;
+            }
+            KeyCode::Enter => {
+                let target = self.rule_test_target.trim().to_string();
+                if target.is_empty() {
+                    self.push_toast(ToastLevel::Error, "请输入测试地址".to_string());
+                    return Vec::new();
+                }
+                if self.rule_test_pending {
+                    return Vec::new();
+                }
+                self.rule_test_editing = false;
+                self.rule_test_target = target.clone();
+                self.clear_rule_test_output();
+                self.rule_test_pending = true;
+                let rules: Vec<String> = editor::split_lines(&self.rules_text)
+                    .iter()
+                    .map(|line| line.trim().to_string())
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                return vec![AppCommand::TestRules { target, rules }];
+            }
+            KeyCode::Backspace => {
+                self.rule_test_target.pop();
+                self.rule_test_pending = false;
+                self.clear_rule_test_output();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.rule_test_target.clear();
+                self.rule_test_pending = false;
+                self.clear_rule_test_output();
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !character.is_control()
+                    && self.rule_test_target.chars().count() < 2048 =>
+            {
+                self.rule_test_target.push(character);
+                self.rule_test_pending = false;
+                self.clear_rule_test_output();
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn start_rule_test(&mut self) -> Vec<AppCommand> {
+        let target = self.rule_test_target.trim().to_string();
+        if target.is_empty() {
+            self.push_toast(ToastLevel::Error, "请输入测试地址".to_string());
+            return Vec::new();
+        }
+        if self.rule_test_pending {
+            return Vec::new();
+        }
+        self.rule_test_editing = false;
+        self.rule_test_target = target.clone();
+        self.clear_rule_test_output();
+        self.rule_test_pending = true;
+        let rules: Vec<String> = editor::split_lines(&self.rules_text)
+            .iter()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        vec![AppCommand::TestRules { target, rules }]
     }
 
     fn handle_rules_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
@@ -1886,6 +2029,12 @@ impl App {
                     return vec![AppCommand::RefreshAllSubscriptions];
                 }
             }
+            KeyCode::Char('t')
+                if self.subscription_focus == SubscriptionField::RuleTest
+                    && !has_refresh_modifier(&key) =>
+            {
+                return self.start_rule_test();
+            }
             KeyCode::Left => match self.subscription_focus {
                 SubscriptionField::Mode => {
                     if let Some(mode) = self.previous_mode() {
@@ -1945,11 +2094,23 @@ impl App {
                     self.health_check_input = self.saved_health_check_url();
                 }
                 SubscriptionField::Rules => {
-                    self.rules_text = self.saved_rules_text();
-                    self.rules_cursor = editor::char_len(&self.rules_text);
-                    self.rules_goal_column = None;
-                    self.rules_scroll = 0;
-                    self.rules_editing = true;
+                    if self.rule_test_pending {
+                        self.push_toast(
+                            ToastLevel::Info,
+                            "分流测试进行中，请稍候".to_string(),
+                        );
+                    } else {
+                        self.rules_text = self.saved_rules_text();
+                        self.rules_cursor = editor::char_len(&self.rules_text);
+                        self.rules_goal_column = None;
+                        self.rules_scroll = 0;
+                        self.rules_editing = true;
+                    }
+                }
+                SubscriptionField::RuleTest => {
+                    if !self.rule_test_pending {
+                        self.rule_test_editing = true;
+                    }
                 }
             },
             KeyCode::Char('a') if self.subscription_focus == SubscriptionField::Subscription => {
@@ -2004,7 +2165,16 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('x') => self.confirm = Some(ConfirmAction::ResetRules),
+            KeyCode::Char('x') => {
+                if self.rule_test_pending {
+                    self.push_toast(
+                        ToastLevel::Info,
+                        "分流测试进行中，请稍候".to_string(),
+                    );
+                } else {
+                    self.confirm = Some(ConfirmAction::ResetRules);
+                }
+            }
             _ => {}
         }
         Vec::new()
@@ -2036,6 +2206,13 @@ impl App {
             }
             KeyCode::Up | KeyCode::Char('k') => self.core_focus = self.core_focus.previous(),
             KeyCode::Left | KeyCode::Right if self.core_focus == CoreField::Kind => {
+                if self.rule_test_pending {
+                    self.push_toast(
+                        ToastLevel::Info,
+                        "分流测试进行中，暂不能切换核心类型".to_string(),
+                    );
+                    return Vec::new();
+                }
                 let current = self.current_core_kind();
                 let next = if key.code == KeyCode::Left {
                     current.previous()
@@ -2046,7 +2223,14 @@ impl App {
             }
             KeyCode::Enter => match self.core_focus {
                 CoreField::Kind => {
-                    return vec![AppCommand::SetCoreKind(self.current_core_kind().next())];
+                    if self.rule_test_pending {
+                        self.push_toast(
+                            ToastLevel::Info,
+                            "分流测试进行中，暂不能切换核心类型".to_string(),
+                        );
+                    } else {
+                        return vec![AppCommand::SetCoreKind(self.current_core_kind().next())];
+                    }
                 }
                 CoreField::Dir => {
                     if self.core_locked("修改核心目录") {
@@ -2954,6 +3138,14 @@ impl App {
                     self.action_lock.clone(),
                 )));
             }
+            AppCommand::TestRules { target, rules } => {
+                return Ok(CommandOutcome::Background(background_test_rules(
+                    core,
+                    self.store.clone(),
+                    target,
+                    rules,
+                )));
+            }
             AppCommand::SetCoreKind(kind) => {
                 let guard = match self.action_lock.clone().try_lock_owned() {
                     Ok(guard) => guard,
@@ -3225,6 +3417,7 @@ fn background_result(
         update_versions: None,
         rules_saved: false,
         core_kind_changed: false,
+        rule_test: None,
     }
 }
 
@@ -3285,6 +3478,7 @@ pub fn background_probe_version(core: Arc<MihomoCore>) -> BackgroundFuture {
             update_versions: None,
             rules_saved: false,
             core_kind_changed: false,
+            rule_test: None,
         }
     })
 }
@@ -3305,6 +3499,7 @@ pub fn background_detect_platform() -> BackgroundFuture {
             update_versions: None,
             rules_saved: false,
             core_kind_changed: false,
+            rule_test: None,
         }
     })
 }
@@ -3325,6 +3520,7 @@ pub fn background_probe_mirrors(mirrors: Vec<String>) -> BackgroundFuture {
             update_versions: None,
             rules_saved: false,
             core_kind_changed: false,
+            rule_test: None,
         }
     })
 }
@@ -3385,6 +3581,7 @@ pub fn background_check_updates(core: Arc<MihomoCore>) -> BackgroundFuture {
             }),
             rules_saved: false,
             core_kind_changed: false,
+            rule_test: None,
         }
     })
 }
@@ -3457,7 +3654,7 @@ fn background_switch_core_kind(
         };
         let expected = core.core_file_target(kind);
         let file_status = asset::core_file(&expected);
-        let message = if !outcome.switched {
+        let mut message = if !outcome.switched {
             format!("当前已是核心类型：{}", kind.label())
         } else if outcome.started {
             if outcome.fallback_to_system_proxy {
@@ -3478,7 +3675,25 @@ fn background_switch_core_kind(
                 expected.display()
             )
         };
-        let mut result = background_result(ToastLevel::Success, message, true);
+        if let Some(error) = &outcome.node_switch_error {
+            message.push_str(&format!("；{error}"));
+        }
+        let failover_alert = if outcome.started {
+            let store = core.store();
+            let guard = lock_store(&store);
+            let state = crate::failover::read_state(guard.file_path());
+            state.both_unavailable.then(|| state.alert_message())
+        } else {
+            None
+        };
+        if let Some(alert) = &failover_alert {
+            message.push_str(&format!("；{alert}"));
+        }
+        let mut result = if outcome.node_switch_error.is_some() || failover_alert.is_some() {
+            background_result(ToastLevel::Error, message, true)
+        } else {
+            background_result(ToastLevel::Success, message, true)
+        };
         result.core_kind_changed = true;
         result
     })
@@ -3788,6 +4003,65 @@ fn background_reset_rules(
             }
             Err(error) => background_result(ToastLevel::Error, error.message, false),
         }
+    })
+}
+
+fn background_test_rules(
+    core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
+    target: String,
+    rules: Vec<String>,
+) -> BackgroundFuture {
+    Box::pin(async move {
+        let rule_test_guard = match core.begin_rule_test() {
+            Ok(guard) => guard,
+            Err(error) => {
+                let mut result = background_result(ToastLevel::Info, "", false);
+                result.rule_test = Some(RuleTestOutcome {
+                    target,
+                    rule: None,
+                    outbound_mode: None,
+                    proxy_chain: Vec::new(),
+                    error: Some(error.message),
+                });
+                return result;
+            }
+        };
+        let runtime_dir = paths::runtime_dir();
+        let target_for_task = target.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut store = lock_store(&store);
+            if store.needs_reload() {
+                store.reload()?;
+            }
+            store.test_rules(&rules, &target_for_task, &runtime_dir)
+        })
+        .await;
+        drop(rule_test_guard);
+        let (rule, outbound_mode, proxy_chain, error) = match outcome {
+            Ok(Ok(result)) => (
+                result.rule,
+                result.outbound_mode,
+                result.proxy_chain,
+                None,
+            ),
+            Ok(Err(error)) => (None, None, Vec::new(), Some(error.message)),
+            Err(error) => (
+                None,
+                None,
+                Vec::new(),
+                Some(format!("分流测试任务失败：{error}")),
+            ),
+        };
+        let mut result = background_result(ToastLevel::Info, "", false);
+        result.rule_test = Some(RuleTestOutcome {
+            target,
+            rule,
+            outbound_mode,
+            proxy_chain,
+            error,
+        });
+        result
     })
 }
 
@@ -4395,6 +4669,7 @@ mod tests {
                 process: "curl".to_string(),
                 chains: vec!["proxy".to_string()],
                 raw_chains: Vec::new(),
+                rule: None,
                 upload: 1,
                 download: 2,
                 start: "now".to_string(),
@@ -4428,6 +4703,7 @@ mod tests {
                 process: "curl".to_string(),
                 chains: vec!["proxy".to_string()],
                 raw_chains: Vec::new(),
+                rule: None,
                 upload: 5,
                 download: 6,
                 start: "later".to_string(),

@@ -69,6 +69,20 @@ impl FailoverState {
             .or_else(|| self.notice.clone())
             .unwrap_or_else(|| "节点故障切换异常".to_string())
     }
+
+    pub fn alert_signature(&self) -> Option<String> {
+        self.has_alert().then(|| {
+            format!(
+                "{}|{}|{}|{}|{}|{}",
+                self.alert_message(),
+                self.active_node.as_deref().unwrap_or(""),
+                self.notice.as_deref().unwrap_or(""),
+                self.both_unavailable,
+                self.switch_failed,
+                self.migration_failed
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,33 +217,16 @@ pub fn clear_state(settings_path: &Path) -> AppResult<()> {
 
 fn decide_role(
     previous_role: ActiveRole,
-    previous_both_unavailable: bool,
     default_ok: bool,
     backup_ok: bool,
 ) -> (ActiveRole, bool) {
     let both_unavailable = !default_ok && !backup_ok;
-    let next_role = if both_unavailable {
-        previous_role
-    } else if previous_both_unavailable {
-        if default_ok {
-            ActiveRole::Default
-        } else {
-            ActiveRole::Backup
-        }
-    } else if previous_role == ActiveRole::Backup {
-        if backup_ok {
-            ActiveRole::Backup
-        } else if default_ok {
-            ActiveRole::Default
-        } else {
-            ActiveRole::Backup
-        }
-    } else if default_ok {
+    let next_role = if default_ok {
         ActiveRole::Default
     } else if backup_ok {
         ActiveRole::Backup
     } else {
-        ActiveRole::Default
+        previous_role
     };
     (next_role, both_unavailable)
 }
@@ -522,12 +519,8 @@ async fn run_cycle_inner(
     }
     let default_ok = health.get(&default_node).copied().unwrap_or(false);
     let backup_ok = health.get(&backup_node).copied().unwrap_or(false);
-    let (next_role, both_unavailable) = decide_role(
-        previous_role,
-        previous.both_unavailable,
-        default_ok,
-        backup_ok,
-    );
+    let (next_role, both_unavailable) =
+        decide_role(previous_role, default_ok, backup_ok);
     let next_node = match next_role {
         ActiveRole::Default => default_node.clone(),
         ActiveRole::Backup => backup_node.clone(),
@@ -542,7 +535,7 @@ async fn run_cycle_inner(
     if !default_ok {
         warnings.push(format!("默认节点不可用：{default_node}"));
     }
-    if !backup_ok {
+    if !default_ok && !backup_ok {
         warnings.push(format!("备用节点不可用：{backup_node}"));
     }
     let preserve_notice = previous
@@ -571,7 +564,8 @@ async fn run_cycle_inner(
         switch_error: None,
         migration_failed: false,
         migration_error: None,
-        message: both_unavailable.then(|| "默认节点与备用节点均不可用".to_string()),
+        message: both_unavailable
+            .then(|| "默认节点与备用节点均不可用，当前核心网络不可用".to_string()),
         notice,
         updated_at: previous.updated_at.clone(),
     };
@@ -733,7 +727,7 @@ async fn run_cycle_inner(
     write_state(&settings_path, &state)?;
     if both_unavailable && !previous.both_unavailable {
         core.add_log(
-            "默认节点与备用节点均不可用，请检查网络或节点状态",
+            "默认节点与备用节点均不可用，当前核心网络不可用，请检查网络或节点状态",
             "warn",
         );
     } else if !both_unavailable && previous.both_unavailable {
@@ -772,30 +766,47 @@ mod tests {
     }
 
     #[test]
+    fn alert_signature_ignores_timestamp_changes() {
+        let mut first = FailoverState {
+            both_unavailable: true,
+            message: Some("默认节点与备用节点均不可用，当前核心网络不可用".to_string()),
+            updated_at: Some("2026-12-30T00:00:00Z".to_string()),
+            ..FailoverState::default()
+        };
+        let first_signature = first.alert_signature();
+        first.updated_at = Some("2026-12-30T00:00:01Z".to_string());
+        assert_eq!(first_signature, first.alert_signature());
+        assert!(first_signature.is_some());
+        first.both_unavailable = false;
+        first.message = None;
+        assert_eq!(first.alert_signature(), None);
+    }
+
+    #[test]
     fn decides_expected_failover_and_recovery_roles() {
         assert_eq!(
-            decide_role(ActiveRole::Default, false, false, true),
+            decide_role(ActiveRole::Default, false, true),
             (ActiveRole::Backup, false)
         );
         assert_eq!(
-            decide_role(ActiveRole::Backup, false, true, true),
-            (ActiveRole::Backup, false)
-        );
-        assert_eq!(
-            decide_role(ActiveRole::Backup, false, true, false),
+            decide_role(ActiveRole::Backup, true, true),
             (ActiveRole::Default, false)
         );
         assert_eq!(
-            decide_role(ActiveRole::Backup, false, false, false),
+            decide_role(ActiveRole::Backup, true, false),
+            (ActiveRole::Default, false)
+        );
+        assert_eq!(
+            decide_role(ActiveRole::Backup, false, false),
             (ActiveRole::Backup, true)
         );
         assert_eq!(
-            decide_role(ActiveRole::Backup, true, true, false),
+            decide_role(ActiveRole::Default, true, true),
             (ActiveRole::Default, false)
         );
         assert_eq!(
-            decide_role(ActiveRole::Default, true, false, true),
-            (ActiveRole::Backup, false)
+            decide_role(ActiveRole::Default, false, false),
+            (ActiveRole::Default, true)
         );
     }
 }

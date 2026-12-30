@@ -2,11 +2,12 @@ use std::sync::{Arc, Mutex};
 
 use ratatui::backend::{Backend, TestBackend};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 
 use vpn_cc::app::{
-    App, AppCommand, ConfirmAction, SortMode, StatusFilter, SubscriptionField, ToastLevel, View,
+    App, AppCommand, ConfirmAction, CoreField, SortMode, StatusFilter, SubscriptionField,
+    ToastLevel, View,
 };
 use vpn_cc::config::{ProxyMode, PublicNode};
 use vpn_cc::core::{ConnectionRow, Connections, CoreOptions, LogEntry, MihomoCore};
@@ -718,10 +719,136 @@ fn aligns_log_messages_after_chain_tags() {
         "PROXY 与 DIRECT 正文起始列应一致：{cols:?}"
     );
     assert_eq!(
-        cols[0] - cols[2],
-        9,
-        "无链路标签的行不占 9 列标签位，正文应比带标签行提前 9 列：{cols:?}"
+        cols[0], cols[2],
+        "无链路方式也应保留固定列宽，正文起始列应一致：{cols:?}"
     );
+    assert!(
+        text.contains("2026-01-01 01:33:41 [INFO]  [PROXY]"),
+        "日志应显示完整时间、级别与方式：\n{text}"
+    );
+    assert!(
+        text.contains("[--]"),
+        "无链路方式应显示 [--]：\n{text}"
+    );
+    let row = (0..terminal.backend().buffer().area.height)
+        .find(|y| row_text(&terminal, *y).contains("proxy-line"))
+        .expect("找到日志行");
+    let line = row_text(&terminal, row);
+    let info_x = line.find("[INFO]").expect("找到级别标签") as u16;
+    let chain_x = line.find("[PROXY]").expect("找到方式标签") as u16;
+    let time_x = line.find("2026-01-01 01:33:41").expect("找到时间戳") as u16;
+    let buffer = terminal.backend().buffer();
+    for x in info_x..info_x + "[INFO]".len() as u16 {
+        assert_eq!(
+            buffer[(x, row)].bg,
+            Color::Reset,
+            "级别标签不应带背景色：{line}"
+        );
+        assert!(
+            buffer[(x, row)].modifier.contains(Modifier::BOLD),
+            "级别标签应使用粗体：{line}"
+        );
+        assert!(
+            !buffer[(x, row)].modifier.contains(Modifier::REVERSED),
+            "级别标签不应使用反色：{line}"
+        );
+    }
+    for x in chain_x..chain_x + "[PROXY]".len() as u16 {
+        assert_eq!(
+            buffer[(x, row)].bg,
+            Color::Reset,
+            "方式标签不应带背景色：{line}"
+        );
+        assert!(
+            buffer[(x, row)].modifier.contains(Modifier::BOLD),
+            "方式标签应使用粗体：{line}"
+        );
+        assert!(
+            !buffer[(x, row)].modifier.contains(Modifier::REVERSED),
+            "方式标签不应使用反色：{line}"
+        );
+    }
+    assert_eq!(
+        buffer[(info_x, row)].fg,
+        app.theme.accent,
+        "INFO 级别应使用强调色：{line}"
+    );
+    assert_eq!(
+        buffer[(chain_x, row)].fg,
+        app.theme.upload,
+        "PROXY 方式应使用与 Web 一致的紫色：{line}"
+    );
+    assert_eq!(
+        buffer[(time_x, row)].fg,
+        app.theme.muted,
+        "时间戳应使用与 Web 一致的次要前景色：{line}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn styles_log_levels_like_web_without_background() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-log-levels-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let store = Arc::new(Mutex::new(Store::load(None, Some(&dir)).expect("加载设置")));
+    let core = MihomoCore::new(
+        store.clone(),
+        CoreOptions {
+            core_path: None,
+            controller_port: 9090,
+        },
+    );
+    let mut app = App::new(core, store);
+    let mk = |level: &str, msg: &str| LogEntry {
+        timestamp: "2026-01-01T01:33:41+08:00".to_string(),
+        level: level.to_string(),
+        message: msg.to_string(),
+        chain: Some("DIRECT".to_string()),
+        epoch: 0,
+    };
+    app.logs.push_back(mk("info", "info-line"));
+    app.logs.push_back(mk("warn", "warn-line"));
+    app.logs.push_back(mk("error", "error-line"));
+    app.logs.push_back(mk("debug", "debug-line"));
+    app.view = View::Overview;
+    let terminal = render(&mut app);
+    let expected = [
+        ("info-line", "[INFO]", app.theme.accent),
+        ("warn-line", "[WARN]", app.theme.warn),
+        ("error-line", "[ERROR]", app.theme.danger),
+        ("debug-line", "[DEBUG]", app.theme.muted),
+    ];
+    let buffer = terminal.backend().buffer();
+    for (needle, tag, color) in expected {
+        let row = (0..buffer.area.height)
+            .find(|y| row_text(&terminal, *y).contains(needle))
+            .expect("找到日志行");
+        let line = row_text(&terminal, row);
+        let start = line
+            .find(tag)
+            .unwrap_or_else(|| panic!("级别标签应为 {tag}：{line}")) as u16;
+        for x in start..start + tag.len() as u16 {
+            assert_eq!(
+                buffer[(x, row)].bg,
+                Color::Reset,
+                "级别标签不应带背景色：{line}"
+            );
+            assert_eq!(
+                buffer[(x, row)].fg,
+                color,
+                "级别标签颜色应与 Web 一致：{line}"
+            );
+            assert!(
+                buffer[(x, row)].modifier.contains(Modifier::BOLD),
+                "级别标签应使用粗体：{line}"
+            );
+            assert!(
+                !buffer[(x, row)].modifier.contains(Modifier::REVERSED),
+                "级别标签不应使用反色：{line}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -748,6 +875,7 @@ fn renders_connections_columns_and_process_width() {
             process: "microsoft-edge-helper-renderer-x64".to_string(),
             chains: vec!["DIRECT".to_string()],
             raw_chains: Vec::new(),
+            rule: Some("DOMAIN-SUFFIX,example.com,DIRECT".to_string()),
             upload: 1000,
             download: 2000,
             start: "2026-12-19T02:07:42".to_string(),
@@ -758,17 +886,22 @@ fn renders_connections_columns_and_process_width() {
         bytes_known: true,
         connection_history: false,
     };
+    app.status.proxy_mode = ProxyMode::Rule;
     app.view = View::Connections;
     let terminal = render_sized(&mut app, 200, 32);
     let text = buffer_text(&terminal);
     let compact_text = compact(&text);
     assert!(
-        compact_text.contains("代理链路下载上传开始时间"),
-        "列顺序应为下载在上传之前\n{text}"
+        compact_text.contains("命中规则代理节点下载上传开始时间"),
+        "列顺序应为命中规则在代理节点之前、下载在上传之前\n{text}"
     );
     assert!(
-        compact_text.contains("DIRECT2.0KB1000B"),
-        "下载列显示下载流量、上传列显示上传流量\n{text}"
+        compact_text.contains("DOMAIN-SUFFIX,example.com,DIRECT"),
+        "规则模式应显示命中规则\n{text}"
+    );
+    assert!(
+        compact_text.contains("直连2.0KB1000B"),
+        "代理节点列应显示直连，下载列显示下载流量、上传列显示上传流量\n{text}"
     );
     assert!(
         compact_text.contains("microsoft-edge-helper"),
@@ -827,6 +960,21 @@ fn renders_connections_columns_and_process_width() {
     assert!(
         compact_text.contains("活动连接1"),
         "统计格应显示活动连接数\n{text}"
+    );
+    app.status.proxy_mode = ProxyMode::Global;
+    let global_terminal = render_sized(&mut app, 200, 32);
+    assert!(
+        compact(&buffer_text(&global_terminal)).contains("全局代理"),
+        "全局代理模式应显示全局代理\n{}",
+        buffer_text(&global_terminal)
+    );
+    app.status.proxy_mode = ProxyMode::Rule;
+    app.conns.connections[0].rule = None;
+    let missing_terminal = render_sized(&mut app, 200, 32);
+    assert!(
+        compact(&buffer_text(&missing_terminal)).contains("--"),
+        "规则模式未命中时应显示 --\n{}",
+        buffer_text(&missing_terminal)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1070,6 +1218,117 @@ fn subscription_list_card_layout_and_inline_edit() {
             "订阅列表内不应再显示提示行：{removed}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscription_rule_test_block_and_focus_marker() {
+    let dir = std::env::temp_dir().join(format!("vpn-cc-rule-test-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("创建临时目录");
+    let mut app = rules_editor_app(&dir);
+    app.view = View::Subscription;
+    app.rules_text = "DOMAIN-SUFFIX,example.com,DIRECT\nMATCH,PROXY".to_string();
+    app.rule_test_target = "api.example.com".to_string();
+    app.rule_test_result = Some("DOMAIN-SUFFIX,example.com,DIRECT".to_string());
+    app.rule_test_mode = Some("PROXY".to_string());
+    app.rule_test_chain = vec!["日本02".to_string(), "PROXY".to_string()];
+    app.subscription_focus = SubscriptionField::RuleTest;
+
+    let terminal = render_sized(&mut app, 120, 32);
+    let compact_text = compact(&buffer_text(&terminal));
+    for expected in [
+        "规则列表",
+        "分流测试",
+        "›测试地址：api.example.com",
+        "出口模式：PROXY",
+        "命中规则：DOMAIN-SUFFIX,example.com,DIRECT",
+        "代理链路：日本02→PROXY",
+    ] {
+        assert!(
+            compact_text.contains(expected),
+            "分流测试区域缺少：{expected}\n{compact_text}"
+        );
+    }
+    let (test_x, test_y) = locate(&terminal, "测试地址：").expect("未找到测试地址标签");
+    let (mode_x, mode_y) = locate(&terminal, "出口模式：").expect("未找到出口模式标签");
+    let (rule_x, rule_y) = locate(&terminal, "命中规则：").expect("未找到命中规则标签");
+    let (chain_x, chain_y) = locate(&terminal, "代理链路：").expect("未找到代理链路标签");
+    assert_eq!(test_y, mode_y, "测试地址与出口模式应在同一行");
+    assert_eq!(rule_y, chain_y, "命中规则与代理链路应在同一行");
+    assert_eq!(test_x, rule_x, "左列上下标签起始列应一致");
+    assert_eq!(mode_x, chain_x, "右列上下标签起始列应一致");
+    assert!(mode_x > test_x + 10, "左右两列应分为两列网格");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(
+        buffer[(test_x - 1, test_y)].symbol(),
+        "›",
+        "选中行左侧应显示焦点标记"
+    );
+    assert_eq!(
+        buffer[(test_x - 1, test_y)].fg,
+        app.theme.accent,
+        "焦点标记应为强调色"
+    );
+    assert_eq!(
+        buffer[(test_x - 2, test_y)].symbol(),
+        "│",
+        "焦点标记应紧邻左边框内侧"
+    );
+    assert_eq!(
+        buffer[(test_x, test_y)].fg,
+        app.theme.accent,
+        "选中标签应为强调色"
+    );
+    assert!(
+        buffer[(test_x, test_y)]
+            .modifier
+            .contains(Modifier::BOLD),
+        "选中标签应为粗体"
+    );
+    assert_eq!(
+        buffer[(rule_x, rule_y)].fg,
+        app.theme.muted,
+        "未选中标签应为次要前景色"
+    );
+    assert_eq!(
+        buffer[(test_x, test_y)].bg,
+        app.theme.surface,
+        "选中行不应使用整行背景高亮"
+    );
+    assert_eq!(
+        buffer[(mode_x, test_y)].bg,
+        app.theme.surface,
+        "选中行右列不应使用整行背景高亮"
+    );
+
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+    match commands.as_slice() {
+        [AppCommand::TestRules { target, rules }] => {
+            assert_eq!(target.as_str(), "api.example.com");
+            assert_eq!(
+                rules,
+                &vec![
+                    "DOMAIN-SUFFIX,example.com,DIRECT".to_string(),
+                    "MATCH,PROXY".to_string()
+                ]
+            );
+        }
+        other => panic!("t 应提交分流测试命令：{other:?}"),
+    }
+    assert!(app.rule_test_pending);
+    app.subscription_focus = SubscriptionField::Rules;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.rules_editing, "分流测试进行中应禁止编辑规则");
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(app.confirm.is_none(), "分流测试进行中应禁止重置规则");
+    app.subscription_focus = SubscriptionField::RuleTest;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.rule_test_editing, "分流测试进行中应禁止修改测试地址");
+    app.view = View::Core;
+    app.core_focus = CoreField::Kind;
+    let commands = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert!(commands.is_empty(), "分流测试进行中应禁止切换核心类型");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1966,6 +2225,19 @@ fn subscription_refresh_block_lists_options_without_description() {
         buffer[(selected_x, selected_y)].bg,
         app.theme.accent,
         "选中选项应为强调色底"
+    );
+    let (delay_next_x, delay_next_y) =
+        locate(&terminal, "下次检测时间：").expect("未找到下次检测时间");
+    let (_, delay_last_y) = locate(&terminal, "上次完成：").expect("未找到上次完成");
+    let (refresh_next_x, _) =
+        locate(&terminal, "下次刷新时间：").expect("未找到下次刷新时间");
+    assert_eq!(
+        delay_next_y, delay_last_y,
+        "延迟检测的下次检测时间与上次完成应在同一行"
+    );
+    assert_eq!(
+        delay_next_x, refresh_next_x,
+        "延迟检测时间行左侧应与定时刷新时间行对齐"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2920,6 +3192,8 @@ fn cdn_and_core_list_panels_and_keys() {
                 failed_latest: Vec::new(),
             }),
             rules_saved: false,
+            core_kind_changed: false,
+            rule_test: None,
         });
         assert_eq!(
             app.update_state.get(&vpn_cc::app::InstallTarget::Geo),

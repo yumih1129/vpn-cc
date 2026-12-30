@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/illustrations/banner.svg" alt="VPN-CC 本地代理控制台" width="100%">
   <p>
-    <img alt="version" src="https://img.shields.io/badge/version-0.2.10-38bdf8?style=flat-square">
+    <img alt="version" src="https://img.shields.io/badge/version-0.2.11-38bdf8?style=flat-square">
     <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
     <img alt="rust" src="https://img.shields.io/badge/rust-1.88%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
@@ -45,7 +45,7 @@
 | :---: | :---: |
 | **运行总览** · 核心状态、流量趋势、订阅信息与运行日志 | **代理节点** · 搜索、筛选、排序、测速与切换出口 |
 | <img src="assets/screenshots/03.连接监控_Web.png" alt="Web 连接监控" width="100%"> | <img src="assets/screenshots/04.订阅管理_Web.png" alt="Web 订阅管理" width="100%"> |
-| **连接监控** · 活动连接、代理链路与流量统计 | **订阅管理** · 订阅地址、代理模式、默认规则、延迟检测与定时刷新 |
+| **连接监控** · 活动连接、代理节点与流量统计 | **订阅管理** · 订阅地址、代理模式、默认规则、延迟检测与定时刷新 |
 
 <p align="center">
   <img src="assets/screenshots/05.核心管理_Web.png" alt="Web 核心管理" width="86%">
@@ -58,7 +58,7 @@
 | :---: | :---: |
 | **运行总览** · 总量、速率、核心信息、日志与 Geo 准备提示 | **代理节点** · 搜索、筛选、排序、测速与切换出口 |
 | <img src="assets/screenshots/03.连接监控.png" alt="TUI 连接监控" width="100%"> | <img src="assets/screenshots/04.订阅管理.png" alt="TUI 订阅管理" width="100%"> |
-| **连接监控** · 目标、进程、代理链路与流量 | **订阅管理** · 订阅地址、代理模式、规则、延迟检测与定时刷新 |
+| **连接监控** · 目标、进程、代理节点与流量 | **订阅管理** · 订阅地址、代理模式、规则、延迟检测与定时刷新 |
 
 <p align="center">
   <img src="assets/screenshots/05.核心管理.png" alt="TUI 核心管理" width="86%">
@@ -75,16 +75,16 @@
 
 | 平台 | 下载文件 |
 | --- | --- |
-| macOS（Apple Silicon） | `vpn-cc-0.2.10-macos-arm64` |
+| macOS（Apple Silicon） | `vpn-cc-0.2.11-macos-arm64` |
 | macOS（图标版 `.app`） | `vpn-cc.app.zip` |
-| Linux x64 | `vpn-cc-0.2.10-linux-x64` |
-| Windows x64 | `vpn-cc-0.2.10-windows-x64.exe` |
+| Linux x64 | `vpn-cc-0.2.11-linux-x64` |
+| Windows x64 | `vpn-cc-0.2.11-windows-x64.exe` |
 
 macOS / Linux 赋予执行权限后运行，Windows 可直接运行 `vpn-cc.exe`。建议使用默认名称 `vpn-cc` / `vpn-cc.exe`；带后缀文件名功能不变，仅影响帮助中的 `Usage` 与 Windows `cli install` 注册名。
 
 ```bash
-chmod +x vpn-cc-0.2.10-macos-arm64
-mv vpn-cc-0.2.10-macos-arm64 vpn-cc
+chmod +x vpn-cc-0.2.11-macos-arm64
+mv vpn-cc-0.2.11-macos-arm64 vpn-cc
 ./vpn-cc
 ```
 
@@ -127,7 +127,7 @@ mv vpn-cc-0.2.10-macos-arm64 vpn-cc
 | 规则类型 | 全部 | 部分（其余忽略并提示） | 部分（其余忽略并提示） |
 | Geo 数据 | `GeoSite.dat` + `Country.mmdb` | `GeoSite.dat` + `geoip.dat` | `GeoSite.dat` + `geoip.dat` |
 
-- **xray**：无连接控制接口，切换节点或修改规则会重启核心；连接列表来自访问日志，默认保留 5 分钟，可通过 `vpn-cc config xray-conn-minutes [1–60]` 调整。
+- **xray**：无连接控制接口，切换节点或修改规则会重启核心；连接列表来自访问日志，默认保留 5 分钟，可通过 `vpn-cc config xray-conn-minutes [1–60]` 调整；访问日志不包含规则命中信息，规则模式下“命中规则”显示 `--`。
 - **sing-box**：1.14+ 通过 `evaluate` / `respond` 串联同组国内或国外 DNS 上游，首个有效响应生效；1.12 / 1.13 仅使用每组首个上游。
 - **核心切换**：核心运行中切换类型时按事务顺序停止原核心并启动新核心；目标文件需已就绪，启动失败会恢复原核心类型并尝试重启。原 TUN 模式优先恢复，失败自动回退系统代理；外部托管核心由托管进程执行并回传结果。
 - **目录与端口**：修改核心目录或监听端口前需停止核心；新端口在下次启动时生效。
@@ -153,10 +153,10 @@ vpn-cc tui                # 打开终端 TUI
 
 Web 页面包含五个视图：
 
-- **运行总览**：流量总量、活动连接、可用节点、速率、核心与订阅信息、运行日志（支持清理）；Geo 异常时右下角显示状态提示。
+- **运行总览**：流量总量、活动连接、可用节点、速率、核心与订阅信息、运行日志（Web 与 TUI 均按固定 19/7/8 列展示 `yyyy-MM-dd HH:mm:ss [级别] [方式] 消息`，Web 列间距 8px、TUI 列间距 1 个空列，Web 窄宽度自动折行不裁剪，支持清理）；Geo 异常时右下角显示状态提示。
 - **代理节点**：搜索、协议 / 状态筛选、排序、测速、切换出口与设为备用；展示当前节点延迟趋势。
-- **连接监控**：活动连接、目标、进程、网络、代理链路、单连接流量与开始时间；xray 显示近期访问记录。
-- **订阅管理**：订阅导入、行刷新、全部刷新、流量与到期信息、代理模式、20 条分流规则编辑 / 重置、延迟检测周期（默认 15 分钟，可选 5 / 15 / 30 / 60 分钟）、定时刷新周期（关闭 / 6 / 12 / 24 小时 / 每天 03:00）、探测地址编辑，以及下次检测 / 刷新时间与检测进度。
+- **连接监控**：活动连接、目标、进程、网络、命中规则、代理节点、单连接流量与开始时间；支持表格 / 拓扑双视图切换（默认表格）：拓扑按应用进程 → 本地入口 → 代理核心 → 活跃出口 → 目标网络聚合实时连接，展示上下行速率、连接数、节点状态、进程 Top 3、目标 Top 6 与聚合规则，mihomo / sing-box 约 1 秒更新，xray 以访问日志聚合展示，动态粒子与流动虚线仅在对应链路存在实时数据流动时显示，无流量链路保留静态弱化线条；出口分支始终展示已配置的默认 / 备用代理与直连、拒绝，活跃的其他代理按流量补充，代理卡片显示延迟、活跃数与进程数，直连卡片显示活跃数与进程数，卡片内容统一左对齐；目标网络按当前连接聚合展示，逐行展示活跃连接数与按目标去重的进程数，长目标域名采用中间省略并保留前缀与域名后缀，悬停 Tooltip 展示完整域名；连接数可相加，全局、分支、目标进程数分别按各自范围去重，底部与 Tooltip 同步标注口径；代理节点展示节点名称、直连或拒绝，Web 悬停显示完整代理链路；规则模式展示命中规则，未命中或当前核心不提供时显示 `--`（Web 悬停提示当前核心不提供规则命中信息），全局模式显示“全局代理”；xray 显示近期访问记录。
+- **订阅管理**：订阅导入、行刷新、全部刷新、流量与到期信息、代理模式、20 条分流规则编辑 / 重置、分流测试（两行两列展示测试地址、出口模式 `PROXY / DIRECT / REJECT`、原始命中规则与代理链路，按当前编辑规则与当前核心适配结果本地匹配，测试期间锁定规则编辑、重置与核心类型切换）、延迟检测周期（默认 15 分钟，可选 5 / 15 / 30 / 60 分钟）、定时刷新周期（关闭 / 6 / 12 / 24 小时 / 每天 03:00）、探测地址编辑，以及下次检测 / 刷新时间与检测进度。
 - **核心管理**：核心类型、版本、文件状态、端口与进程、系统平台、四个存储位置、CDN 模式与镜像、核心 / Geo 多选并发下载、局域共享与防火墙状态。
 
 ## TUI 终端界面
@@ -179,8 +179,8 @@ Web 页面包含五个视图：
 | --- | --- |
 | 运行总览 | `r` 刷新、`s` 启停核心、`c` 清理运行日志 |
 | 代理节点 | `/` 搜索、`Enter` 切换出口、`b` 设为备用、`t` 测速、`a` 全部测速、`p` 协议、`o` 排序、`f` 状态、`c` 清除筛选；当前节点下方展示延迟趋势 |
-| 连接监控 | `r` 刷新、`s` 启停核心 |
-| 订阅管理 | `←→` / `Enter` 切换代理模式、延迟检测周期与定时刷新周期；`Enter` 编辑订阅地址、规则或探测地址；`Ctrl+S` 保存规则；`r` 刷新选中订阅、`R` 全部刷新；`x` 重置默认规则；列表宽窗口显示四列信息，窄窗口保留订阅地址与更新时间 |
+| 连接监控 | 展示命中规则（规则模式显示规则、未命中 `--`、全局模式显示“全局代理”）与代理节点（节点、直连或拒绝）；`r` 刷新、`s` 启停核心 |
+| 订阅管理 | `←→` / `Enter` 切换代理模式、延迟检测周期与定时刷新周期；`Enter` 编辑订阅地址、规则、分流测试地址或探测地址，分流测试聚焦时 `t` 执行测试；`Ctrl+S` 保存规则；`r` 刷新选中订阅、`R` 全部刷新；`x` 重置默认规则；列表宽窗口显示四列信息，窄窗口保留订阅地址与更新时间 |
 | 核心管理 | `←→` 切换核心类型；`Enter` 编辑目录 / 端口；`s` 启停核心；「存储位置」上下选择、`Enter` 编辑 / 保存、`Esc` 取消；「CDN 加速」`a` 添加、`d` 删除、`t` 测速、`m` 切模式；「核心列表」`Enter` 下载、`u` 更新、`Esc` 取消下载；「局域共享」`←→` / `Enter` 切换、`r` 刷新 |
 
 ## 命令行
@@ -317,7 +317,7 @@ vpn-cc storage open                        # 打开可执行文件所在目录
 ### 故障切换与延迟检测
 
 - **探测周期**：核心运行且由当前入口托管时，按延迟检测周期（默认 15 分钟，可选 5 / 15 / 30 / 60 分钟）并行探测默认与备用节点，单次超时 4 秒；周期内复用已有真实延迟结果。故障探测不写入延迟历史或节点列表延迟；xray 探测异常时保留上一轮状态并退避重试。
-- **切换与恢复**：默认节点故障且备用可用时切换备用；备用再次故障时，默认可用则切回，否则提示两者均不可用。备用当前状态持久化到 `data/runtime/failover-state.json`。
+- **切换与恢复**：默认节点可用时始终优先选择默认；默认不可用且备用可用时切换备用；两者均不可用时保持核心运行，并在核心切换启动后于右下角提示默认节点与备用节点均不可用、当前核心网络不可用。备用当前状态持久化到 `data/runtime/failover-state.json`。
 - **核心适配**：mihomo 使用默认 / 备用原生 fallback 策略组并通过 `PROXY` 切换，规则目标统一改写为 `PROXY`；sing-box 通过运行时接口切换且不重启核心；xray 重启核心生效。切换后关闭旧连接迁移流量，失败时记录告警并自动重试（xray 按 2 / 4 / 8 秒重试）。
 - **探测地址与测速**：默认探测地址为 `http://www.gstatic.com/generate_204`，可通过 `vpn-cc config health-check-url` 或 Web / TUI「订阅管理」修改；保存即时生效并热重载核心，地址变化后旧延迟结果失效。默认 / 备用节点测速结果在周期内两侧均有效时立即更新故障切换状态。
 - **延迟检测**：仅检测最近成功时间超过周期的节点，状态持久化到 `data/runtime/node-delay-state.json` 并在三端共享。
@@ -363,14 +363,19 @@ bash scripts/linux/package.sh      # Linux  → dist/vpn-cc
 ```
 
 - 打包前自动识别并停止本项目运行实例（含 `dist/` 下自定义输出名与 `.app` 内进程），只处理仓库目录内进程并校验身份；无法确认退出时中止打包。
+- 三端打包、图标打包与清理脚本统一使用 `[打包]` / `[清理]` 前缀的中文日志（独立构建 Web UI 使用 `[构建]`），覆盖阶段进度、进程处理、结果摘要、参数校验与错误提示；正常信息输出到 stdout，错误与结构性失败提示统一输出到 stderr，并以非零退出码中止；结构化提示仅在终端且未设置 `NO_COLOR` 时着色，不输出脚本异常堆栈。
+- 图标打包全流程统一使用 `[打包]` 前缀，保留基础打包阶段的阶段、进程与构建日志，最终由图标打包脚本统一输出产物汇总。
+- 路径与产物提示按平台适配：Linux / macOS 使用 POSIX 路径与平台产物，Windows 使用原生路径与图标嵌入；公共 PowerShell 脚本保持跨平台路径写法。
+- 外部构建命令（Web 依赖安装、前端构建、Cargo 编译）的原始输出保持不变并完整展示；检测到无权检查、无法停止或仅检查模式下仍在运行的 `vpn-cc` 进程时，输出包含 PID、原因和处理步骤的结构化提示。
+- Windows `.cmd` 入口直接在当前终端输出日志并自动退出、交还控制权，不切换控制台代码页、不清空已有内容；帮助信息由对应 PowerShell 脚本输出。
 - 产物写入 `dist/` 临时文件，完成权限 / 签名处理后原子替换；前端资源嵌入单一可执行文件。
 - 生成 Release 附件名示例：
 
 ```bash
-bash scripts/macos/package.sh vpn-cc-0.2.10-macos-arm64
-bash scripts/linux/package.sh vpn-cc-0.2.10-linux-x64
-.\scripts\windows\package.ps1 -Name vpn-cc-0.2.10-windows-x64
-scripts\windows\package.cmd vpn-cc-0.2.10-windows-x64
+bash scripts/macos/package.sh vpn-cc-0.2.11-macos-arm64
+bash scripts/linux/package.sh vpn-cc-0.2.11-linux-x64
+.\scripts\windows\package.ps1 -Name vpn-cc-0.2.11-windows-x64
+scripts\windows\package.cmd vpn-cc-0.2.11-windows-x64
 ```
 
 图标版打包保留裸单文件，并额外生成图标产物：
@@ -385,7 +390,7 @@ scripts\windows\package-icon.cmd        # Windows cmd 转发入口
 - 图标资源位于 `src/assets/icons/`；Windows 通过 `src/assets/icons/windows/build.rs` 仅在 `VPN_CC_EMBED_ICON=1` 时写入 PE 资源；macOS `.app` 以 `LSUIElement` 运行，不在 Dock 显示图标；Linux 生成含 `.desktop`、`hicolor` 图标与 `install.sh` 的目录。
 - macOS Helper 安装于 `/Library/PrivilegedHelperTools/com.relayscope.vpn-cc.tun-helper` 与 `/Library/LaunchDaemons/com.relayscope.vpn-cc.tun-helper.plist`，通过 `/var/run/com.relayscope.vpn-cc.tun-helper.sock` 按需触发，空闲不保留进程。
 - Linux 图标包执行 `bash install.sh` 安装到 `~/.local/share/vpn-cc`、`~/.local/share/applications`、`~/.local/share/icons/hicolor` 与 `~/.local/bin/vpn-cc`。
-- 上传 Release 时使用上述附件名，或执行 `gh release upload v0.2.10 dist/vpn-cc#vpn-cc-0.2.10-macos-arm64` 改名；`.app` 请上传 `vpn-cc.app.zip`。
+- 上传 Release 时使用上述附件名，或执行 `gh release upload v0.2.11 dist/vpn-cc#vpn-cc-0.2.11-macos-arm64` 改名；`.app` 请上传 `vpn-cc.app.zip`。
 
 开发 Web 界面：
 

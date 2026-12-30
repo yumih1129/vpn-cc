@@ -4,10 +4,13 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 cd "$root"
 
+log_scope="打包"
+source "$root/scripts/common/log.sh"
+
 usage() {
-  echo "usage: bash scripts/linux/package-icon.sh [--stop-only] [output-name]"
-  echo "  output-name defaults to vpn-cc; writes dist/<output-name>-linux-icon/ and .tar.gz"
-  echo "  --stop-only  stop running vpn-cc instances and exit"
+  echo "用法：bash scripts/linux/package-icon.sh [--stop-only] [输出名]"
+  echo "  输出名默认为 vpn-cc，生成 dist/<输出名>-linux-icon/ 与 .tar.gz"
+  echo "  --stop-only  停止运行中的实例并退出"
 }
 
 case "${1:-}" in
@@ -17,28 +20,28 @@ case "${1:-}" in
     ;;
   --stop-only)
     if [ "$#" -gt 1 ]; then
-      echo "unexpected argument: '$2'" >&2
+      log_error "未知参数：'$2'"
       usage >&2
       exit 1
     fi
-    bash "$root/scripts/linux/package.sh" --stop-only
+    VPN_CC_LOG_SCOPE="打包" bash "$root/scripts/linux/package.sh" --stop-only
     exit 0
     ;;
 esac
 
 if [ "$(uname -s)" != "Linux" ]; then
-  echo "package-icon.sh runs on Linux only (current: $(uname -s))" >&2
+  log_error "仅支持在 Linux 上运行（当前：$(uname -s)）"
   exit 1
 fi
 
 if [ "$#" -gt 1 ]; then
-  echo "unexpected argument: '$2'" >&2
+  log_error "未知参数：'$2'"
   usage >&2
   exit 1
 fi
 
 name="${1:-vpn-cc}"
-bash "$root/scripts/linux/package.sh" "$name"
+VPN_CC_LOG_SCOPE="打包" VPN_CC_SKIP_PACKAGE_SUMMARY=1 bash "$root/scripts/linux/package.sh" "$name"
 
 dist="$root/dist"
 binary="$dist/$name"
@@ -48,18 +51,18 @@ svg_source="$icon_root/vpn-cc.svg"
 sizes="16 24 32 48 64 128 256 512"
 
 if [ ! -f "$binary" ]; then
-  echo "packaged executable not found: $binary" >&2
+  log_error "未找到构建产物：$binary"
   exit 1
 fi
 for asset in "$desktop_source" "$svg_source"; do
   if [ ! -f "$asset" ]; then
-    echo "icon asset not found: $asset" >&2
+    log_error "未找到图标资源：$asset"
     exit 1
   fi
 done
 for size in $sizes; do
   if [ ! -f "$icon_root/png/vpn-cc-$size.png" ]; then
-    echo "icon asset not found: $icon_root/png/vpn-cc-$size.png" >&2
+    log_error "未找到图标资源：$icon_root/png/vpn-cc-$size.png"
     exit 1
   fi
 done
@@ -69,12 +72,12 @@ pkg_dir="$dist/$pkg_name"
 archive="$dist/${pkg_name}.tar.gz"
 if [ -e "$pkg_dir" ] || [ -L "$pkg_dir" ]; then
   if [ ! -d "$pkg_dir" ] || [ -L "$pkg_dir" ]; then
-    echo "output target is not a directory: $pkg_dir" >&2
+    log_error "输出目标不是目录：$pkg_dir"
     exit 1
   fi
 fi
 if [ -d "$archive" ]; then
-  echo "output archive path is a directory: $archive" >&2
+  log_error "压缩包路径为目录：$archive"
   exit 1
 fi
 
@@ -143,43 +146,50 @@ echo "launcher: $apps_dir/vpn-cc.desktop"
 echo "run: $exec_path"
 EOF
 then
-  echo "cannot write install script" >&2
+  log_error "无法写入安装脚本"
   exit 1
 fi
 chmod 755 "$stage/install.sh"
 
 archive_stage="$stage_parent/${pkg_name}.tar.gz"
 if ! tar -czf "$archive_stage" -C "$stage_parent" "$pkg_name"; then
-  echo "cannot create archive: $archive_stage" >&2
+  log_error "无法生成压缩包：$archive_stage"
   exit 1
 fi
 
 if [ -e "$pkg_dir" ] || [ -L "$pkg_dir" ]; then
   backup="$stage_parent/previous"
   if ! mv "$pkg_dir" "$backup"; then
-    echo "cannot replace existing package directory: $pkg_dir" >&2
+    log_error "无法替换现有图标包目录：$pkg_dir"
     exit 1
   fi
   if ! mv "$stage" "$pkg_dir"; then
     mv "$backup" "$pkg_dir" 2>/dev/null || true
-    echo "cannot replace existing package directory: $pkg_dir" >&2
+    log_error "无法替换现有图标包目录：$pkg_dir"
     exit 1
   fi
 else
   if ! mv "$stage" "$pkg_dir"; then
-    echo "cannot write package directory: $pkg_dir" >&2
+    log_error "无法写入图标包目录：$pkg_dir"
     exit 1
   fi
 fi
 if ! mv -f "$archive_stage" "$archive"; then
-  echo "cannot write archive: $archive" >&2
+  log_error "无法写入压缩包：$archive"
   exit 1
 fi
 trap - EXIT HUP INT TERM
 cleanup
 
 version="$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
-echo "packaged Linux icon directory: $pkg_dir"
-echo "packaged Linux icon archive: $archive"
-echo "install with: bash \"$pkg_dir/install.sh\""
-echo "version: ${version:-unknown}, author: Yumih"
+if [ -z "$version" ]; then
+  log_error "无法读取 Cargo.toml 中的版本号"
+  exit 1
+fi
+log_info "可执行文件：$binary"
+log_info "图标包：$pkg_dir"
+log_info "压缩包：$archive"
+log_info "安装：bash \"$pkg_dir/install.sh\""
+log_info "版本：$version"
+log_info "作者：Yumih"
+log_info "平台：Linux $(uname -m)"

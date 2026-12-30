@@ -24,9 +24,9 @@ export function formatDelay(delay?: number | null, alive?: boolean | null) {
 export function delayClass(delay?: number | null, alive?: boolean | null) {
   if (alive === false) return 'text-destructive'
   if (delay === null || delay === undefined) return 'text-muted-foreground'
-  if (delay < 120) return 'text-emerald-500 dark:text-emerald-400'
-  if (delay < 300) return 'text-amber-500 dark:text-amber-400'
-  return 'text-rose-500 dark:text-rose-400'
+  if (delay < 120) return 'text-emerald-600 dark:text-emerald-400'
+  if (delay < 300) return 'text-amber-600 dark:text-amber-400'
+  return 'text-destructive'
 }
 
 export function formatTime(value?: string | null) {

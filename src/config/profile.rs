@@ -388,6 +388,18 @@ pub fn adapt_rules_for_core_with_nodes(
     profile_yaml: &str,
     node_names: &[String],
 ) -> Vec<String> {
+    adapt_rules_with_sources_for_core_with_nodes(core, raw, profile_yaml, node_names)
+        .into_iter()
+        .map(|(_, rule)| rule)
+        .collect()
+}
+
+pub fn adapt_rules_with_sources_for_core_with_nodes(
+    core: CoreKind,
+    raw: &[String],
+    profile_yaml: &str,
+    node_names: &[String],
+) -> Vec<(Option<usize>, String)> {
     let mut redirect_targets = group_names(profile_yaml);
     for name in raw_proxy_names(profile_yaml)
         .into_iter()
@@ -399,7 +411,7 @@ pub fn adapt_rules_for_core_with_nodes(
         }
     }
     let mut rules = Vec::new();
-    for item in raw {
+    for (source_index, item) in raw.iter().enumerate() {
         let rule = item.trim();
         if rule.is_empty() || rule.starts_with('#') {
             continue;
@@ -434,13 +446,13 @@ pub fn adapt_rules_for_core_with_nodes(
                 parts[index] = "PROXY".to_string();
             }
         }
-        rules.push(parts.join(","));
+        rules.push((Some(source_index), parts.join(",")));
     }
     if rules.is_empty() {
-        return default_rules();
+        return default_rules().into_iter().map(|rule| (None, rule)).collect();
     }
-    if !rules.iter().any(|rule| is_match_rule(rule)) {
-        rules.push("MATCH,PROXY".to_string());
+    if !rules.iter().any(|(_, rule)| is_match_rule(rule)) {
+        rules.push((None, "MATCH,PROXY".to_string()));
     }
     rules
 }

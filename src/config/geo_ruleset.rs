@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::Path;
 
+use super::mmdb::Mmdb;
 use crate::error::{AppError, AppResult};
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +33,7 @@ impl SiteRule {
 pub struct GeoStore {
     sites: Option<BTreeMap<String, SiteRule>>,
     ips: Option<BTreeMap<String, Vec<String>>>,
+    mmdb: Option<Mmdb>,
 }
 
 impl GeoStore {
@@ -43,7 +46,11 @@ impl GeoStore {
             crate::core::geo::read_verified_geo(runtime_dir, file)
                 .and_then(|bytes| parse_geoip(&bytes).ok())
         });
-        Self { sites, ips }
+        let mmdb = ["Country.mmdb", "country.mmdb"].iter().find_map(|file| {
+            crate::core::geo::read_verified_geo(runtime_dir, file)
+                .and_then(|bytes| Mmdb::parse(bytes))
+        });
+        Self { sites, ips, mmdb }
     }
 
     pub fn site(&self, raw: &str) -> Option<&SiteRule> {
@@ -68,6 +75,19 @@ impl GeoStore {
             }
         }
         None
+    }
+
+    pub fn country_matches(&self, raw: &str, ip: IpAddr) -> Option<bool> {
+        let mmdb = self.mmdb.as_ref()?;
+        let lower = raw.trim().to_ascii_lowercase();
+        let code = lower.strip_prefix("geoip:").unwrap_or(&lower).trim();
+        if code.is_empty() {
+            return Some(false);
+        }
+        Some(
+            mmdb.country_code(ip)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(code)),
+        )
     }
 }
 

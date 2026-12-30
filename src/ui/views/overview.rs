@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
@@ -192,6 +192,44 @@ fn node_block(frame: &mut Frame, area: Rect, app: &App) {
     widgets::info_grid::row(frame, rows[1], theme, &second);
 }
 
+fn format_log_datetime(timestamp: &str) -> String {
+    match timestamp.get(..19) {
+        Some(value) if value.as_bytes().get(10) == Some(&b'T') => {
+            format!("{} {}", &value[..10], &value[11..])
+        }
+        _ => timestamp.to_string(),
+    }
+}
+
+fn log_level_label(level: &str) -> &'static str {
+    match level.to_ascii_lowercase().as_str() {
+        "error" | "err" | "fatal" | "panic" => "[ERROR]",
+        "warn" | "warning" => "[WARN]",
+        "debug" | "trace" => "[DEBUG]",
+        _ => "[INFO]",
+    }
+}
+
+fn log_chain_label(chain: Option<&str>) -> &'static str {
+    match chain {
+        Some("DIRECT") => "[DIRECT]",
+        Some("PROXY") => "[PROXY]",
+        _ => "[--]",
+    }
+}
+
+fn log_plain_style(color: Color) -> Style {
+    Style::default().fg(color).bg(Color::Reset)
+}
+
+fn log_tag_style(color: Color) -> Style {
+    log_plain_style(color).add_modifier(Modifier::BOLD)
+}
+
+fn log_tag_span(label: &str, width: usize, color: Color) -> Span<'static> {
+    Span::styled(format!("{label:<width$} "), log_tag_style(color))
+}
+
 fn logs(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
     let block = Block::bordered()
@@ -204,46 +242,44 @@ fn logs(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let capacity = inner.height as usize;
-    let base_limit = (inner.width as usize).saturating_sub(10);
+    let reserved = 19 + 1 + 7 + 1 + 8 + 1;
+    let message_limit = (inner.width as usize).saturating_sub(reserved);
     let lines: Vec<Line> = app
         .logs
         .iter()
         .take(capacity)
         .map(|entry| {
-            let color = match entry.level.as_str() {
-                "error" => theme.danger,
-                "warn" => theme.warn,
-                _ => theme.fg,
+            let level = log_level_label(&entry.level);
+            let level_color = match level {
+                "[ERROR]" => theme.danger,
+                "[WARN]" => theme.warn,
+                "[DEBUG]" => theme.muted,
+                _ => theme.accent,
             };
-            let mut spans = vec![Span::styled(
-                format!("{} ", widgets::format_time(&entry.timestamp)),
-                Style::default().fg(theme.faint),
-            )];
-            let tag_width = 8 + 1;
-            let (label, tag_color) = match entry.chain.as_deref() {
-                Some("DIRECT") => ("[DIRECT]", theme.success),
-                Some("PROXY") => ("[PROXY]", theme.danger),
-                _ => ("", theme.muted),
+            let chain_label = log_chain_label(entry.chain.as_deref());
+            let chain_color = match entry.chain.as_deref() {
+                Some("DIRECT") => theme.success,
+                Some("PROXY") => theme.upload,
+                _ => theme.muted,
             };
-            let reserved = if label.is_empty() {
-                0
-            } else {
-                spans.push(Span::styled(
-                    format!("{label:<8} "),
-                    Style::default().fg(tag_color),
-                ));
-                tag_width
-            };
-            spans.push(Span::styled(
-                widgets::truncate_width(&entry.message, base_limit.saturating_sub(reserved)),
-                Style::default().fg(color),
-            ));
-            Line::from(spans)
+            let timestamp = widgets::truncate_width(&format_log_datetime(&entry.timestamp), 19);
+            Line::from(vec![
+                Span::styled(
+                    format!("{timestamp:<19} "),
+                    log_plain_style(theme.muted),
+                ),
+                log_tag_span(level, 7, level_color),
+                log_tag_span(chain_label, 8, chain_color),
+                Span::styled(
+                    widgets::truncate_width(&entry.message, message_limit),
+                    log_plain_style(theme.fg),
+                ),
+            ])
         })
         .collect();
     if lines.is_empty() {
         frame.render_widget(
-            Paragraph::new("暂无运行日志").style(Style::default().fg(theme.muted)),
+            Paragraph::new("暂无运行日志").style(log_plain_style(theme.muted)),
             inner,
         );
         return;

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, ArrowDownToLine, ArrowUpFromLine, Cable } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Activity, ArrowDownToLine, ArrowUpFromLine, Cable, Network, Table2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   Tooltip,
   TooltipContent,
@@ -23,12 +24,14 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { ConnectionsTopology } from '@/components/connections-topology'
 import { TableEmptyState } from '@/components/table-empty-state'
 import {
   ConnectionsEmptyIllustration,
   ConnectionsHistoryEmptyIllustration,
   CoreStoppedIllustration,
 } from '@/components/table-empty-illustrations'
+import { useConnectionRates } from '@/lib/connections-topology'
 import { formatBytes, formatClock } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
@@ -37,6 +40,72 @@ type ConnectionsViewProps = ViewProps & {
   coreBusy: string | null
   onStartCore: () => void
   onStopCore: () => void
+}
+
+const COMPACT_TAB_TRIGGER_CLASS =
+  "h-[18px] gap-1 rounded-md px-2 py-0 text-xs leading-none [&_svg:not([class*='size-'])]:size-3"
+
+function proxyNodeLabel(chain: string) {
+  const key = chain.trim().toUpperCase()
+  if (key === 'DIRECT' || key === 'PASS' || key === 'COMPATIBLE') return '直连'
+  if (key === 'REJECT' || key === 'REJECT-DROP' || key === 'REJECT-TINYGIF') {
+    return '拒绝'
+  }
+  return chain
+}
+
+function proxyChainLabel(chains: string[]) {
+  return chains.map(proxyNodeLabel).join(' → ')
+}
+
+function RuleCell({
+  rule,
+  globalMode,
+}: {
+  rule?: string | null
+  globalMode: boolean
+}) {
+  if (globalMode) {
+    return (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <span className="block truncate text-muted-foreground">
+              全局代理
+            </span>
+          }
+        />
+        <TooltipContent side="bottom" align="center">
+          当前为全局代理模式，不进行规则匹配，流量固定走当前出口。
+        </TooltipContent>
+      </Tooltip>
+    )
+  }
+  const text = rule?.trim()
+  if (!text) {
+    return (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <span className="block truncate text-muted-foreground">--</span>
+          }
+        />
+        <TooltipContent side="bottom" align="center">
+          当前核心不提供规则命中信息
+        </TooltipContent>
+      </Tooltip>
+    )
+  }
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<span className="block truncate font-mono">{text}</span>}
+      />
+      <TooltipContent side="bottom" align="center" className="max-w-md break-all">
+        {text}
+      </TooltipContent>
+    </Tooltip>
+  )
 }
 
 export function ConnectionsView({
@@ -49,11 +118,14 @@ export function ConnectionsView({
   const { connections, status } = data
   const rows = connections.connections
   const [activeIndex, setActiveIndex] = useState<number | null>(null)
+  const [view, setView] = useState<'table' | 'topology'>('table')
   const activeRowRef = useRef<HTMLTableRowElement>(null)
+  const rateState = useConnectionRates(connections)
   const history =
     connections.connectionHistory === true ||
     (status.core.running && status.kind === 'xray' && !connections.bytesKnown)
   const connectionLabel = history ? '访问日志记录' : '活动连接'
+  const globalMode = status.core.proxyMode === 'global'
   const coreActionDisabled =
     coreBusy !== null ||
     status.core.busy ||
@@ -103,6 +175,7 @@ export function ConnectionsView({
         return
       }
       if (target?.closest('button, a, [role="button"]')) return
+      if (view !== 'table') return
       if (rows.length === 0) return
       if (key === 'arrowdown' || key === 'j') {
         event.preventDefault()
@@ -147,6 +220,7 @@ export function ConnectionsView({
     refresh,
     rows.length,
     status.core.running,
+    view,
   ])
   return (
     <div className="flex h-full min-h-0 flex-col gap-4">
@@ -162,7 +236,7 @@ export function ConnectionsView({
             <ItemTitle className="text-sm font-normal text-muted-foreground">{connectionLabel}</ItemTitle>
           </ItemContent>
           <ItemActions>
-            <span className="font-mono text-base font-semibold tabular-nums text-amber-500">
+            <span className="font-mono text-base font-semibold tabular-nums text-amber-600 dark:text-amber-400">
               {rows.length}
             </span>
           </ItemActions>
@@ -201,21 +275,47 @@ export function ConnectionsView({
         </Item>
       </div>
 
-      <Card className="min-h-0 flex-1 flex-col gap-0 py-0 [--card-spacing:--spacing(4)]">
-        <CardHeader className="shrink-0 px-4 pt-4 pb-2">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Activity className="h-4 w-4" />
-            {history ? '访问日志历史' : '连接监控'}
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="flex min-h-0 flex-1 flex-col px-4 pb-4">
-          <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/60 bg-background/25 [&_[data-slot=table-container]]:overflow-visible">
-            <TooltipProvider>
-              <Table className="min-w-[1080px] table-fixed">
+      <Tabs
+        value={view}
+        onValueChange={(value) => setView(value === 'topology' ? 'topology' : 'table')}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <Card className="min-h-0 flex-1 flex-col">
+          <CardHeader className="shrink-0 items-center">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Activity className="h-4 w-4 text-muted-foreground" />
+              {history ? '访问日志历史' : '连接监控'}
+            </CardTitle>
+            <CardAction className="self-center">
+              <TabsList
+                aria-label="连接展示方式"
+                className="h-6 rounded-lg border border-border/60 p-0.5"
+              >
+                <TabsTrigger value="table" title="数据表格" className={COMPACT_TAB_TRIGGER_CLASS}>
+                  <Table2 className="size-3" />
+                  表格
+                </TabsTrigger>
+                <TabsTrigger
+                  value="topology"
+                  title="网络拓扑"
+                  className={COMPACT_TAB_TRIGGER_CLASS}
+                >
+                  <Network className="size-3" />
+                  拓扑
+                </TabsTrigger>
+              </TabsList>
+            </CardAction>
+          </CardHeader>
+          <CardContent className="flex min-h-0 flex-1 flex-col">
+            <TabsContent value="table" className="flex min-h-0 flex-1 flex-col">
+              <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/60 bg-background/25 [&_[data-slot=table-container]]:overflow-visible">
+                <TooltipProvider>
+                  <Table className="min-w-[1320px] table-fixed">
                 <colgroup>
                   <col style={{ width: 300 }} />
                   <col style={{ width: 200 }} />
                   <col style={{ width: 80 }} />
+                  <col style={{ width: 220 }} />
                   <col style={{ width: 240 }} />
                   <col style={{ width: 110 }} />
                   <col style={{ width: 100 }} />
@@ -226,7 +326,8 @@ export function ConnectionsView({
                     <TableHead className="text-left">目标</TableHead>
                     <TableHead className="text-center">进程</TableHead>
                     <TableHead className="text-center">网络</TableHead>
-                    <TableHead className="text-center">代理链路</TableHead>
+                    <TableHead className="text-center">命中规则</TableHead>
+                    <TableHead className="text-center">代理节点</TableHead>
                     <TableHead className="text-center">下载</TableHead>
                     <TableHead className="text-center">上传</TableHead>
                     <TableHead className="text-center">开始时间</TableHead>
@@ -235,7 +336,7 @@ export function ConnectionsView({
                 <TableBody className={rows.length > 0 ? '[&_tr:last-child]:border-b' : undefined}>
                   {rows.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={7} className="h-[320px] p-0">
+                      <TableCell colSpan={8} className="h-[320px] p-0">
                         <TableEmptyState
                           illustration={
                             history ? (
@@ -279,6 +380,9 @@ export function ConnectionsView({
                         <TableCell className="text-center">
                           <Badge variant="secondary">{row.network}</Badge>
                         </TableCell>
+                        <TableCell className="min-w-0 text-center">
+                          <RuleCell rule={row.rule} globalMode={globalMode} />
+                        </TableCell>
                         <TableCell className="text-center">
                           <div className="flex flex-wrap items-center justify-center gap-1">
                             {row.chains.length === 0 ? (
@@ -286,7 +390,10 @@ export function ConnectionsView({
                             ) : (
                               row.chains.map((chain, chainIndex) => {
                                 const rawChains = (row.rawChains ?? []).filter(Boolean)
-                                const fullPath = rawChains.join(' → ')
+                                const fullPath =
+                                  rawChains.length > 0
+                                    ? proxyChainLabel(rawChains)
+                                    : proxyChainLabel(row.chains)
                                 const badgeClass =
                                   chain === 'DIRECT'
                                     ? 'max-w-[180px] truncate bg-muted text-muted-foreground'
@@ -308,21 +415,12 @@ export function ConnectionsView({
                                             variant={chain === 'DIRECT' ? 'secondary' : 'outline'}
                                             className={badgeClass}
                                           >
-                                            {chain}
+                                            {proxyNodeLabel(chain)}
                                           </Badge>
                                         }
                                       />
-                                      <TooltipContent
-                                        side="bottom"
-                                        align="center"
-                                        className="flex-col items-start gap-0.5"
-                                      >
-                                        <span>节点：{chain}</span>
-                                        {fullPath && fullPath !== chain && (
-                                          <span className="text-background/80">
-                                            完整路径：{fullPath}
-                                          </span>
-                                        )}
+                                      <TooltipContent side="bottom" align="center">
+                                        代理链路：{fullPath}
                                       </TooltipContent>
                                     </Tooltip>
                                   </span>
@@ -344,11 +442,16 @@ export function ConnectionsView({
                     ))
                   )}
                 </TableBody>
-              </Table>
-            </TooltipProvider>
-          </div>
-        </CardContent>
-      </Card>
+                  </Table>
+                </TooltipProvider>
+              </div>
+            </TabsContent>
+            <TabsContent value="topology" className="flex min-h-0 flex-1 flex-col">
+              <ConnectionsTopology data={data} rateState={rateState} />
+            </TabsContent>
+          </CardContent>
+        </Card>
+      </Tabs>
     </div>
   )
 }

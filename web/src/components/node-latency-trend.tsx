@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useState } from 'react'
+import { ChartLine } from 'lucide-react'
 import {
   CartesianGrid,
   ComposedChart,
@@ -57,7 +58,7 @@ function formatAxisTime(at: number, range: RangeKey) {
 function formatFullTime(at: number) {
   const date = new Date(at * 1000)
   if (Number.isNaN(date.getTime())) return '—'
-  return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
 }
 
 function historySignature(history: DelayHistorySnapshot) {
@@ -85,11 +86,21 @@ function TrendTooltip({
   const point = payload[0]?.payload
   if (!point) return null
   return (
-    <div className="rounded-lg border border-border bg-popover px-2.5 py-2 text-xs text-popover-foreground shadow-lg">
-      <div className="mb-1 text-muted-foreground">{formatFullTime(point.at)}</div>
-      <div className={cn('font-mono font-semibold', point.alive ? 'text-foreground' : 'text-destructive')}>
-        {point.alive ? (point.rawDelay !== null ? `${point.rawDelay} ms` : '—') : '超时'}
+    <div className="grid min-w-32 max-w-xs items-start gap-1.5 rounded-xl bg-foreground px-3 py-1.5 text-xs text-background">
+      <div className="flex items-center gap-2 leading-none">
+        <span
+          className={cn(
+            'h-2.5 w-2.5 shrink-0 border',
+            point.alive
+              ? 'rounded-full border-emerald-500 bg-emerald-500'
+              : 'rounded-[2px] border-destructive bg-destructive',
+          )}
+        />
+        <span className="font-mono font-medium text-background tabular-nums">
+          {point.alive ? (point.rawDelay !== null ? `${point.rawDelay} ms` : '—') : '超时'}
+        </span>
       </div>
+      <div className="font-mono text-background/70 tabular-nums">{formatFullTime(point.at)}</div>
     </div>
   )
 }
@@ -194,24 +205,26 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
   const yMax = Math.max(10, Math.ceil(maxDelay * 1.2))
 
   return (
-    <Card className="h-[332px] shrink-0 gap-4">
+    <Card className="h-[332px] shrink-0">
       <CardHeader className="shrink-0">
-        <CardTitle className="text-base">延迟趋势</CardTitle>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <ChartLine className="h-4 w-4 text-muted-foreground" /> 延迟趋势
+        </CardTitle>
       </CardHeader>
       <CardContent className="flex min-h-0 flex-1 flex-col gap-4">
         <div className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-2 md:grid-cols-3">
           <div className="flex min-w-0 items-center justify-between gap-3">
-            <span className="shrink-0 text-xs text-muted-foreground">节点名称：</span>
+            <span className="shrink-0 text-sm text-muted-foreground">节点名称：</span>
             <span className="truncate text-sm font-semibold" title={nodeName ?? undefined}>
               {nodeName ?? '—'}
             </span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2">
-            <span className="shrink-0 text-xs text-muted-foreground">当前延迟：</span>
+            <span className="shrink-0 text-sm text-muted-foreground">当前延迟：</span>
             <span className="truncate font-mono text-sm font-semibold">{currentText}</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-3">
-            <span className="shrink-0 text-xs text-muted-foreground">时间范围：</span>
+            <span className="shrink-0 text-sm text-muted-foreground">时间范围：</span>
             <div
               className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5"
               role="tablist"
@@ -225,7 +238,7 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
                   aria-selected={range === item}
                   onClick={() => setRange(item)}
                   className={cn(
-                    'rounded-md px-2 py-0.5 text-xs font-medium transition-colors',
+                    'rounded-md px-2 py-0.5 text-sm font-medium transition-colors',
                     range === item
                       ? 'bg-background text-foreground shadow-sm'
                       : 'text-muted-foreground hover:text-foreground',
@@ -237,15 +250,15 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
             </div>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2">
-            <span className="shrink-0 text-xs text-muted-foreground">平均延迟：</span>
+            <span className="shrink-0 text-sm text-muted-foreground">平均延迟：</span>
             <span className="truncate font-mono text-sm font-semibold">{averageText}</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2">
-            <span className="shrink-0 text-xs text-muted-foreground">P95：</span>
+            <span className="shrink-0 text-sm text-muted-foreground">P95：</span>
             <span className="truncate font-mono text-sm font-semibold">{p95Text}</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2">
-            <span className="shrink-0 text-xs text-muted-foreground">成功率：</span>
+            <span className="shrink-0 text-sm text-muted-foreground">成功率：</span>
             <span className="truncate font-mono text-sm font-semibold text-emerald-600 dark:text-emerald-400">
               {successText}
             </span>
@@ -255,31 +268,31 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
         <div className="flex min-h-0 flex-1 flex-col gap-2">
         <div className="flex shrink-0 items-center justify-between gap-3">
           <span className="text-sm font-medium">趋势图</span>
-          <div className="flex items-center gap-3 text-xs text-muted-foreground">
+          <div className="flex items-center gap-3 text-sm text-muted-foreground">
             <span className="flex items-center gap-1">
               <span className="h-0.5 w-4 rounded-full bg-emerald-500 dark:bg-emerald-400" /> 延迟
             </span>
             <span className="flex items-center gap-1">
-              <span className="text-red-500">×</span> 失败
+              <span className="text-destructive">×</span> 失败
             </span>
           </div>
         </div>
 
         <div className="min-h-0 flex-1 [&_.recharts-surface]:outline-hidden">
           {!nodeName ? (
-            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
               暂无节点
             </div>
           ) : error ? (
-            <div className="flex h-full items-center justify-center text-xs text-destructive">
+            <div className="flex h-full items-center justify-center text-sm text-destructive">
               {error}
             </div>
           ) : !activeSnapshot ? (
-            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
               加载中…
             </div>
           ) : points.length === 0 ? (
-            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
               暂无历史数据，完成一次测速后自动记录
             </div>
           ) : (
@@ -297,7 +310,7 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
                   domain={[domainStart, domainEnd]}
                   ticks={minuteTicks}
                   tickFormatter={(value) => formatAxisTime(Number(value), range)}
-                  tick={{ fontSize: 13, fill: 'var(--color-muted-foreground)' }}
+                  tick={{ fontSize: 14, fill: 'var(--color-muted-foreground)' }}
                   tickMargin={6}
                   tickLine={false}
                   axisLine={false}
@@ -308,7 +321,7 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
                   domain={[0, yMax]}
                   allowDecimals={false}
                   tickFormatter={(value) => `${Math.round(Number(value))}ms`}
-                  tick={{ fontSize: 13, fill: 'var(--color-muted-foreground)' }}
+                  tick={{ fontSize: 14, fill: 'var(--color-muted-foreground)' }}
                   tickMargin={4}
                   tickLine={false}
                   axisLine={false}
@@ -327,7 +340,7 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
                 <Scatter
                   dataKey="failure"
                   shape="cross"
-                  fill="#ef4444"
+                  fill="var(--destructive)"
                   isAnimationActive={false}
                 />
               </ComposedChart>

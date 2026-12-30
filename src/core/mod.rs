@@ -29,7 +29,9 @@ use crate::config::{
 use crate::error::{AppError, AppResult};
 use crate::paths;
 use crate::redact::{redact, truncate_chars};
-use crate::runtime_lock::{acquire_runtime_file_lock, RuntimeFileLockGuard};
+use crate::runtime_lock::{
+    acquire_runtime_file_lock, try_acquire_runtime_file_lock, RuntimeFileLockGuard,
+};
 use crate::store::{lock_store, now_iso, Store};
 use crate::system_proxy::{
     process_is_running, process_matches, process_name, terminate_process_if_matches, Platform,
@@ -402,6 +404,8 @@ pub struct ConnectionRow {
     pub chains: Vec<String>,
     #[serde(default)]
     pub raw_chains: Vec<String>,
+    #[serde(default)]
+    pub rule: Option<String>,
     pub upload: u64,
     pub download: u64,
     pub start: String,
@@ -453,6 +457,7 @@ pub struct CoreSwitchResult {
     pub switched: bool,
     pub started: bool,
     pub fallback_to_system_proxy: bool,
+    pub node_switch_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -646,6 +651,7 @@ struct CoreInner {
     failover_cancel: Option<watch::Sender<bool>>,
     failover_task: Option<tokio::task::JoinHandle<()>>,
     failover_generation: u64,
+    failover_pending_active: Option<String>,
     live_monitor_key: Option<String>,
     proxy_seen: HashMap<String, (u64, u64)>,
     proxy_upload_total: u64,
@@ -966,6 +972,7 @@ impl Default for CoreInner {
             failover_cancel: None,
             failover_task: None,
             failover_generation: 0,
+            failover_pending_active: None,
             live_monitor_key: None,
             proxy_seen: HashMap::new(),
             proxy_upload_total: 0,
@@ -1632,11 +1639,13 @@ fn parse_log_entries(path: &Path, limit: usize, epoch: u64) -> Vec<LogEntry> {
             let timestamp = parts.next()?.to_string();
             let level = parts.next()?.to_string();
             let message = parts.next()?.to_string();
+            let chain =
+                logparse::detect_chain_from_message(&message).map(|chain| chain.to_string());
             Some(LogEntry {
                 timestamp,
                 level,
                 message,
-                chain: None,
+                chain,
                 epoch,
             })
         })
@@ -1644,6 +1653,10 @@ fn parse_log_entries(path: &Path, limit: usize, epoch: u64) -> Vec<LogEntry> {
     entries.reverse();
     entries.truncate(limit);
     entries
+}
+
+pub struct RuleTestGuard {
+    _lock: RuntimeFileLockGuard,
 }
 
 pub struct MihomoCore {
@@ -1719,6 +1732,17 @@ impl MihomoCore {
         if let Err(error) = self.system_proxy.recover().await {
             self.add_log(&format!("系统代理还原失败：{}", error.message), "error");
         }
+    }
+
+    fn rule_test_lock_path(&self) -> PathBuf {
+        self.runtime_dir.join("rule-test.lock")
+    }
+
+    pub fn begin_rule_test(&self) -> AppResult<RuleTestGuard> {
+        let lock = try_acquire_runtime_file_lock(&self.rule_test_lock_path())?.ok_or_else(|| {
+            AppError::conflict("核心正在切换或另一项分流测试正在进行中，请稍后重试")
+        })?;
+        Ok(RuleTestGuard { _lock: lock })
     }
 
     pub fn core_kind(&self) -> CoreKind {
@@ -2976,11 +3000,18 @@ impl MihomoCore {
         let default_node = settings.selected_node.clone();
         let backup_node = settings.backup_node.clone();
         let failover_state = crate::failover::read_state(&settings_path);
-        let active_from_state = failover_state
-            .active_node
+        let pending_active = self.lock().failover_pending_active.clone();
+        let active_from_state = pending_active
             .as_deref()
             .filter(|name| *name == default_node || *name == backup_node)
             .map(str::to_string)
+            .or_else(|| {
+                failover_state
+                    .active_node
+                    .as_deref()
+                    .filter(|name| *name == default_node || *name == backup_node)
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| default_node.clone());
         let prefer_backup = !backup_node.is_empty()
             && backup_node != default_node
@@ -4868,6 +4899,7 @@ impl MihomoCore {
                 switched: false,
                 started: false,
                 fallback_to_system_proxy: false,
+                node_switch_error: None,
             });
         }
         lock_store(&self.store).validate_core_kind(kind)?;
@@ -4882,6 +4914,7 @@ impl MihomoCore {
                 switched: false,
                 started: false,
                 fallback_to_system_proxy: false,
+                node_switch_error: None,
             });
         }
         let was_running = self.is_running();
@@ -4919,6 +4952,7 @@ impl MihomoCore {
                             switched: result.switched,
                             started: result.started,
                             fallback_to_system_proxy: result.fallback_to_system_proxy,
+                            node_switch_error: result.node_switch_error,
                         })
                     } else {
                         let _ = lock_store(&self.store).reload();
@@ -4938,12 +4972,15 @@ impl MihomoCore {
                 }
             };
         }
+        let _rule_test_lock = try_acquire_runtime_file_lock(&self.rule_test_lock_path())?
+            .ok_or_else(|| {
+                AppError::conflict("核心切换或分流测试正在进行中，暂不能切换核心类型")
+            })?;
         let previous_settings = lock_store(&self.store).settings().clone();
         if !was_running {
             lock_store(&self.store).set_core_kind(kind)?;
             self.clear_delays();
             drop(transition);
-            self.probe_failover_after_core_switch().await;
             return Ok(CoreSwitchResult {
                 kind,
                 previous_kind,
@@ -4951,6 +4988,7 @@ impl MihomoCore {
                 switched: true,
                 started: false,
                 fallback_to_system_proxy: false,
+                node_switch_error: None,
             });
         }
         if let Err(error) = self.resolve_core_path_for(kind) {
@@ -5010,13 +5048,32 @@ impl MihomoCore {
             Ok(fell_back) => {
                 drop(transition);
                 self.probe_failover_after_core_switch().await;
+                let (switch_failed, switch_error) = {
+                    let guard = lock_store(&self.store);
+                    let state = crate::failover::read_state(guard.file_path());
+                    (state.switch_failed, state.switch_error)
+                };
+                let running = self.is_running();
+                let node_switch_error = (switch_failed || !running).then(|| {
+                    let running_suffix = if running {
+                        ""
+                    } else {
+                        "，核心当前未运行"
+                    };
+                    format!(
+                        "节点故障切换失败{}：{}",
+                        running_suffix,
+                        switch_error.unwrap_or_else(|| "核心当前未运行".to_string())
+                    )
+                });
                 Ok(CoreSwitchResult {
                     kind,
                     previous_kind,
                     was_running: true,
                     switched: true,
-                    started: true,
+                    started: running,
                     fallback_to_system_proxy: fallback_to_system_proxy || fell_back,
+                    node_switch_error,
                 })
             }
             Err(start_error) => {
@@ -6035,7 +6092,10 @@ impl MihomoCore {
         Ok(true)
     }
 
-    pub(crate) async fn probe_failover_after_core_switch(&self) {
+    pub(crate) async fn probe_failover_after_core_switch(self: &Arc<Self>) {
+        if !self.is_running() {
+            return;
+        }
         let (settings_path, default_node, backup_node) = {
             let mut guard = lock_store(&self.store);
             let _ = guard.reload_if_changed();
@@ -6058,45 +6118,32 @@ impl MihomoCore {
         };
         let default_supported = supported(&default_node);
         let backup_supported = backup_required && supported(&backup_node);
-        let (default_ok, backup_ok) = if self.is_running() {
-            let mut names = vec![default_node.clone()];
-            if backup_required {
-                names.push(backup_node.clone());
+        let mut names = vec![default_node.clone()];
+        if backup_required {
+            names.push(backup_node.clone());
+        }
+        let health = match self.probe_failover_nodes(&names).await {
+            Ok(value) => value,
+            Err(error) => {
+                self.add_log(
+                    &format!("核心切换后节点探测失败：{}", error.message),
+                    "warn",
+                );
+                HashMap::new()
             }
-            let health = match self.probe_failover_nodes(&names).await {
-                Ok(value) => value,
-                Err(error) => {
-                    self.add_log(
-                        &format!("核心切换后节点探测失败：{}", error.message),
-                        "warn",
-                    );
-                    return;
-                }
-            };
-            (
-                health.get(&default_node).copied().unwrap_or(false),
-                if backup_required {
-                    health.get(&backup_node).copied().unwrap_or(false)
-                } else {
-                    true
-                },
-            )
+        };
+        let default_ok = health.get(&default_node).copied().unwrap_or(false);
+        let backup_ok = if backup_required {
+            health.get(&backup_node).copied().unwrap_or(false)
         } else {
-            (
-                default_supported,
-                if backup_required {
-                    backup_supported
-                } else {
-                    true
-                },
-            )
+            true
         };
         let both_unavailable = backup_required && !default_ok && !backup_ok;
         let mut warnings = Vec::new();
         if !default_ok {
             warnings.push(format!("默认节点不可用：{default_node}"));
         }
-        if backup_required && !backup_ok {
+        if backup_required && !default_ok && !backup_ok {
             warnings.push(format!("备用节点不可用：{backup_node}"));
         }
         let notice = if warnings.is_empty() {
@@ -6121,29 +6168,31 @@ impl MihomoCore {
                 false
             }
         };
-        let active = state
+        let previous_active = state
             .active_node
             .clone()
             .filter(|name| active_valid(name));
-        let mut next_active = active.unwrap_or_else(|| {
-            if backup_required && backup_supported && !default_supported {
-                backup_node.clone()
-            } else if backup_required && !default_supported && !backup_supported {
-                backup_node.clone()
-            } else {
-                default_node.clone()
-            }
-        });
-        if !active_valid(&next_active) {
-            next_active = if backup_required && backup_supported {
-                backup_node.clone()
-            } else {
-                default_node.clone()
-            };
-        }
+        let runtime_node = previous_active
+            .clone()
+            .unwrap_or_else(|| default_node.clone());
+        let previous_role_backup = if previous_active.as_deref() == Some(backup_node.as_str()) {
+            true
+        } else if previous_active.as_deref() == Some(default_node.as_str()) {
+            false
+        } else {
+            state.active_role.as_deref() == Some("backup")
+        };
+        let next_active = if default_ok {
+            default_node.clone()
+        } else if backup_required && backup_ok {
+            backup_node.clone()
+        } else {
+            runtime_node.clone()
+        };
+        let next_role_backup = backup_required && next_active == backup_node;
         state.active_node = Some(next_active.clone());
         state.active_role = Some(
-            if backup_required && next_active == backup_node {
+            if next_role_backup {
                 "backup"
             } else {
                 "default"
@@ -6153,11 +6202,181 @@ impl MihomoCore {
         state.default_healthy = Some(default_ok);
         state.backup_healthy = Some(backup_ok);
         state.both_unavailable = both_unavailable;
-        state.message = both_unavailable.then(|| "默认节点与备用节点均不可用".to_string());
+        state.message = both_unavailable
+            .then(|| "默认节点与备用节点均不可用，当前核心网络不可用".to_string());
         state.notice = notice.clone();
+        state.switch_failed = false;
+        state.switch_error = None;
+        state.updated_at = Some(now_iso());
+        let kind = self.core_kind();
+        let needs_switch = self.is_running() && next_active != runtime_node;
+        let mut switched = false;
+        let mut restart_monitor = false;
+        if needs_switch {
+            if kind == CoreKind::Xray {
+                self.lock().failover_pending_active = Some(next_active.clone());
+                match self.restart_with_failover_retries().await {
+                    Ok(()) => {
+                        self.lock().failover_pending_active = None;
+                        switched = true;
+                    }
+                    Err(error) => {
+                        self.lock().failover_pending_active = None;
+                        state.active_node = Some(runtime_node.clone());
+                        state.active_role = Some(
+                            if previous_role_backup {
+                                "backup"
+                            } else {
+                                "default"
+                            }
+                            .to_string(),
+                        );
+                        state.switch_failed = true;
+                        state.switch_error = Some(format!("节点切换失败：{}", error.message));
+                        state.updated_at = Some(now_iso());
+                        self.add_log(
+                            &format!("核心切换后切换节点失败：{}", error.message),
+                            "error",
+                        );
+                        restart_monitor = true;
+                    }
+                }
+            } else if kind == CoreKind::Mihomo {
+                match self.sync_mihomo_failover_group_mode(next_role_backup).await {
+                    Ok(changed) => {
+                        switched = changed;
+                    }
+                    Err(error) => {
+                        state.active_node = Some(runtime_node.clone());
+                        state.active_role = Some(
+                            if previous_role_backup {
+                                "backup"
+                            } else {
+                                "default"
+                            }
+                            .to_string(),
+                        );
+                        state.switch_failed = true;
+                        state.switch_error = Some(format!("节点切换失败：{}", error.message));
+                        state.updated_at = Some(now_iso());
+                        self.add_log(
+                            &format!("核心切换后切换节点失败：{}", error.message),
+                            "warn",
+                        );
+                    }
+                }
+            } else {
+                match self.select_node(&next_active, false).await {
+                    Ok(()) => {
+                        switched = true;
+                    }
+                    Err(error) => {
+                        state.active_node = Some(runtime_node.clone());
+                        state.active_role = Some(
+                            if previous_role_backup {
+                                "backup"
+                            } else {
+                                "default"
+                            }
+                            .to_string(),
+                        );
+                        state.switch_failed = true;
+                        state.switch_error = Some(format!("节点切换失败：{}", error.message));
+                        state.updated_at = Some(now_iso());
+                        self.add_log(
+                            &format!("核心切换后切换节点失败：{}", error.message),
+                            "warn",
+                        );
+                    }
+                }
+            }
+            if switched {
+                if kind == CoreKind::Xray {
+                    state.migration_failed = false;
+                    state.migration_error = None;
+                    restart_monitor = true;
+                } else {
+                    match self.migrate_connections_after_failover().await {
+                        Ok(ConnectionMigrationOutcome::Completed) => {
+                            state.migration_failed = false;
+                            state.migration_error = None;
+                        }
+                        Ok(ConnectionMigrationOutcome::Unsupported) => {
+                            if kind == CoreKind::SingBox && self.is_running() {
+                                self.add_log(
+                                    "当前 sing-box 版本不支持关闭全部连接，改用重启核心迁移连接",
+                                    "info",
+                                );
+                                self.lock().failover_pending_active = Some(next_active.clone());
+                                match self.restart_with_failover_retries().await {
+                                    Ok(()) => {
+                                        self.lock().failover_pending_active = None;
+                                        state.migration_failed = false;
+                                        state.migration_error = None;
+                                    }
+                                    Err(error) => {
+                                        self.lock().failover_pending_active = None;
+                                        state.active_node = Some(runtime_node.clone());
+                                        state.active_role = Some(
+                                            if previous_role_backup {
+                                                "backup"
+                                            } else {
+                                                "default"
+                                            }
+                                            .to_string(),
+                                        );
+                                        state.switch_failed = true;
+                                        state.switch_error =
+                                            Some(format!("节点切换失败：{}", error.message));
+                                        state.updated_at = Some(now_iso());
+                                        self.add_log(
+                                            &format!("节点切换失败：{}", error.message),
+                                            "error",
+                                        );
+                                        switched = false;
+                                        restart_monitor = true;
+                                    }
+                                }
+                            } else {
+                                self.add_log(
+                                    "当前核心版本不支持关闭全部连接，旧连接将在断开后自然释放",
+                                    "info",
+                                );
+                                state.migration_failed = false;
+                                state.migration_error = None;
+                            }
+                        }
+                        Err(error) => {
+                            state.migration_failed = true;
+                            state.migration_error = Some(format!("连接迁移失败：{}", error.message));
+                            self.add_log(
+                                &format!("节点切换后迁移连接失败：{}", error.message),
+                                "warn",
+                            );
+                        }
+                    }
+                }
+            }
+        }
         state.updated_at = Some(now_iso());
         if let Err(error) = crate::failover::write_state(&settings_path, &state) {
             self.add_log(&format!("保存核心切换检测结果失败：{}", error.message), "warn");
+        }
+        if restart_monitor {
+            self.start_failover_monitor();
+        }
+        if switched {
+            if state.active_role.as_deref() == Some("backup") {
+                self.add_log(
+                    &format!("默认节点不可用，已切换到备用节点：{}", state.active_node.as_deref().unwrap_or("")),
+                    "info",
+                );
+            } else {
+                self.add_log(
+                    &format!("默认节点可用，已切换到默认节点：{}", state.active_node.as_deref().unwrap_or("")),
+                    "info",
+                );
+            }
         }
         if notice != previous_notice {
             if let Some(notice) = notice {
@@ -7085,7 +7304,7 @@ impl MihomoCore {
         let mut probes = futures_util::stream::iter(targets.into_iter().map(|(index, port)| {
             let health_check_url = health_check_url.clone();
             async move {
-                let delay = probe_through_proxy(port, &health_check_url, Duration::from_secs(5))
+                let delay = probe_through_proxy(port, &health_check_url, Duration::from_secs(4))
                     .await
                     .ok();
                 (index, delay)
@@ -7775,6 +7994,15 @@ fn canonical_builtin_chain(name: &str) -> Option<&'static str> {
     }
 }
 
+fn known_chain_node(tags: Option<&NodeTags>, names: &[&str]) -> Option<String> {
+    let tags = tags?;
+    names.iter().find_map(|name| {
+        let resolved = tags.resolve(name)?;
+        let display = tags.original(&resolved).unwrap_or(resolved.as_str());
+        Some(display.to_string())
+    })
+}
+
 fn normalize_connection_row(row: &mut ConnectionRow, tags: Option<&NodeTags>) {
     let source = if row.raw_chains.is_empty() {
         row.chains.clone()
@@ -7785,16 +8013,143 @@ fn normalize_connection_row(row: &mut ConnectionRow, tags: Option<&NodeTags>) {
         .iter()
         .map(|name| display_chain_name(tags, name))
         .collect();
-    let Some(first) = source.iter().map(|name| name.trim()).find(|name| !name.is_empty())
-    else {
+    let names: Vec<&str> = source
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let Some(first) = names.first().copied() else {
         row.chains.clear();
         return;
     };
-    if let Some(builtin) = canonical_builtin_chain(first) {
+    if let Some(builtin) = names
+        .iter()
+        .find_map(|name| canonical_builtin_chain(name))
+    {
         row.chains = vec![builtin.to_string()];
         return;
     }
+    if let Some(node) = known_chain_node(tags, &names) {
+        row.chains = vec![node];
+        return;
+    }
     row.chains = vec![display_chain_name(tags, first)];
+}
+
+fn sanitize_rule_field(raw: &str) -> String {
+    raw.replace(['\n', '\r', '\t'], " ").trim().to_string()
+}
+
+fn normalize_rule_kind(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut normalized = String::new();
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if ch.is_whitespace() || ch == '_' || ch == '-' {
+            if !normalized.is_empty() && !normalized.ends_with('-') {
+                normalized.push('-');
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() {
+            let previous = index
+                .checked_sub(1)
+                .and_then(|value| chars.get(value))
+                .copied();
+            let next = chars.get(index + 1).copied();
+            let previous_lower = previous.is_some_and(|value| value.is_ascii_lowercase());
+            let acronym_boundary = previous.is_some_and(|value| value.is_ascii_uppercase())
+                && next.is_some_and(|value| value.is_ascii_lowercase());
+            if !normalized.is_empty()
+                && !normalized.ends_with('-')
+                && (previous_lower || acronym_boundary)
+            {
+                normalized.push('-');
+            }
+        }
+        normalized.push(ch.to_ascii_uppercase());
+    }
+    let normalized = normalized.trim_matches('-');
+    normalized
+        .replace("SRC-GEO-IP", "SRC-GEOIP")
+        .replace("GEO-IP", "GEOIP")
+        .replace("GEO-SITE", "GEOSITE")
+        .replace("IPCIDR6", "IP-CIDR6")
+        .replace("IPCIDR", "IP-CIDR")
+}
+
+fn format_singbox_rule(raw: &str, target: Option<&str>) -> Option<String> {
+    let (matcher, action) = raw.split_once("=>")?;
+    let matcher = matcher.trim();
+    let action = action.trim();
+    let fallback_target = target.map(sanitize_rule_field).unwrap_or_default();
+    let target = if action.is_empty() {
+        fallback_target
+    } else {
+        sanitize_rule_field(action)
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let (kind, payload) = if matcher.eq_ignore_ascii_case("final") {
+        ("MATCH".to_string(), None)
+    } else if let Some((field, payload)) = matcher.split_once(':') {
+        (normalize_rule_kind(field), Some(payload))
+    } else {
+        (normalize_rule_kind(matcher), None)
+    };
+    if kind.is_empty() {
+        return None;
+    }
+    let mut parts = vec![kind];
+    if let Some(payload) = payload.map(sanitize_rule_field).filter(|value| !value.is_empty()) {
+        parts.push(payload);
+    }
+    parts.push(sanitize_rule_field(&target));
+    Some(parts.join(","))
+}
+
+fn connection_rule(item: &serde_json::Value, chains: &[String]) -> Option<String> {
+    let raw = item
+        .get("rule")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let target = chains
+        .iter()
+        .rev()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty());
+    if raw.contains("=>") {
+        return format_singbox_rule(raw, target);
+    }
+    let kind = normalize_rule_kind(raw);
+    if kind.is_empty() {
+        return None;
+    }
+    if kind == "FINAL" {
+        let target = sanitize_rule_field(target?);
+        return (!target.is_empty()).then(|| format!("MATCH,{target}"));
+    }
+    let mut parts = vec![kind];
+    if let Some(payload) = item
+        .get("rulePayload")
+        .and_then(serde_json::Value::as_str)
+        .map(sanitize_rule_field)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(payload);
+    }
+    if let Some(target) = target
+        .map(sanitize_rule_field)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(target);
+    }
+    Some(parts.join(","))
 }
 
 fn xray_access_row(
@@ -7816,6 +8171,7 @@ fn xray_access_row(
         process: UNKNOWN_PROCESS.to_string(),
         chains: raw_chains.clone(),
         raw_chains,
+        rule: None,
         upload: 0,
         download: 0,
         start: timestamp.to_string(),
@@ -7888,6 +8244,7 @@ fn connection_row(item: &serde_json::Value) -> (ConnectionRow, Option<u16>) {
                 .collect()
         })
         .unwrap_or_default();
+    let rule = connection_rule(item, &chains);
     (
         ConnectionRow {
             id: item
@@ -7901,6 +8258,7 @@ fn connection_row(item: &serde_json::Value) -> (ConnectionRow, Option<u16>) {
             process,
             raw_chains: chains.clone(),
             chains,
+            rule,
             upload: item
                 .get("upload")
                 .and_then(|value| value.as_u64())
@@ -8172,6 +8530,17 @@ mod tests {
             },
         );
         (core, dir)
+    }
+
+    #[test]
+    fn rule_test_lock_rejects_concurrent_rule_test() {
+        let (core, dir) = test_core("rule-test-lock");
+        let guard = core.begin_rule_test().expect("获取分流测试锁");
+        assert!(core.begin_rule_test().is_err(), "并发分流测试应被拒绝");
+        drop(guard);
+        let guard = core.begin_rule_test().expect("锁释放后应可再次测试");
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -8921,6 +9290,15 @@ echo 'sing-box version 9.9.9'\n",
             ]
         );
 
+        let mut mihomo_leaf_first = row("mihomo-leaf", "2026-12-29T00:00:00Z");
+        mihomo_leaf_first.chains = vec![
+            "宝贝云".to_string(),
+            "自动选择".to_string(),
+            "剩余流量：553.14 GB".to_string(),
+        ];
+        normalize_connection_row(&mut mihomo_leaf_first, Some(&tags));
+        assert_eq!(mihomo_leaf_first.chains, vec!["宝贝云".to_string()]);
+
         let mut singbox = row("singbox", "2026-12-29T00:00:00Z");
         singbox.chains = vec!["宝贝云".to_string(), "PROXY".to_string()];
         normalize_connection_row(&mut singbox, Some(&tags));
@@ -8938,6 +9316,54 @@ echo 'sing-box version 9.9.9'\n",
     }
 
     #[test]
+    fn extracts_connection_match_rules() {
+        let (mihomo, _) = connection_row(&serde_json::json!({
+            "id": "mihomo-1",
+            "metadata": { "host": "www.google.com", "destinationPort": 443 },
+            "chains": ["日本02", "PROXY"],
+            "rule": "DomainSuffix",
+            "rulePayload": "google.com"
+        }));
+        assert_eq!(
+            mihomo.rule.as_deref(),
+            Some("DOMAIN-SUFFIX,google.com,PROXY")
+        );
+
+        let (fallback, _) = connection_row(&serde_json::json!({
+            "id": "mihomo-2",
+            "chains": ["DIRECT"],
+            "rule": "Match",
+            "rulePayload": ""
+        }));
+        assert_eq!(fallback.rule.as_deref(), Some("MATCH,DIRECT"));
+
+        let (singbox, _) = connection_row(&serde_json::json!({
+            "id": "singbox-1",
+            "chains": ["日本02", "PROXY"],
+            "rule": "domain_suffix: example.com => PROXY",
+            "rulePayload": ""
+        }));
+        assert_eq!(
+            singbox.rule.as_deref(),
+            Some("DOMAIN-SUFFIX,example.com,PROXY")
+        );
+
+        let (singbox_final, _) = connection_row(&serde_json::json!({
+            "id": "singbox-2",
+            "chains": ["DIRECT"],
+            "rule": "final",
+            "rulePayload": ""
+        }));
+        assert_eq!(singbox_final.rule.as_deref(), Some("MATCH,DIRECT"));
+
+        let (missing, _) = connection_row(&serde_json::json!({
+            "id": "xray-1",
+            "chains": ["DIRECT"]
+        }));
+        assert_eq!(missing.rule, None);
+    }
+
+    #[test]
     fn builds_xray_connection_rows() {
         let direct = xray_access_row(
             1,
@@ -8951,6 +9377,7 @@ echo 'sing-box version 9.9.9'\n",
         assert_eq!(direct.network, "tcp");
         assert_eq!(direct.chains, vec!["DIRECT".to_string()]);
         assert_eq!(direct.process, UNKNOWN_PROCESS);
+        assert_eq!(direct.rule, None);
 
         let proxied = xray_access_row(
             2,
@@ -8982,6 +9409,7 @@ echo 'sing-box version 9.9.9'\n",
             process: UNKNOWN_PROCESS.to_string(),
             chains: Vec::new(),
             raw_chains: Vec::new(),
+            rule: None,
             upload: 0,
             download: 0,
             start: start.to_string(),
@@ -9040,5 +9468,25 @@ echo 'sing-box version 9.9.9'\n",
         assert!(used.contains(&9));
         assert!(used.contains(&10));
         assert!(used.contains(&11));
+    }
+
+    #[test]
+    fn restores_log_chain_from_persisted_file() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-log-parse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("core.log");
+        let content = concat!(
+            "2026-12-30T13:07:26.000+08:00\tinfo\t[TCP] 127.0.0.1:1 --> example.com:443 match Match using DIRECT\n",
+            "2026-12-30T13:07:27.000+08:00\tinfo\t[UDP] mihomo --> 8.8.8.8:53 match IPCIDR(8.8.8.8/32) using PROXY[节点]\n",
+            "2026-12-30T13:07:28.000+08:00\tinfo\t[TCP] 127.0.0.1:2 --> ads.example.com:443 match Match using REJECT\n"
+        );
+        std::fs::write(&path, content).expect("写入日志");
+        let entries = parse_log_entries(&path, 10, 1);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].chain, None);
+        assert_eq!(entries[1].chain.as_deref(), Some("PROXY"));
+        assert_eq!(entries[2].chain.as_deref(), Some("DIRECT"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

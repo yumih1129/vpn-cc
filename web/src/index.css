@@ -172,3 +172,9 @@
     @apply font-sans;
     }
 }
+
+@keyframes topology-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}

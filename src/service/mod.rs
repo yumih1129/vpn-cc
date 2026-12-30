@@ -462,6 +462,7 @@ pub(crate) async fn handle_switch_request(
             switched: outcome.switched,
             started: outcome.started,
             fallback_to_system_proxy: outcome.fallback_to_system_proxy,
+            node_switch_error: outcome.node_switch_error,
             message: String::new(),
         },
         Err(error) => {
@@ -475,6 +476,7 @@ pub(crate) async fn handle_switch_request(
                 switched: false,
                 started: false,
                 fallback_to_system_proxy: false,
+                node_switch_error: None,
                 message: error.message,
             }
         }
@@ -712,6 +714,7 @@ pub struct ControlService {
     last_logs_sig: Mutex<String>,
     logs_state_lock: Mutex<()>,
     last_config_sig: Mutex<String>,
+    last_failover_alert: Mutex<Option<String>>,
     last_delay_progress_sig: Mutex<String>,
     node_test_lock: Arc<tokio::sync::Mutex<()>>,
     node_page_presence: Mutex<Option<NodePagePresence>>,
@@ -767,6 +770,7 @@ impl ControlService {
             last_logs_sig: Mutex::new(String::new()),
             logs_state_lock: Mutex::new(()),
             last_config_sig: Mutex::new(String::new()),
+            last_failover_alert: Mutex::new(None),
             last_delay_progress_sig: Mutex::new(String::new()),
             node_test_lock: Arc::new(tokio::sync::Mutex::new(())),
             node_page_presence: Mutex::new(None),
@@ -840,6 +844,25 @@ impl ControlService {
             level: level.to_string(),
             message: message.to_string(),
         }));
+    }
+
+    fn announce_failover_alert(&self, state: &crate::failover::FailoverState, force: bool) {
+        let signature = state.alert_signature();
+        let changed = {
+            let mut last = self
+                .last_failover_alert
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *last != signature || force {
+                *last = signature.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed && signature.is_some() {
+            self.announce("warning", &state.alert_message());
+        }
     }
 
     pub fn sync_store_from_disk(&self) -> (bool, Option<String>) {
@@ -1447,7 +1470,6 @@ impl ControlService {
             let mut node_auto_test_node: Option<String> = None;
             let mut node_auto_test_at: Option<Instant> = None;
             let mut was_running = service.core.is_running();
-            let mut last_failover_alert = false;
             loop {
                 ticker.tick().await;
                 if service.is_shutting_down() {
@@ -1534,13 +1556,7 @@ impl ControlService {
                         false
                     }
                 };
-                let failover_alert = config.failover.has_alert();
-                if failover_alert != last_failover_alert {
-                    last_failover_alert = failover_alert;
-                    if failover_alert {
-                        service.announce("warning", &config.failover.alert_message());
-                    }
-                }
+                service.announce_failover_alert(&config.failover, false);
                 if config_changed {
                     service.send(ServiceEvent::Config(Box::new(config)));
                 }
@@ -2957,6 +2973,36 @@ impl ControlService {
         Ok(json!({ "ok": true, "count": saved.len(), "rules": saved, "message": message }))
     }
 
+    pub async fn test_rules(
+        &self,
+        target: String,
+        rules: Option<Vec<String>>,
+    ) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let target = target.trim().to_string();
+        let _rule_test_guard = self.core.begin_rule_test()?;
+        let rules = rules.unwrap_or_else(|| {
+            let store = lock_store(&self.store);
+            store.settings().rules.clone()
+        });
+        let store = self.store.clone();
+        let runtime_dir = paths::runtime_dir();
+        let target_for_task = target.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let store = lock_store(&store);
+            store.test_rules(&rules, &target_for_task, &runtime_dir)
+        })
+        .await
+        .map_err(|error| AppError::internal(format!("分流测试任务失败：{error}")))??;
+        Ok(json!({
+            "ok": true,
+            "target": target,
+            "rule": result.rule,
+            "outboundMode": result.outbound_mode,
+            "proxyChain": result.proxy_chain,
+        }))
+    }
+
     pub async fn set_core_kind(&self, raw: &str) -> AppResult<Value> {
         let kind = CoreKind::from_label(raw)
             .ok_or_else(|| AppError::conflict("核心类型仅支持：mihomo / xray / sing-box"))?;
@@ -2975,7 +3021,7 @@ impl ControlService {
         };
         let expected = self.core.core_file_target(kind);
         let file_status = asset::core_file(&expected);
-        let message = if !outcome.switched {
+        let mut message = if !outcome.switched {
             format!("当前已是核心类型：{}", kind.label())
         } else if outcome.started {
             if outcome.fallback_to_system_proxy {
@@ -2996,7 +3042,23 @@ impl ControlService {
                 expected.display()
             )
         };
-        self.announce("success", &message);
+        if let Some(error) = &outcome.node_switch_error {
+            message.push_str(&format!("；{error}"));
+        }
+        if outcome.node_switch_error.is_some() {
+            self.announce("warning", &message);
+        } else {
+            self.announce("success", &message);
+        }
+        if outcome.started {
+            let failover = {
+                let guard = lock_store(&self.store);
+                crate::failover::read_state(guard.file_path())
+            };
+            if failover.both_unavailable {
+                self.announce_failover_alert(&failover, true);
+            }
+        }
         Ok(json!({
             "ok": true,
             "kind": kind.label(),
@@ -3005,6 +3067,7 @@ impl ControlService {
             "switched": outcome.switched,
             "started": outcome.started,
             "fallbackToSystemProxy": outcome.fallback_to_system_proxy,
+            "nodeSwitchError": outcome.node_switch_error,
             "path": expected.display().to_string(),
             "fileStatus": file_status,
             "fileStatusLabel": file_status.label(),

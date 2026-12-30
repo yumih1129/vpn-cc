@@ -945,6 +945,21 @@ async fn api_rules_reset(State(state): State<WebState>) -> Result<Json<Value>, A
     api_ok(state.service.reset_rules().await)
 }
 
+#[derive(Deserialize)]
+struct RuleTestPayload {
+    target: String,
+    #[serde(default)]
+    rules: Option<Vec<String>>,
+}
+
+async fn api_rules_test(
+    State(state): State<WebState>,
+    payload: Result<Json<RuleTestPayload>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let payload = parse_json(payload)?;
+    api_ok(state.service.test_rules(payload.target, payload.rules).await)
+}
+
 async fn api_config_patch(
     State(state): State<WebState>,
     payload: Result<Json<ConfigPatch>, JsonRejection>,
@@ -1221,6 +1236,7 @@ fn build_router(state: WebState) -> Router {
         .route("/subscription/refresh-all", post(api_subscription_refresh_all))
         .route("/rules", put(api_rules_set))
         .route("/rules/reset", post(api_rules_reset))
+        .route("/rules/test", post(api_rules_test))
         .route("/config", put(api_config_patch))
         .route("/storage", put(api_storage_set))
         .route("/cores/use", post(api_core_use))
