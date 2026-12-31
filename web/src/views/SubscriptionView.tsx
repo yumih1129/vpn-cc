@@ -4,8 +4,10 @@ import {
   Check,
   Circle,
   CircleCheck,
-  Globe2,
+  Gauge,
+  Globe,
   ListFilter,
+  Minus,
   Pencil,
   Plus,
   RefreshCw,
@@ -13,7 +15,6 @@ import {
   Route,
   Rss,
   Save,
-  Timer,
   Trash2,
   X,
 } from 'lucide-react'
@@ -62,15 +63,13 @@ type SubscriptionField =
   | 'subscription'
   | 'mode'
   | 'rules'
-  | 'delay-test'
-  | 'health-check'
+  | 'probe'
   | 'subscription-refresh'
 const FIELD_ORDER: SubscriptionField[] = [
   'subscription',
   'mode',
   'rules',
-  'delay-test',
-  'health-check',
+  'probe',
   'subscription-refresh',
 ]
 
@@ -192,6 +191,9 @@ export function SubscriptionView({
   const { busy, run } = useAction(connected, refresh)
   const [url, setUrl] = useState('')
   const [healthUrl, setHealthUrl] = useState(config.healthCheckUrl)
+  const [probeSamples, setProbeSamples] = useState(String(config.probeSamples))
+  const [probeConcurrency, setProbeConcurrency] = useState(String(config.probeConcurrency))
+  const [probeTimeout, setProbeTimeout] = useState(String(config.probeTimeoutMs))
   const [rulesText, setRulesText] = useState(config.rules.join('\n'))
   const [ruleTestTarget, setRuleTestTarget] = useState('')
   const [ruleTestResult, setRuleTestResult] = useState<string | null>(null)
@@ -234,6 +236,11 @@ export function SubscriptionView({
   useEffect(() => {
     setHealthUrl(config.healthCheckUrl)
   }, [config.healthCheckUrl])
+  useEffect(() => {
+    setProbeSamples(String(config.probeSamples))
+    setProbeConcurrency(String(config.probeConcurrency))
+    setProbeTimeout(String(config.probeTimeoutMs))
+  }, [config.probeSamples, config.probeConcurrency, config.probeTimeoutMs])
   useEffect(() => {
     clearRuleTestResult()
   }, [config.coreType])
@@ -320,6 +327,61 @@ export function SubscriptionView({
     const value = healthUrl.trim()
     if (busy !== null || value.length === 0 || value === config.healthCheckUrl) return
     void run('health-url', () => api.patchConfig({ healthCheckUrl: value }))
+  }
+
+  const commitProbeNumber = (
+    raw: string,
+    current: number,
+    min: number,
+    max: number,
+    field: 'probeSamples' | 'probeConcurrency' | 'probeTimeoutMs',
+  ) => {
+    const parsed = Number.parseInt(raw.trim(), 10)
+    if (!Number.isFinite(parsed)) {
+      const restore =
+        field === 'probeSamples'
+          ? setProbeSamples
+          : field === 'probeConcurrency'
+            ? setProbeConcurrency
+            : setProbeTimeout
+      restore(String(current))
+      return
+    }
+    const clamped = Math.min(max, Math.max(min, parsed))
+    const normalized = String(clamped)
+    if (field === 'probeSamples') setProbeSamples(normalized)
+    else if (field === 'probeConcurrency') setProbeConcurrency(normalized)
+    else setProbeTimeout(normalized)
+    if (clamped === current) return
+    if (busy !== null) return
+    void run('probe', () => api.patchConfig({ [field]: clamped }))
+  }
+
+  const stepProbeNumber = (
+    raw: string,
+    current: number,
+    min: number,
+    max: number,
+    step: number,
+    delta: 1 | -1,
+    field: 'probeSamples' | 'probeConcurrency' | 'probeTimeoutMs',
+  ) => {
+    const parsed = Number.parseInt(raw.trim(), 10)
+    const base = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : current
+    const next = Math.min(max, Math.max(min, base + delta * step))
+    commitProbeNumber(String(next), current, min, max, field)
+  }
+
+  const probeNumberAtLimit = (
+    raw: string,
+    current: number,
+    min: number,
+    max: number,
+    delta: 1 | -1,
+  ) => {
+    const parsed = Number.parseInt(raw.trim(), 10)
+    const value = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : current
+    return delta < 0 ? value <= min : value >= max
   }
 
   const cycleMode = (delta: 1 | -1) => {
@@ -496,7 +558,7 @@ export function SubscriptionView({
         if (activeField === 'mode') {
           event.preventDefault()
           cycleMode(delta)
-        } else if (activeField === 'delay-test') {
+        } else if (activeField === 'probe') {
           event.preventDefault()
           cycleDelayTestMinutes(delta)
         } else if (activeField === 'subscription-refresh') {
@@ -514,11 +576,9 @@ export function SubscriptionView({
           cycleMode(1)
         } else if (activeField === 'rules') {
           rulesRef.current?.focus()
-        } else if (activeField === 'delay-test') {
+        } else if (activeField === 'probe') {
           cycleDelayTestMinutes(1)
-        } else if (activeField === 'health-check') {
-          healthUrlRef.current?.focus()
-        } else {
+        } else if (activeField === 'subscription-refresh') {
           cycleSubscriptionRefreshHours(1)
         }
         return
@@ -1011,89 +1071,359 @@ export function SubscriptionView({
         variant="outline"
         className={cn(
           'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
-          activeField === 'delay-test' && 'border-primary/50 ring-2 ring-primary/20',
+          activeField === 'probe' && 'border-primary/50 ring-2 ring-primary/20',
         )}
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <Timer className="h-4 w-4 text-muted-foreground" /> 延迟检测
+            <Gauge className="h-4 w-4 text-muted-foreground" /> 节点探测
           </ItemTitle>
         </ItemHeader>
         <ItemContent>
-          <div className="grid gap-3 sm:grid-cols-4">
-            {config.refreshMinuteOptions.map((minutes) => (
-              <ChoiceCard
-                key={minutes}
-                title={delayTestLabel(minutes)}
-                selected={config.refreshMinutes === minutes}
-                disabled={busy !== null}
-                onClick={() => {
-                  setActiveField(null)
-                  if (config.refreshMinutes === minutes) return
-                  void run('delay-test-minutes', () =>
-                    api.patchConfig({ refreshMinutes: minutes }),
-                  )
-                }}
-              />
-            ))}
-          </div>
-          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-            <span>下次检测时间：{formatDateTimeSeconds(config.nextDelayTestAt)}</span>
-            {config.delayTestProgress?.testing ? (
-              <span className="text-primary">
-                正在检测 {config.delayTestProgress.completed}/
-                {config.delayTestProgress.total}（可用 {config.delayTestProgress.alive}，失败{' '}
-                {config.delayTestProgress.failed}）
-              </span>
-            ) : config.delayTestProgress?.finishedAt ? (
-              <span>上次完成：{formatDateTimeSeconds(config.delayTestProgress.finishedAt)}</span>
-            ) : null}
-          </div>
-        </ItemContent>
-      </Item>
-
-      <Item
-        variant="outline"
-        className={cn(
-          'shrink-0 flex-col flex-nowrap items-stretch gap-3 p-4',
-          activeField === 'health-check' && 'border-primary/50 ring-2 ring-primary/20',
-        )}
-      >
-        <ItemHeader className="basis-auto">
-          <ItemTitle className="flex items-center gap-2 text-base">
-            <Globe2 className="h-4 w-4 text-muted-foreground" /> 探测地址
-          </ItemTitle>
-        </ItemHeader>
-        <ItemContent>
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <div className="relative min-w-0 flex-1">
-              <Globe2 className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                ref={healthUrlRef}
-                value={healthUrl}
-                aria-label="探测地址"
-                onFocus={() => setActiveField(null)}
-                onChange={(event) => setHealthUrl(event.target.value)}
-                placeholder="http://www.gstatic.com/generate_204"
-                className="pl-8 font-mono"
-                disabled={busy !== null}
-              />
+          <div className="flex flex-col">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-sm font-medium text-foreground">探测周期</span>
+              <div className="grid gap-3 sm:grid-cols-4">
+                {config.refreshMinuteOptions.map((minutes) => (
+                  <ChoiceCard
+                    key={minutes}
+                    title={delayTestLabel(minutes)}
+                    selected={config.refreshMinutes === minutes}
+                    disabled={busy !== null}
+                    onClick={() => {
+                      setActiveField(null)
+                      if (config.refreshMinutes === minutes) return
+                      void run('delay-test-minutes', () =>
+                        api.patchConfig({ refreshMinutes: minutes }),
+                      )
+                    }}
+                  />
+                ))}
+              </div>
             </div>
-            <Button
-              className="shrink-0"
-              onClick={saveHealthUrl}
-              disabled={
-                busy !== null ||
-                healthUrl.trim().length === 0 ||
-                healthUrl.trim() === config.healthCheckUrl
-              }
-            >
-              {busy === 'health-url' ? '保存中…' : '保存'}
-            </Button>
+            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              <span>下次探测时间：{formatDateTimeSeconds(config.nextDelayTestAt)}</span>
+              {config.delayTestProgress?.testing ? (
+                <span className="text-primary">
+                  正在探测 {config.delayTestProgress.completed}/
+                  {config.delayTestProgress.total}（可用 {config.delayTestProgress.alive}，失败{' '}
+                  {config.delayTestProgress.failed}）
+                </span>
+              ) : (
+                <span>
+                  上次探测完成：{formatDateTimeSeconds(config.delayTestProgress?.finishedAt)}
+                </span>
+              )}
+            </div>
+            <label className="mt-4 flex flex-col gap-1.5 text-sm font-medium text-foreground">
+              探测地址
+              <InputGroup className="min-w-0 border-border/70">
+                <InputGroupAddon align="inline-start">
+                  <Globe className="h-4 w-4" aria-hidden="true" />
+                </InputGroupAddon>
+                <InputGroupInput
+                  ref={healthUrlRef}
+                  value={healthUrl}
+                  aria-label="探测地址"
+                  onFocus={() => setActiveField(null)}
+                  onChange={(event) => setHealthUrl(event.target.value)}
+                  placeholder="http://www.gstatic.com/generate_204"
+                  className="font-mono"
+                  disabled={busy !== null}
+                />
+                <InputGroupAddon align="inline-end">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    onClick={saveHealthUrl}
+                    disabled={
+                      busy !== null ||
+                      healthUrl.trim().length === 0 ||
+                      healthUrl.trim() === config.healthCheckUrl
+                    }
+                  >
+                    {busy === 'health-url' ? '保存中…' : '保存'}
+                  </Button>
+                </InputGroupAddon>
+              </InputGroup>
+            </label>
+            <div className="mt-2 grid gap-3 sm:grid-cols-3">
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="probe-samples"
+                  className="text-sm font-medium text-foreground"
+                >
+                  采样次数
+                </label>
+                <InputGroup className="min-w-0 border-border/70">
+                  <InputGroupAddon align="inline-start">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onMouseDown={(event) => event.preventDefault()}
+                      size="icon-xs"
+                      aria-label="减少采样次数"
+                      onClick={() =>
+                        stepProbeNumber(
+                          probeSamples,
+                          config.probeSamples,
+                          1,
+                          10,
+                          1,
+                          -1,
+                          'probeSamples',
+                        )
+                      }
+                      disabled={
+                        busy !== null ||
+                        probeNumberAtLimit(probeSamples, config.probeSamples, 1, 10, -1)
+                      }
+                    >
+                      <Minus className="h-3 w-3" />
+                    </Button>
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    id="probe-samples"
+                    inputMode="numeric"
+                    value={probeSamples}
+                    aria-label="采样次数"
+                    placeholder="连续探测次数（1–10，默认 5）"
+                    onFocus={() => setActiveField(null)}
+                    onChange={(event) => setProbeSamples(event.target.value)}
+                    onBlur={() =>
+                      commitProbeNumber(probeSamples, config.probeSamples, 1, 10, 'probeSamples')
+                    }
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        commitProbeNumber(
+                          probeSamples,
+                          config.probeSamples,
+                          1,
+                          10,
+                          'probeSamples',
+                        )
+                      }
+                    }}
+                    className="font-mono"
+                    disabled={busy !== null}
+                  />
+                  <InputGroupAddon align="inline-end">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onMouseDown={(event) => event.preventDefault()}
+                      size="icon-xs"
+                      aria-label="增加采样次数"
+                      onClick={() =>
+                        stepProbeNumber(
+                          probeSamples,
+                          config.probeSamples,
+                          1,
+                          10,
+                          1,
+                          1,
+                          'probeSamples',
+                        )
+                      }
+                      disabled={
+                        busy !== null ||
+                        probeNumberAtLimit(probeSamples, config.probeSamples, 1, 10, 1)
+                      }
+                    >
+                      <Plus className="h-3 w-3" />
+                    </Button>
+                  </InputGroupAddon>
+                </InputGroup>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="probe-concurrency"
+                  className="text-sm font-medium text-foreground"
+                >
+                  并发数
+                </label>
+                <InputGroup className="min-w-0 border-border/70">
+                  <InputGroupAddon align="inline-start">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onMouseDown={(event) => event.preventDefault()}
+                      size="icon-xs"
+                      aria-label="减少并发数"
+                      onClick={() =>
+                        stepProbeNumber(
+                          probeConcurrency,
+                          config.probeConcurrency,
+                          1,
+                          32,
+                          1,
+                          -1,
+                          'probeConcurrency',
+                        )
+                      }
+                      disabled={
+                        busy !== null ||
+                        probeNumberAtLimit(probeConcurrency, config.probeConcurrency, 1, 32, -1)
+                      }
+                    >
+                      <Minus className="h-3 w-3" />
+                    </Button>
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    id="probe-concurrency"
+                    inputMode="numeric"
+                    value={probeConcurrency}
+                    aria-label="并发数"
+                    placeholder="并发探测节点数（1–32，默认 8）"
+                    onFocus={() => setActiveField(null)}
+                    onChange={(event) => setProbeConcurrency(event.target.value)}
+                    onBlur={() =>
+                      commitProbeNumber(
+                        probeConcurrency,
+                        config.probeConcurrency,
+                        1,
+                        32,
+                        'probeConcurrency',
+                      )
+                    }
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        commitProbeNumber(
+                          probeConcurrency,
+                          config.probeConcurrency,
+                          1,
+                          32,
+                          'probeConcurrency',
+                        )
+                      }
+                    }}
+                    className="font-mono"
+                    disabled={busy !== null}
+                  />
+                  <InputGroupAddon align="inline-end">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onMouseDown={(event) => event.preventDefault()}
+                      size="icon-xs"
+                      aria-label="增加并发数"
+                      onClick={() =>
+                        stepProbeNumber(
+                          probeConcurrency,
+                          config.probeConcurrency,
+                          1,
+                          32,
+                          1,
+                          1,
+                          'probeConcurrency',
+                        )
+                      }
+                      disabled={
+                        busy !== null ||
+                        probeNumberAtLimit(probeConcurrency, config.probeConcurrency, 1, 32, 1)
+                      }
+                    >
+                      <Plus className="h-3 w-3" />
+                    </Button>
+                  </InputGroupAddon>
+                </InputGroup>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="probe-timeout"
+                  className="text-sm font-medium text-foreground"
+                >
+                  单次超时（毫秒）
+                </label>
+                <InputGroup className="min-w-0 border-border/70">
+                  <InputGroupAddon align="inline-start">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onMouseDown={(event) => event.preventDefault()}
+                      size="icon-xs"
+                      aria-label="减少单次超时"
+                      onClick={() =>
+                        stepProbeNumber(
+                          probeTimeout,
+                          config.probeTimeoutMs,
+                          1000,
+                          15000,
+                          500,
+                          -1,
+                          'probeTimeoutMs',
+                        )
+                      }
+                      disabled={
+                        busy !== null ||
+                        probeNumberAtLimit(probeTimeout, config.probeTimeoutMs, 1000, 15000, -1)
+                      }
+                    >
+                      <Minus className="h-3 w-3" />
+                    </Button>
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    id="probe-timeout"
+                    inputMode="numeric"
+                    value={probeTimeout}
+                    aria-label="单次超时"
+                    placeholder="单次探测超时（1000–15000，默认 5000）"
+                    onFocus={() => setActiveField(null)}
+                    onChange={(event) => setProbeTimeout(event.target.value)}
+                    onBlur={() =>
+                      commitProbeNumber(
+                        probeTimeout,
+                        config.probeTimeoutMs,
+                        1000,
+                        15000,
+                        'probeTimeoutMs',
+                      )
+                    }
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        commitProbeNumber(
+                          probeTimeout,
+                          config.probeTimeoutMs,
+                          1000,
+                          15000,
+                          'probeTimeoutMs',
+                        )
+                      }
+                    }}
+                    className="font-mono"
+                    disabled={busy !== null}
+                  />
+                  <InputGroupAddon align="inline-end">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onMouseDown={(event) => event.preventDefault()}
+                      size="icon-xs"
+                      aria-label="增加单次超时"
+                      onClick={() =>
+                        stepProbeNumber(
+                          probeTimeout,
+                          config.probeTimeoutMs,
+                          1000,
+                          15000,
+                          500,
+                          1,
+                          'probeTimeoutMs',
+                        )
+                      }
+                      disabled={
+                        busy !== null ||
+                        probeNumberAtLimit(probeTimeout, config.probeTimeoutMs, 1000, 15000, 1)
+                      }
+                    >
+                      <Plus className="h-3 w-3" />
+                    </Button>
+                  </InputGroupAddon>
+                </InputGroup>
+              </div>
+            </div>
           </div>
-          <p className="mt-2 text-xs text-muted-foreground">
-            用于延迟检测与默认/备用切换探测，支持 HTTP / HTTPS；保存后即时生效。
-          </p>
         </ItemContent>
       </Item>
 
@@ -1107,12 +1437,14 @@ export function SubscriptionView({
       >
         <ItemHeader className="basis-auto">
           <ItemTitle className="flex items-center gap-2 text-base">
-            <RefreshCw className="h-4 w-4 text-muted-foreground" /> 定时刷新
+            <RefreshCw className="h-4 w-4 text-muted-foreground" /> 订阅更新
           </ItemTitle>
         </ItemHeader>
-        <ItemContent>
-          <div className="grid gap-3 sm:grid-cols-5">
-            {config.subscriptionRefreshHourOptions.map((hours) => (
+        <ItemContent className="gap-2">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium text-foreground">更新周期</span>
+            <div className="grid gap-3 sm:grid-cols-5">
+              {config.subscriptionRefreshHourOptions.map((hours) => (
               <ChoiceCard
                 key={hours}
                 title={subscriptionRefreshHoursLabel(hours)}
@@ -1125,10 +1457,11 @@ export function SubscriptionView({
                     api.patchConfig({ subscriptionRefreshHours: hours }),
                   )
                 }}
-              />
-            ))}
+                />
+              ))}
+            </div>
           </div>
-          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
             <span>下次刷新时间：{formatDateTimeSeconds(config.subscriptionNextRefreshAt)}</span>
             {config.subscriptionRefreshProgress?.refreshing ? (
               <span className="text-primary">
@@ -1138,7 +1471,7 @@ export function SubscriptionView({
                 {config.subscriptionRefreshProgress.failed}）
               </span>
             ) : (
-              <span>上次完成：{formatDateTimeSeconds(config.subscriptionLastCompletedAt)}</span>
+              <span>上次更新完成：{formatDateTimeSeconds(config.subscriptionLastCompletedAt)}</span>
             )}
           </div>
         </ItemContent>

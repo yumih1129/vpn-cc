@@ -30,7 +30,7 @@ fn defaults_and_persistence_round_trip() {
     assert_eq!(
         store.settings().subscription_refresh_hours,
         0,
-        "默认定时刷新应关闭"
+        "默认订阅更新应关闭"
     );
     assert_eq!(store.settings().rules.len(), 20);
     assert!(!store.settings().block_ads);
@@ -301,7 +301,7 @@ fn subscription_schedule_tracks_refresh_cycles_in_runtime_state() {
 
     store
         .set_subscription_refresh_hours(6)
-        .expect("开启定时刷新");
+        .expect("开启订阅更新");
     let next = store
         .subscription_next_refresh_at()
         .expect("应生成下次刷新时间");
@@ -334,9 +334,9 @@ fn subscription_schedule_tracks_refresh_cycles_in_runtime_state() {
         .expect("恢复有效调度状态");
     store
         .set_subscription_refresh_hours(0)
-        .expect("关闭定时刷新");
+        .expect("关闭订阅更新");
     assert!(store.subscription_next_refresh_at().is_none());
-    assert!(!schedule_file.exists(), "关闭定时刷新后应清理调度状态文件");
+    assert!(!schedule_file.exists(), "关闭订阅更新后应清理调度状态文件");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -440,7 +440,7 @@ fn reconciles_schedule_when_missing_or_disabled() {
     );
     store
         .set_subscription_refresh_hours(0)
-        .expect("关闭定时刷新");
+        .expect("关闭订阅更新");
     assert!(!schedule_file.exists());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -495,7 +495,7 @@ fn reload_recomputes_schedule_when_external_refresh_hours_changes() {
         .expect("保存订阅");
     store
         .set_subscription_refresh_hours(6)
-        .expect("开启定时刷新");
+        .expect("开启订阅更新");
     let updated_at = store
         .settings()
         .subscriptions

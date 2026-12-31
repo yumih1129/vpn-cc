@@ -13,13 +13,19 @@ use crate::ui::layout::display_width;
 use crate::ui::theme::Theme;
 use crate::ui::widgets::{self, table};
 
-const TABLE_WIDTHS: [Constraint; 6] = [
-    Constraint::Percentage(29),
-    Constraint::Percentage(8),
-    Constraint::Percentage(29),
-    Constraint::Percentage(12),
+const TREND_DELAY_COLOR: Color = Color::Rgb(16, 185, 129);
+const TREND_LOSS_COLOR: Color = Color::Rgb(239, 68, 68);
+const TREND_JITTER_COLOR: Color = Color::Rgb(245, 158, 11);
+const TREND_FAILURE_COLOR: Color = Color::Rgb(239, 68, 68);
+const TABLE_WIDTHS: [Constraint; 8] = [
+    Constraint::Percentage(21),
     Constraint::Percentage(10),
-    Constraint::Percentage(12),
+    Constraint::Percentage(23),
+    Constraint::Percentage(11),
+    Constraint::Percentage(9),
+    Constraint::Percentage(9),
+    Constraint::Percentage(8),
+    Constraint::Percentage(9),
 ];
 const OTHER_FILTERS_WIDTH: usize = 15 + 14 + 12 + 3;
 
@@ -55,6 +61,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                 (_, Some(false)) => "超时".to_string(),
                 _ => "—".to_string(),
             };
+            let loss = node
+                .loss_rate
+                .map(|loss| format!("{loss:.1}%"))
+                .unwrap_or_else(|| "—".to_string());
+            let jitter = node
+                .jitter
+                .map(|jitter| format!("{jitter} ms"))
+                .unwrap_or_else(|| "—".to_string());
             let status = if node.default {
                 "默认"
             } else if node.backup {
@@ -82,12 +96,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
             Row::new(vec![
                 Cell::from(Line::from(vec![
                     Span::styled(marker, marker_style),
-                    Span::raw(widgets::truncate_width(&node.name, 28)),
+                    Span::raw(widgets::truncate_width(&node.name, 20)),
                 ])),
-                Cell::from(node.kind.clone()),
+                Cell::from(widgets::truncate_width(&node.kind, 12)),
                 Cell::from(widgets::truncate_width(
                     &format!("{}:{}", node.server, node.port),
-                    30,
+                    22,
                 )),
                 Cell::from(if node.tls {
                     format!("{}/TLS", node.network)
@@ -95,6 +109,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
                     node.network.clone()
                 }),
                 Cell::from(delay),
+                Cell::from(jitter),
+                Cell::from(loss),
                 Cell::from(status.to_string()),
             ])
             .style(style)
@@ -119,7 +135,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
         " 节点列表 ".to_string()
     };
     let table = Table::new(rows, TABLE_WIDTHS)
-        .header(table::header(&["节点", "协议", "服务器", "传输 / TLS", "延迟", "状态"]))
+        .header(table::header(&[
+            "节点",
+            "协议",
+            "服务器",
+            "传输 / TLS",
+            "延迟",
+            "抖动",
+            "丢包",
+            "状态",
+        ]))
         .block(
             Block::bordered()
                 .title(title)
@@ -287,7 +312,7 @@ fn condition_box(frame: &mut Frame, area: Rect, app: &App, has_selection: bool) 
 fn latency_trend(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
     let block = Block::bordered()
-        .title(" 延迟趋势 ")
+        .title(" 质量趋势 ")
         .border_style(Style::default().fg(theme.border))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
@@ -295,11 +320,8 @@ fn latency_trend(frame: &mut Frame, area: Rect, app: &App) {
     if inner.height < 5 || inner.width == 0 {
         return;
     }
-    let wide = inner.width >= 84;
-    let stats_height = if wide { 1 } else { 2 };
     let chunks = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(stats_height),
+        Constraint::Length(2),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Min(2),
@@ -313,75 +335,69 @@ fn latency_trend(frame: &mut Frame, area: Rect, app: &App) {
         .node_delay_history
         .as_ref()
         .filter(|history| history.name == node_name);
-    let metrics = history_metric_items(snapshot, theme);
-
-    if wide {
-        let header = Layout::horizontal([
-            Constraint::Percentage(36),
-            Constraint::Percentage(26),
-            Constraint::Percentage(38),
-        ])
+    let current_delay = match snapshot {
+        Some(history) => match history.points.last() {
+            Some(point) if !point.alive => "超时".to_string(),
+            Some(point) => point
+                .delay
+                .map(|delay| format!("{delay} ms"))
+                .unwrap_or_else(|| "—".to_string()),
+            None => "—".to_string(),
+        },
+        None => "—".to_string(),
+    };
+    let current_loss = snapshot
+        .and_then(|history| history.current_loss_rate)
+        .map(|rate| format!("{rate:.1}%"))
+        .unwrap_or_else(|| "—".to_string());
+    let current_jitter = snapshot
+        .and_then(|history| history.current_jitter)
+        .map(|jitter| format!("{jitter} ms"))
+        .unwrap_or_else(|| "—".to_string());
+    let average = snapshot
+        .and_then(|history| history.average)
+        .map(|delay| format!("{delay} ms"))
+        .unwrap_or_else(|| "—".to_string());
+    let p95 = snapshot
+        .and_then(|history| history.p95)
+        .map(|delay| format!("{delay} ms"))
+        .unwrap_or_else(|| "—".to_string());
+    let success = snapshot
+        .and_then(|history| history.success_rate)
+        .map(|rate| format!("{rate:.1}%"))
+        .unwrap_or_else(|| "—".to_string());
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(chunks[0]);
+    let row1 = Layout::horizontal([Constraint::Ratio(1, 4); 4])
         .spacing(1)
-        .split(chunks[0]);
-        render_field(
-            frame,
-            header[0],
-            "节点名称：",
-            node_name,
-            Style::default()
-                .fg(theme.fg)
-                .add_modifier(Modifier::BOLD),
-            theme,
-        );
-        render_metric_field(frame, header[1], &metrics[0], theme);
-        render_field_spans(
-            frame,
-            header[2],
-            "时间范围：",
-            range_spans(app.node_delay_range, theme),
-            theme,
-        );
-        let stats = Layout::horizontal([
-            Constraint::Percentage(36),
-            Constraint::Percentage(26),
-            Constraint::Percentage(38),
-        ])
+        .split(rows[0]);
+    let row2 = Layout::horizontal([Constraint::Ratio(1, 4); 4])
         .spacing(1)
-        .split(chunks[1]);
-        for (index, metric) in metrics.iter().enumerate().skip(1) {
-            render_metric_field(frame, stats[index - 1], metric, theme);
-        }
-    } else {
-        let header = Layout::horizontal([
-            Constraint::Percentage(42),
-            Constraint::Percentage(58),
-        ])
-        .spacing(1)
-        .split(chunks[0]);
-        render_field(
-            frame,
-            header[0],
-            "节点名称：",
-            node_name,
-            Style::default()
-                .fg(theme.fg)
-                .add_modifier(Modifier::BOLD),
-            theme,
-        );
-        render_field_spans(
-            frame,
-            header[1],
-            "时间范围：",
-            range_spans(app.node_delay_range, theme),
-            theme,
-        );
-        render_history_metrics(frame, chunks[1], &metrics, theme);
-    }
-
-    render_history_chart_header(frame, chunks[3], theme);
+        .split(rows[1]);
+    render_field(
+        frame,
+        row1[0],
+        "节点名称：",
+        node_name,
+        Style::default().fg(theme.fg),
+        theme,
+    );
+    render_metric_field(frame, row1[1], &("当前延迟：", current_delay, theme.fg), theme);
+    render_metric_field(frame, row1[2], &("当前丢包：", current_loss, theme.fg), theme);
+    render_metric_field(frame, row1[3], &("当前抖动：", current_jitter, theme.fg), theme);
+    render_metric_field(frame, row2[0], &("平均延迟：", average, theme.fg), theme);
+    render_metric_field(frame, row2[1], &("P95：", p95, theme.fg), theme);
+    render_metric_field(frame, row2[2], &("成功率：", success, theme.success), theme);
+    render_field_spans(
+        frame,
+        row2[3],
+        "时间范围：",
+        range_spans(app.node_delay_range, theme),
+        theme,
+    );
+    render_history_chart_header(frame, chunks[2], theme);
     render_history_chart(
         frame,
-        chunks[4],
+        chunks[3],
         snapshot,
         app.node_delay_range,
         theme,
@@ -464,41 +480,6 @@ fn range_spans(range: DelayRange, theme: Theme) -> Vec<Span<'static>> {
     spans
 }
 
-fn history_metric_items(
-    snapshot: Option<&DelayHistorySnapshot>,
-    theme: Theme,
-) -> [(&'static str, String, Color); 4] {
-    let current = match snapshot {
-        Some(history) => match history.points.last() {
-            Some(point) if !point.alive => "超时".to_string(),
-            Some(point) => point
-                .delay
-                .map(|delay| format!("{delay} ms"))
-                .unwrap_or_else(|| "—".to_string()),
-            None => "—".to_string(),
-        },
-        None => "—".to_string(),
-    };
-    let average = snapshot
-        .and_then(|history| history.average)
-        .map(|delay| format!("{delay} ms"))
-        .unwrap_or_else(|| "—".to_string());
-    let p95 = snapshot
-        .and_then(|history| history.p95)
-        .map(|delay| format!("{delay} ms"))
-        .unwrap_or_else(|| "—".to_string());
-    let success = snapshot
-        .and_then(|history| history.success_rate)
-        .map(|rate| format!("{rate:.1}%"))
-        .unwrap_or_else(|| "—".to_string());
-    [
-        ("当前延迟：", current, theme.fg),
-        ("平均延迟：", average, theme.fg),
-        ("P95：", p95, theme.fg),
-        ("成功率：", success, theme.success),
-    ]
-}
-
 fn render_metric_field(
     frame: &mut Frame,
     area: Rect,
@@ -510,42 +491,16 @@ fn render_metric_field(
         area,
         metric.0,
         metric.1.clone(),
-        Style::default()
-            .fg(metric.2)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(metric.2),
         theme,
     );
-}
-
-fn render_history_metrics(
-    frame: &mut Frame,
-    area: Rect,
-    metrics: &[(&'static str, String, Color); 4],
-    theme: Theme,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
-    for row in 0..2 {
-        let columns = Layout::horizontal([Constraint::Ratio(1, 2); 2])
-            .spacing(1)
-            .split(rows[row]);
-        for column in 0..2 {
-            let index = row * 2 + column;
-            let Some(metric) = metrics.get(index) else {
-                continue;
-            };
-            render_metric_field(frame, columns[column], metric, theme);
-        }
-    }
 }
 
 fn render_history_chart_header(frame: &mut Frame, area: Rect, theme: Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let legend_width = display_width("— 延迟  × 失败").min(area.width as usize) as u16;
+    let legend_width = display_width("— 延迟  — 丢包  — 抖动  × 失败").min(area.width as usize) as u16;
     let columns = Layout::horizontal([
         Constraint::Min(0),
         Constraint::Length(legend_width),
@@ -561,9 +516,13 @@ fn render_history_chart_header(frame: &mut Frame, area: Rect, theme: Theme) {
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("— 延迟", Style::default().fg(theme.success)),
+            Span::styled("— 延迟", Style::default().fg(TREND_DELAY_COLOR)),
             Span::raw("  "),
-            Span::styled("× 失败", Style::default().fg(theme.danger)),
+            Span::styled("— 丢包", Style::default().fg(TREND_LOSS_COLOR)),
+            Span::raw("  "),
+            Span::styled("— 抖动", Style::default().fg(TREND_JITTER_COLOR)),
+            Span::raw("  "),
+            Span::styled("× 失败", Style::default().fg(TREND_FAILURE_COLOR)),
         ])),
         columns[1],
     );
@@ -592,84 +551,139 @@ fn render_history_chart(
     };
     let now = chrono::Local::now().timestamp();
     let start = now.saturating_sub(range.seconds());
-    let mut segments: Vec<Vec<(f64, f64)>> = Vec::new();
-    let mut current: Vec<(f64, f64)> = Vec::new();
+    let mut delay_segments: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current_delay: Vec<(f64, f64)> = Vec::new();
     let mut failures: Vec<(f64, f64)> = Vec::new();
-    let mut max_delay = 10u32;
+    let mut jitter_points: Vec<(f64, f64)> = Vec::new();
+    let mut loss_points: Vec<(f64, f64)> = Vec::new();
+    let mut max_ms = 10u32;
     for point in &snapshot.points {
+        if let Some(jitter) = point.jitter {
+            max_ms = max_ms.max(jitter);
+            jitter_points.push((point.at as f64, jitter as f64));
+        }
+        if let Some(loss) = point.loss_rate {
+            loss_points.push((point.at as f64, loss));
+        }
         if point.alive {
             if let Some(delay) = point.delay.filter(|delay| *delay > 0) {
-                max_delay = max_delay.max(delay);
-                current.push((point.at as f64, delay as f64));
+                max_ms = max_ms.max(delay);
+                current_delay.push((point.at as f64, delay as f64));
                 continue;
             }
         }
-        if !current.is_empty() {
-            segments.push(std::mem::take(&mut current));
+        if !current_delay.is_empty() {
+            delay_segments.push(std::mem::take(&mut current_delay));
         }
         failures.push((point.at as f64, 0.0));
     }
-    if !current.is_empty() {
-        segments.push(current);
+    if !current_delay.is_empty() {
+        delay_segments.push(current_delay);
     }
     if area.height < 2 {
         return;
     }
-    let y_max = ((max_delay as f64) * 1.2).ceil().max(10.0);
-    let y_top_label = format!("{}ms", y_max.round() as u32);
-    let y_bottom_label = "0ms".to_string();
-    let y_label_width = (display_width(&y_top_label)
-        .max(display_width(&y_bottom_label))
+    let y_max = ((max_ms as f64) * 1.2).ceil().max(10.0);
+    let delay_color = TREND_DELAY_COLOR;
+    let loss_color = TREND_LOSS_COLOR;
+    let jitter_color = TREND_JITTER_COLOR;
+    let loss_points: Vec<(f64, f64)> = loss_points
+        .into_iter()
+        .map(|(at, percent)| (at, percent / 100.0 * y_max))
+        .collect();
+    let left_labels = [
+        format!("{}ms", y_max.round() as u32),
+        format!("{}ms", (y_max / 2.0).round() as u32),
+        "0ms".to_string(),
+    ];
+    let left_width = (left_labels
+        .iter()
+        .map(|label| display_width(label))
+        .max()
+        .unwrap_or(0)
         .max(4)
+        + 1) as u16;
+    let right_labels = ["100%", "75%", "50%", "25%", "0%"];
+    let right_width = (right_labels.iter().map(|label| display_width(label)).max().unwrap_or(0)
         + 1) as u16;
     let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
     let plot_row = rows[0];
     let labels_row = rows[1];
     let columns = Layout::horizontal([
-        Constraint::Length(y_label_width),
+        Constraint::Length(left_width),
         Constraint::Min(1),
+        Constraint::Length(right_width),
     ])
     .split(plot_row);
     let y_area = columns[0];
     let canvas_area = columns[1];
-    if plot_row.height > 1 {
+    let right_area = columns[2];
+    let draw_y_label = |frame: &mut Frame,
+                        area: Rect,
+                        row: u16,
+                        label: &str,
+                        align_right: bool| {
+        if row >= area.height || area.width == 0 {
+            return;
+        }
+        let paragraph = Paragraph::new(Line::from(Span::styled(
+            label,
+            Style::default().fg(theme.muted),
+        )));
+        let paragraph = if align_right {
+            paragraph.alignment(Alignment::Right)
+        } else {
+            paragraph
+        };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                y_top_label,
-                Style::default().fg(theme.muted),
-            )))
-            .alignment(Alignment::Right),
+            paragraph,
             Rect {
-                x: y_area.x,
-                y: y_area.y,
-                width: y_area.width,
+                x: area.x,
+                y: area.y + row,
+                width: area.width,
                 height: 1,
             },
         );
+    };
+    let max_row = canvas_area.height.saturating_sub(1);
+    if max_row == 0 {
+        draw_y_label(frame, y_area, 0, &left_labels[0], true);
+        draw_y_label(frame, right_area, 0, right_labels[0], false);
+    } else {
+        let top = left_labels[0].clone();
+        let bottom = left_labels[2].clone();
+        draw_y_label(frame, y_area, 0, &top, true);
+        draw_y_label(frame, y_area, max_row, &bottom, true);
+        if max_row >= 4 {
+            let mid = left_labels[1].clone();
+            draw_y_label(frame, y_area, max_row / 2, &mid, true);
+        }
+        let mut drawn: Vec<(u16, &str)> = vec![
+            (0, right_labels[0]),
+            (max_row, right_labels[4]),
+        ];
+        if max_row >= 4 {
+            drawn.push((max_row / 4, right_labels[3]));
+            drawn.push((max_row / 2, right_labels[2]));
+            drawn.push((max_row * 3 / 4, right_labels[1]));
+        } else if max_row >= 2 {
+            drawn.push((max_row / 2, right_labels[2]));
+        }
+        drawn.sort_by_key(|(row, _)| *row);
+        drawn.dedup_by_key(|(row, _)| *row);
+        for (row, label) in drawn {
+            draw_y_label(frame, right_area, row, label, false);
+        }
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            y_bottom_label,
-            Style::default().fg(theme.muted),
-        )))
-        .alignment(Alignment::Right),
-        Rect {
-            x: y_area.x,
-            y: y_area.y + plot_row.height.saturating_sub(1),
-            width: y_area.width,
-            height: 1,
-        },
-    );
-    let success_color = theme.success;
     let canvas = Canvas::default()
         .x_bounds([start as f64, now as f64])
         .y_bounds([0.0, y_max])
         .marker(Marker::Braille)
         .paint(|ctx| {
-            for segment in &segments {
+            for segment in &delay_segments {
                 ctx.draw(&Points {
                     coords: segment.as_slice(),
-                    color: success_color,
+                    color: delay_color,
                 });
                 for pair in segment.windows(2) {
                     ctx.draw(&CanvasLine {
@@ -677,9 +691,35 @@ fn render_history_chart(
                         y1: pair[0].1,
                         x2: pair[1].0,
                         y2: pair[1].1,
-                        color: success_color,
+                        color: delay_color,
                     });
                 }
+            }
+            ctx.draw(&Points {
+                coords: jitter_points.as_slice(),
+                color: jitter_color,
+            });
+            for pair in jitter_points.windows(2) {
+                ctx.draw(&CanvasLine {
+                    x1: pair[0].0,
+                    y1: pair[0].1,
+                    x2: pair[1].0,
+                    y2: pair[1].1,
+                    color: jitter_color,
+                });
+            }
+            ctx.draw(&Points {
+                coords: loss_points.as_slice(),
+                color: loss_color,
+            });
+            for pair in loss_points.windows(2) {
+                ctx.draw(&CanvasLine {
+                    x1: pair[0].0,
+                    y1: pair[0].1,
+                    x2: pair[1].0,
+                    y2: pair[1].1,
+                    color: loss_color,
+                });
             }
         });
     frame.render_widget(canvas, canvas_area);
@@ -688,13 +728,13 @@ fn render_history_chart(
         let max_x = canvas_area.width.saturating_sub(1) as f64;
         let failure_y = canvas_area.y + canvas_area.height.saturating_sub(1);
         for (at, _) in &failures {
-            let ratio = ((*at - start as f64) / span).clamp(0.0, 1.0);
+            let ratio = ((*at as f64 - start as f64) / span).clamp(0.0, 1.0);
             let x = canvas_area.x + (ratio * max_x).round() as u16;
             frame.buffer_mut().set_string(
                 x,
                 failure_y,
                 "×",
-                Style::default().fg(theme.danger),
+                Style::default().fg(TREND_FAILURE_COLOR),
             );
         }
     }
@@ -706,8 +746,9 @@ fn render_history_chart(
         end_label
     };
     let label_columns = Layout::horizontal([
-        Constraint::Length(y_label_width),
+        Constraint::Length(left_width),
         Constraint::Min(1),
+        Constraint::Length(right_width),
     ])
     .split(labels_row);
     let x_columns = Layout::horizontal([

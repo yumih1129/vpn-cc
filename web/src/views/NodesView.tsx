@@ -41,7 +41,7 @@ import { delayClass, formatDelay } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
 
-type SortMode = 'default' | 'delay' | 'name'
+type SortMode = 'default' | 'delay' | 'loss' | 'name'
 type StatusFilter = 'all' | 'alive' | 'dead' | 'unknown'
 
 const STATUS_FILTER_OPTIONS: StatusFilter[] = ['all', 'alive', 'dead', 'unknown']
@@ -52,11 +52,22 @@ const STATUS_FILTER_ITEMS: Record<StatusFilter, string> = {
   unknown: '未测速',
 }
 
-const SORT_OPTIONS: SortMode[] = ['default', 'delay', 'name']
+const SORT_OPTIONS: SortMode[] = ['default', 'delay', 'loss', 'name']
 const SORT_ITEMS: Record<SortMode, string> = {
   default: '默认排序',
   delay: '延迟升序',
+  loss: '丢包升序',
   name: '名称升序',
+}
+
+function formatLossRate(lossRate?: number | null) {
+  if (lossRate === null || lossRate === undefined) return '—'
+  return `${lossRate.toFixed(1)}%`
+}
+
+function formatJitter(jitter?: number | null) {
+  if (jitter === null || jitter === undefined) return '—'
+  return `${jitter} ms`
 }
 
 type NodesViewProps = ViewProps & {
@@ -127,6 +138,15 @@ export function NodesView({
         if (a.delay === null) return 1
         if (b.delay === null) return -1
         return a.delay - b.delay
+      })
+    } else if (sort === 'loss') {
+      nodes.sort((a, b) => {
+        const left = a.lossRate ?? null
+        const right = b.lossRate ?? null
+        if (left === null && right === null) return 0
+        if (left === null) return 1
+        if (right === null) return -1
+        return left - right
       })
     }
     return nodes
@@ -438,15 +458,17 @@ export function NodesView({
             </div>
           </div>
           <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/60 bg-background/25 [&_[data-slot=table-container]]:overflow-visible">
-            <Table className="min-w-[1200px] table-fixed">
+            <Table className="min-w-[1162px] table-fixed">
               <colgroup>
                 <col />
-                <col style={{ width: 140 }} />
+                <col style={{ width: 112 }} />
                 <col style={{ width: 260 }} />
-                <col style={{ width: 180 }} />
-                <col style={{ width: 130 }} />
-                <col style={{ width: 130 }} />
-                <col style={{ width: 122 }} />
+                <col style={{ width: 116 }} />
+                <col style={{ width: 84 }} />
+                <col style={{ width: 80 }} />
+                <col style={{ width: 72 }} />
+                <col style={{ width: 88 }} />
+                <col style={{ width: 112 }} />
               </colgroup>
               <TableHeader className="sticky top-0 z-10 bg-muted">
                 <TableRow>
@@ -455,6 +477,8 @@ export function NodesView({
                   <TableHead className="text-center">服务器</TableHead>
                   <TableHead className="text-center">传输</TableHead>
                   <TableHead className="text-center">延迟</TableHead>
+                  <TableHead className="text-center">抖动</TableHead>
+                  <TableHead className="text-center">丢包</TableHead>
                   <TableHead className="text-center">状态</TableHead>
                   <TableHead className="text-center">操作</TableHead>
                 </TableRow>
@@ -462,7 +486,7 @@ export function NodesView({
               <TableBody className={filtered.length > 0 ? '[&_tr:last-child]:border-b' : undefined}>
                 {filtered.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={7} className="h-[320px] p-0">
+                    <TableCell colSpan={9} className="h-[320px] p-0">
                       <TableEmptyState
                         title={data.nodes.length === 0 ? '尚未导入节点' : '没有符合筛选条件的节点'}
                         description={
@@ -540,6 +564,12 @@ export function NodesView({
                         </TableCell>
                         <TableCell className={`text-center font-mono ${delayClass(node.delay, node.alive)}`}>
                           {formatDelay(node.delay, node.alive)}
+                        </TableCell>
+                        <TableCell className="text-center font-mono">
+                          {formatJitter(node.jitter)}
+                        </TableCell>
+                        <TableCell className="text-center font-mono">
+                          {formatLossRate(node.lossRate)}
                         </TableCell>
                         <TableCell className="text-center">
                           {node.alive === true ? (

@@ -339,7 +339,6 @@ const LOG_MESSAGE_LIMIT: usize = 600;
 const READY_TIMEOUT_SECONDS: u64 = 30;
 const MAX_CONNECTIONS: usize = 150;
 const UNKNOWN_PROCESS: &str = "未知进程";
-const TEST_CONCURRENCY: usize = 8;
 const LEGACY_START_CLOCK_SLACK: Duration = Duration::from_secs(5);
 const LEGACY_START_SESSION_MAX_AGE: Duration = Duration::from_secs(120);
 const LOCK_INVALID_GRACE: Duration = Duration::from_secs(30);
@@ -466,6 +465,74 @@ pub struct TestResult {
     pub name: String,
     pub delay: Option<u32>,
     pub alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct NodeQuality {
+    loss_rate: Option<f64>,
+    jitter: Option<u32>,
+}
+
+fn summarize_probe_samples(samples: &[Option<u32>]) -> (Option<u32>, bool, Option<f64>, Option<u32>) {
+    if samples.is_empty() {
+        return (None, false, None, None);
+    }
+    let successes: Vec<u32> = samples
+        .iter()
+        .filter_map(|item| *item)
+        .filter(|delay| *delay > 0)
+        .collect();
+    let alive = !successes.is_empty();
+    let loss_rate = {
+        let failed = samples.len().saturating_sub(successes.len());
+        let value = (failed as f64 / samples.len() as f64 * 1000.0).round() / 10.0;
+        Some(value)
+    };
+    if !alive {
+        return (None, false, loss_rate, None);
+    }
+    let sum: u64 = successes.iter().map(|delay| *delay as u64).sum();
+    let delay = Some((sum as f64 / successes.len() as f64).round().max(1.0) as u32);
+    let jitter = if successes.len() >= 2 {
+        let total: u64 = successes
+            .windows(2)
+            .map(|pair| pair[0].abs_diff(pair[1]) as u64)
+            .sum();
+        Some((total as f64 / (successes.len() - 1) as f64).round() as u32)
+    } else {
+        None
+    };
+    (delay, true, loss_rate, jitter)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProbeOutcome {
+    delay: Option<u32>,
+    loss_rate: Option<f64>,
+    jitter: Option<u32>,
+}
+
+fn probe_settings_from_store(
+    store: &Arc<std::sync::Mutex<crate::store::Store>>,
+) -> (u8, u8, u32) {
+    let store = lock_store(store);
+    let settings = store.settings();
+    (
+        settings
+            .probe_samples
+            .clamp(crate::store::PROBE_SAMPLES_MIN, crate::store::PROBE_SAMPLES_MAX),
+        settings.probe_concurrency.clamp(
+            crate::store::PROBE_CONCURRENCY_MIN,
+            crate::store::PROBE_CONCURRENCY_MAX,
+        ),
+        settings
+            .probe_timeout_ms
+            .clamp(crate::store::PROBE_TIMEOUT_MIN, crate::store::PROBE_TIMEOUT_MAX),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,6 +620,10 @@ pub struct DelayHistoryPoint {
     pub at: i64,
     pub delay: Option<u32>,
     pub alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -564,6 +635,8 @@ pub struct DelayHistorySnapshot {
     pub average: Option<u32>,
     pub p95: Option<u32>,
     pub success_rate: Option<f64>,
+    pub current_loss_rate: Option<f64>,
+    pub current_jitter: Option<u32>,
     pub points: Vec<DelayHistoryPoint>,
 }
 
@@ -644,6 +717,7 @@ struct CoreInner {
     version: String,
     last_error: String,
     delays: HashMap<String, (Option<u32>, bool)>,
+    quality: HashMap<String, NodeQuality>,
     delay_tested_at: HashMap<String, DelayRecord>,
     kill_tx: Option<oneshot::Sender<()>>,
     traffic_cancel: Option<watch::Sender<bool>>,
@@ -965,6 +1039,7 @@ impl Default for CoreInner {
             version: String::new(),
             last_error: String::new(),
             delays: HashMap::new(),
+            quality: HashMap::new(),
             delay_tested_at: HashMap::new(),
             kill_tx: None,
             traffic_cancel: None,
@@ -1037,8 +1112,6 @@ fn delay_history_state_path(runtime_dir: &Path) -> PathBuf {
 struct DelayHistoryMaintenance {
     #[serde(default)]
     last_cleanup_at: i64,
-    #[serde(default)]
-    active_node: String,
 }
 
 fn read_delay_history_maintenance(runtime_dir: &Path) -> DelayHistoryMaintenance {
@@ -1081,6 +1154,10 @@ struct StoredDelayHistoryPoint {
     trigger: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jitter: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1097,6 +1174,10 @@ struct DelayRecord {
     delay: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jitter: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -1116,6 +1197,8 @@ impl From<StoredDelayRecord> for DelayRecord {
                 probe_url_fingerprint: None,
                 delay: None,
                 alive: None,
+                loss_rate: None,
+                jitter: None,
             },
             StoredDelayRecord::Record(record) => record,
         }
@@ -1192,6 +1275,12 @@ fn merge_delay_record(
                 existing.delay = record.delay;
                 existing.alive = record.alive;
             }
+            if newer_or_equal && record.loss_rate.is_some() {
+                existing.loss_rate = record.loss_rate;
+            }
+            if newer_or_equal && record.jitter.is_some() {
+                existing.jitter = record.jitter;
+            }
         }
         None => {
             entries.insert(name, record);
@@ -1227,6 +1316,7 @@ fn record_success_at(record: &DelayRecord) -> Option<i64> {
 
 fn apply_delay_record(
     delays: &mut HashMap<String, (Option<u32>, bool)>,
+    quality: &mut HashMap<String, NodeQuality>,
     name: &str,
     record: &DelayRecord,
 ) {
@@ -1238,17 +1328,25 @@ fn apply_delay_record(
     } else if let Some(delay) = record.delay {
         delays.insert(name.to_string(), (Some(delay), true));
     }
+    if record.loss_rate.is_some() || record.jitter.is_some() {
+        let entry = quality.entry(name.to_string()).or_default();
+        if record.loss_rate.is_some() {
+            entry.loss_rate = record.loss_rate;
+        }
+        if record.jitter.is_some() {
+            entry.jitter = record.jitter;
+        }
+    }
 }
 
 fn append_delay_history(
     runtime_dir: &Path,
     current: &HashMap<String, String>,
-    active_node: &str,
     results: &[TestResult],
     tested_at: i64,
     trigger: &str,
 ) -> AppResult<()> {
-    let observations: Vec<(String, i64, Option<u32>, bool)> = results
+    let observations: Vec<(String, i64, Option<u32>, bool, Option<f64>, Option<u32>)> = results
         .iter()
         .map(|result| {
             (
@@ -1256,31 +1354,23 @@ fn append_delay_history(
                 tested_at,
                 result.delay,
                 result.alive,
+                result.loss_rate,
+                result.jitter,
             )
         })
         .collect();
-    append_delay_history_observations(
-        runtime_dir,
-        current,
-        active_node,
-        &observations,
-        trigger,
-    )
+    append_delay_history_observations(runtime_dir, current, &observations, trigger)
 }
 
 fn append_delay_history_observations(
     runtime_dir: &Path,
     current: &HashMap<String, String>,
-    active_node: &str,
-    observations: &[(String, i64, Option<u32>, bool)],
+    observations: &[(String, i64, Option<u32>, bool, Option<f64>, Option<u32>)],
     trigger: &str,
 ) -> AppResult<()> {
     let mut payload = String::new();
     let mut newest_at = i64::MIN;
-    for (name, at, delay, alive) in observations {
-        if name != active_node {
-            continue;
-        }
+    for (name, at, delay, alive, loss_rate, jitter) in observations {
         let Some(fingerprint) = current.get(name) else {
             continue;
         };
@@ -1292,6 +1382,8 @@ fn append_delay_history_observations(
             alive: *alive,
             trigger: Some(trigger.to_string()),
             fingerprint: Some(delay_history_fingerprint(fingerprint).to_string()),
+            loss_rate: *loss_rate,
+            jitter: *jitter,
         };
         let line = serde_json::to_string(&point).map_err(|error| {
             AppError::internal(format!("节点延迟历史序列化失败：{error}"))
@@ -1311,7 +1403,6 @@ fn append_delay_history_observations(
         .unwrap_or(0);
     let should_compact = file_size > DELAY_HISTORY_MAX_BYTES
         || maintenance.last_cleanup_at == 0
-        || maintenance.active_node != active_node
         || newest_at.saturating_sub(maintenance.last_cleanup_at)
             >= DELAY_HISTORY_CLEANUP_INTERVAL_SECS;
     if should_compact {
@@ -1319,10 +1410,8 @@ fn append_delay_history_observations(
             &path,
             current,
             newest_at.saturating_sub(DELAY_HISTORY_RETENTION_SECS),
-            active_node,
         )?;
         maintenance.last_cleanup_at = newest_at;
-        maintenance.active_node = active_node.to_string();
         write_delay_history_maintenance(runtime_dir, &maintenance)?;
     }
     let mut file = std::fs::OpenOptions::new()
@@ -1339,17 +1428,13 @@ fn compact_delay_history_locked(
     path: &Path,
     current: &HashMap<String, String>,
     cutoff: i64,
-    active_node: &str,
 ) -> AppResult<()> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let mut points: BTreeMap<i64, StoredDelayHistoryPoint> = BTreeMap::new();
+    let mut by_name: HashMap<String, BTreeMap<i64, StoredDelayHistoryPoint>> = HashMap::new();
     for line in text.lines() {
         let Ok(point) = serde_json::from_str::<StoredDelayHistoryPoint>(line) else {
             continue;
         };
-        if point.name != active_node {
-            continue;
-        }
         let Some(fingerprint) = current.get(&point.name) else {
             continue;
         };
@@ -1358,24 +1443,74 @@ fn compact_delay_history_locked(
         {
             continue;
         }
-        points.insert(point.at, point);
+        by_name
+            .entry(point.name.clone())
+            .or_default()
+            .insert(point.at, point);
     }
-    while points.len() > MAX_DELAY_HISTORY_POINTS_PER_NODE {
-        let Some(oldest) = points.keys().next().copied() else {
-            break;
-        };
-        points.remove(&oldest);
-    }
-    let mut lines: VecDeque<String> = points
-        .values()
-        .filter_map(|point| serde_json::to_string(point).ok())
-        .collect();
-    let mut total_bytes: usize = lines.iter().map(|line| line.len() + 1).sum();
-    while total_bytes > DELAY_HISTORY_MAX_BYTES && lines.len() > 1 {
-        if let Some(line) = lines.pop_front() {
-            total_bytes = total_bytes.saturating_sub(line.len() + 1);
+    let mut groups: Vec<Vec<(i64, String)>> = Vec::new();
+    for (_, mut entries) in by_name {
+        while entries.len() > MAX_DELAY_HISTORY_POINTS_PER_NODE {
+            let Some(oldest) = entries.keys().next().copied() else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
+        let rows: Vec<(i64, String)> = entries
+            .into_values()
+            .filter_map(|point| {
+                let at = point.at;
+                serde_json::to_string(&point).ok().map(|line| (at, line))
+            })
+            .collect();
+        if !rows.is_empty() {
+            groups.push(rows);
         }
     }
+    let line_bytes = |line: &str| line.len() + 1;
+    let total_bytes = |groups: &[Vec<(i64, String)>]| -> usize {
+        groups
+            .iter()
+            .flat_map(|group| group.iter())
+            .map(|(_, line)| line_bytes(line))
+            .sum()
+    };
+    if total_bytes(&groups) > DELAY_HISTORY_MAX_BYTES && !groups.is_empty() {
+        let per_node_budget = (DELAY_HISTORY_MAX_BYTES / groups.len()).max(1);
+        for group in groups.iter_mut() {
+            let mut group_bytes: usize = group.iter().map(|(_, line)| line_bytes(line)).sum();
+            while group_bytes > per_node_budget && group.len() > 1 {
+                let (_, oldest) = group.remove(0);
+                group_bytes = group_bytes.saturating_sub(line_bytes(&oldest));
+            }
+        }
+        loop {
+            let total = total_bytes(&groups);
+            if total <= DELAY_HISTORY_MAX_BYTES {
+                break;
+            }
+            let total_lines: usize = groups.iter().map(Vec::len).sum();
+            if total_lines <= 1 {
+                break;
+            }
+            let mut chosen: Option<(usize, i64)> = None;
+            for (index, group) in groups.iter().enumerate() {
+                if let Some((at, _)) = group.first() {
+                    if chosen.is_none_or(|(_, oldest)| *at < oldest) {
+                        chosen = Some((index, *at));
+                    }
+                }
+            }
+            let Some((index, _)) = chosen else {
+                break;
+            };
+            groups[index].remove(0);
+        }
+    }
+    let mut ordered: Vec<(i64, String)> = groups.into_iter().flatten().collect();
+    ordered.sort_by_key(|(at, _)| *at);
+    let lines: VecDeque<String> = ordered.into_iter().map(|(_, line)| line).collect();
+    let total_bytes: usize = lines.iter().map(|line| line_bytes(line)).sum();
     let mut output = String::with_capacity(total_bytes);
     for line in lines {
         output.push_str(&line);
@@ -1418,6 +1553,8 @@ fn read_delay_history_points(
                 at: point.at,
                 delay: point.delay.filter(|delay| *delay > 0),
                 alive: point.alive,
+                loss_rate: point.loss_rate,
+                jitter: point.jitter,
             },
         );
     }
@@ -5499,6 +5636,10 @@ impl MihomoCore {
                     node.delay = *delay;
                     node.alive = Some(*alive);
                 }
+                if let Some(quality) = inner.quality.get(&node.name) {
+                    node.loss_rate = quality.loss_rate;
+                    node.jitter = quality.jitter;
+                }
             }
         }
         nodes
@@ -5580,6 +5721,8 @@ impl MihomoCore {
                     switch_error: None,
                     migration_failed: false,
                     migration_error: None,
+                    recovery_streak: 0,
+                    recovery_last_success_at: None,
                     message: None,
                     notice: None,
                     updated_at: Some(now_iso()),
@@ -5754,6 +5897,8 @@ impl MihomoCore {
                 switch_error: None,
                 migration_failed: false,
                 migration_error: None,
+                recovery_streak: 0,
+                recovery_last_success_at: None,
                 message: None,
                 notice: None,
                 updated_at: Some(now_iso()),
@@ -6399,35 +6544,12 @@ impl MihomoCore {
         if names.is_empty() || !self.is_running() {
             return Ok(result);
         }
-        let period_secs = {
-            let guard = lock_store(&self.store);
-            i64::from(guard.settings().refresh_minutes.max(1)) * 60
-        };
-        let now = chrono::Local::now().timestamp();
-        let current = self.current_proxy_fingerprints();
-        let persisted = read_delay_state(&self.runtime_dir);
         let health_check_url = self.health_check_url();
-        let probe_url_fingerprint = probe_url_fingerprint(&health_check_url);
-        let mut pending: Vec<String> = Vec::new();
-        for name in names {
-            let cached = cached_delay_health(
-                &persisted,
-                &current,
-                name,
-                now,
-                period_secs,
-                &probe_url_fingerprint,
-            );
-            match cached {
-                Some(alive) => {
-                    result.insert(name.clone(), alive);
-                }
-                None => pending.push(name.clone()),
-            }
-        }
-        if pending.is_empty() {
-            return Ok(result);
-        }
+        let pending: Vec<String> = names.to_vec();
+        let (samples, concurrency, timeout_ms) = probe_settings_from_store(&self.store);
+        let samples = samples as usize;
+        let timeout = Duration::from_millis(u64::from(timeout_ms));
+        let concurrency = concurrency as usize;
         let kind = self.core_kind();
         if kind == CoreKind::Xray {
             let proxies: Vec<Proxy> = {
@@ -6448,11 +6570,22 @@ impl MihomoCore {
             }
             let executable = self.resolve_core_path()?;
             let values = self
-                .xray_probe_batch(&executable, &proxies, &health_check_url, |_, _| {})
+                .xray_probe_batch(
+                    &executable,
+                    &proxies,
+                    &health_check_url,
+                    samples,
+                    timeout,
+                    concurrency,
+                    |_, _| {},
+                )
                 .await?;
             for (index, proxy) in proxies.iter().enumerate() {
                 if let Some(value) = values.get(index) {
-                    result.insert(proxy.name.clone(), value.is_some());
+                    result.insert(
+                        proxy.name.clone(),
+                        value.as_ref().is_some_and(|outcome| outcome.delay.is_some()),
+                    );
                 }
             }
             return Ok(result);
@@ -6461,32 +6594,50 @@ impl MihomoCore {
         let controller = self.controller()?;
         let encoded_url: String =
             url::form_urlencoded::byte_serialize(health_check_url.as_bytes()).collect();
-        let mut tasks = Vec::new();
-        for name in &pending {
-            let Some(runtime) = tags.tag(name) else {
-                continue;
-            };
-            let encoded_runtime: String =
-                url::form_urlencoded::byte_serialize(runtime.as_bytes()).collect();
-            let path = format!(
-                "/proxies/{encoded_runtime}/delay?timeout=4000&url={encoded_url}"
-            );
-            let name = name.clone();
-            let controller = &controller;
-            tasks.push(async move {
-                let ok = matches!(
-                    controller.get(&path, Duration::from_secs(6)).await,
-                    Ok(value)
-                        if value
+        let request_timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(2000));
+        let targets: Vec<(String, String)> = pending
+            .iter()
+            .filter_map(|name| {
+                let runtime = tags.tag(name)?;
+                let encoded_runtime: String =
+                    url::form_urlencoded::byte_serialize(runtime.as_bytes()).collect();
+                let path = format!(
+                    "/proxies/{encoded_runtime}/delay?timeout={timeout_ms}&url={encoded_url}"
+                );
+                Some((name.clone(), path))
+            })
+            .collect();
+        let controller = &controller;
+        let probes = futures_util::stream::iter(targets.into_iter().map(|(name, path)| async move {
+            let mut outcomes: Vec<Option<u32>> = Vec::with_capacity(samples);
+            let mut any_success = false;
+            for _ in 0..samples {
+                let delay = controller
+                    .get(&path, request_timeout)
+                    .await
+                    .ok()
+                    .and_then(|value| {
+                        value
                             .get("delay")
                             .and_then(|item| item.as_u64())
-                            .is_some_and(|delay| delay > 0)
-                );
-                (name, ok)
-            });
-        }
-        for (name, ok) in futures_util::future::join_all(tasks).await {
-            result.insert(name, ok);
+                            .map(|delay| delay as u32)
+                            .filter(|delay| *delay > 0)
+                    });
+                if delay.is_some() {
+                    any_success = true;
+                }
+                outcomes.push(delay);
+                if !any_success {
+                    break;
+                }
+            }
+            let (_, alive, _, _) = summarize_probe_samples(&outcomes);
+            (name, alive)
+        }))
+        .buffer_unordered(concurrency.max(1));
+        tokio::pin!(probes);
+        while let Some((name, alive)) = probes.next().await {
+            result.insert(name, alive);
         }
         Ok(result)
     }
@@ -6523,9 +6674,7 @@ impl MihomoCore {
             let kind = self.core_kind();
             match self.test_node_ready(name, trigger).await {
                 Ok(result) => {
-                    if kind != CoreKind::Xray {
-                        self.persist_delay_results(std::slice::from_ref(&result), trigger);
-                    }
+                    self.persist_delay_results(std::slice::from_ref(&result), trigger);
                     let outcome = if result.alive {
                         Ok(result)
                     } else {
@@ -6539,6 +6688,8 @@ impl MihomoCore {
                             name: name.to_string(),
                             delay: None,
                             alive: false,
+                            loss_rate: Some(100.0),
+                            jitter: None,
                         };
                         self.persist_delay_results(std::slice::from_ref(&failure), trigger);
                         (Err(error), true)
@@ -6618,6 +6769,8 @@ impl MihomoCore {
                 name: name.to_string(),
                 delay: None,
                 alive: false,
+                loss_rate: Some(100.0),
+                jitter: None,
             }));
         }
         let tags = self.runtime_node_tags()?;
@@ -6630,30 +6783,54 @@ impl MihomoCore {
         let health_check_url = self.health_check_url();
         let encoded_url: String =
             url::form_urlencoded::byte_serialize(health_check_url.as_bytes()).collect();
-        let path =
-            format!("/proxies/{encoded}/delay?timeout=5000&url={encoded_url}");
-        match controller.get(&path, Duration::from_secs(7)).await {
-            Ok(value) => {
-                let delay = value
-                    .get("delay")
-                    .and_then(|item| item.as_u64())
-                    .unwrap_or(0) as u32;
-                {
-                    let mut inner = self.lock();
-                    inner
-                        .delays
-                        .insert(name.to_string(), (Some(delay), true));
-                }
-                Ok(TestResult {
-                    name: name.to_string(),
-                    delay: Some(delay),
-                    alive: true,
-                })
+        let (samples, _concurrency, timeout_ms) = probe_settings_from_store(&self.store);
+        let samples = samples as usize;
+        let path = format!("/proxies/{encoded}/delay?timeout={timeout_ms}&url={encoded_url}");
+        let request_timeout = Duration::from_millis(u64::from(timeout_ms).saturating_add(2000));
+        let mut outcomes: Vec<Option<u32>> = Vec::with_capacity(samples);
+        let mut any_success = false;
+        for _ in 0..samples {
+            let delay = controller
+                .get(&path, request_timeout)
+                .await
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("delay")
+                        .and_then(|item| item.as_u64())
+                        .map(|delay| delay as u32)
+                        .filter(|delay| *delay > 0)
+                });
+            if delay.is_some() {
+                any_success = true;
             }
-            Err(_) => {
-                self.lock().delays.insert(name.to_string(), (None, false));
-                Err(AppError::bad_gateway("节点连接超时"))
+            outcomes.push(delay);
+            if !any_success {
+                break;
             }
+        }
+        let (delay, alive, loss_rate, jitter) = summarize_probe_samples(&outcomes);
+        {
+            let mut inner = self.lock();
+            inner.delays.insert(name.to_string(), (delay, alive));
+            inner.quality.insert(
+                name.to_string(),
+                NodeQuality {
+                    loss_rate,
+                    jitter,
+                },
+            );
+        }
+        if alive {
+            Ok(TestResult {
+                name: name.to_string(),
+                delay,
+                alive,
+                loss_rate,
+                jitter,
+            })
+        } else {
+            Err(AppError::bad_gateway("节点连接超时"))
         }
     }
 
@@ -6712,7 +6889,9 @@ impl MihomoCore {
         trigger: &str,
     ) -> AppResult<Vec<TestResult>> {
         if self.core_kind() == CoreKind::Xray {
-            return self.probe_xray_nodes(&names, trigger).await;
+            let results = self.probe_xray_nodes(&names, trigger).await?;
+            self.persist_delay_results(&results, trigger);
+            return Ok(results);
         }
         if names.is_empty() {
             return Ok(Vec::new());
@@ -6721,6 +6900,7 @@ impl MihomoCore {
         let mut results: Vec<TestResult> = Vec::with_capacity(names.len());
         let core = self.clone();
         let trigger = trigger.to_string();
+        let concurrency = probe_settings_from_store(&self.store).1 as usize;
         let stream = futures_util::stream::iter(names.into_iter().map(move |name| {
             let core = core.clone();
             let trigger = trigger.clone();
@@ -6731,11 +6911,13 @@ impl MihomoCore {
                         name,
                         delay: None,
                         alive: false,
+                        loss_rate: Some(100.0),
+                        jitter: None,
                     },
                 }
             }
         }))
-        .buffer_unordered(TEST_CONCURRENCY);
+        .buffer_unordered(concurrency);
         tokio::pin!(stream);
         while let Some(result) = stream.next().await {
             results.push(result.clone());
@@ -6801,6 +6983,10 @@ impl MihomoCore {
                 node.delay = *delay;
                 node.alive = Some(*alive);
             }
+            if let Some(quality) = inner.quality.get(&node.name) {
+                node.loss_rate = quality.loss_rate;
+                node.jitter = quality.jitter;
+            }
         }
         nodes
     }
@@ -6831,18 +7017,6 @@ impl MihomoCore {
             .iter()
             .map(|proxy| (proxy.name.clone(), proxy_fingerprint(proxy)))
             .collect()
-    }
-
-    fn current_active_node_name(&self) -> String {
-        let store = lock_store(&self.store);
-        let settings = store.settings();
-        let default_node = settings.selected_node.trim().to_string();
-        let backup_node = settings.backup_node.trim().to_string();
-        let state = crate::failover::read_state(store.file_path());
-        state
-            .active_node
-            .filter(|name| name == &default_node || name == &backup_node)
-            .unwrap_or(default_node)
     }
 
     fn load_delay_tested_at(&self) -> HashMap<String, i64> {
@@ -6878,6 +7052,7 @@ impl MihomoCore {
             }
         }
         let mut inner = self.lock();
+        let inner = &mut *inner;
         prune_delay_entries(&mut inner.delay_tested_at, &current);
         prune_mismatched_probe_url_entries(&mut inner.delay_tested_at, &probe_url_fingerprint);
         for (name, record) in persisted {
@@ -6886,7 +7061,7 @@ impl MihomoCore {
                 .get(&name)
                 .is_none_or(|existing| record.tested_at >= existing.tested_at);
             if apply && record_has_result(&record) {
-                apply_delay_record(&mut inner.delays, &name, &record);
+                apply_delay_record(&mut inner.delays, &mut inner.quality, &name, &record);
             }
             merge_delay_record(&mut inner.delay_tested_at, name, record);
         }
@@ -6902,6 +7077,7 @@ impl MihomoCore {
         let probe_url_fingerprint = probe_url_fingerprint(&self.health_check_url());
         let persisted = read_delay_state(&self.runtime_dir);
         let mut inner = self.lock();
+        let inner = &mut *inner;
         prune_delay_entries(&mut inner.delay_tested_at, &current);
         prune_mismatched_probe_url_entries(&mut inner.delay_tested_at, &probe_url_fingerprint);
         if persisted.is_empty() {
@@ -6931,7 +7107,7 @@ impl MihomoCore {
                 .get(&name)
                 .is_none_or(|existing| record.tested_at >= existing.tested_at);
             if apply {
-                apply_delay_record(&mut inner.delays, &name, &record);
+                apply_delay_record(&mut inner.delays, &mut inner.quality, &name, &record);
             }
             merge_delay_record(&mut inner.delay_tested_at, name, record);
         }
@@ -6950,13 +7126,8 @@ impl MihomoCore {
         let Some(fingerprint) = current.get(name) else {
             return Err(AppError::not_found("节点不存在或已被订阅更新移除"));
         };
-        let active_node = self.current_active_node_name();
-        let mut points = if active_node == name {
-            read_delay_history_points(&self.runtime_dir, name, fingerprint, range)
-        } else {
-            Vec::new()
-        };
-        if self.is_running() && active_node == name {
+        let mut points = read_delay_history_points(&self.runtime_dir, name, fingerprint, range);
+        if self.is_running() {
             let live = self.lock().delays.get(name).copied();
             if let Some((delay, alive)) = live {
                 let live_delay = if alive {
@@ -6968,10 +7139,13 @@ impl MihomoCore {
                     point.alive == alive && point.delay == live_delay
                 });
                 if !same_as_last {
+                    let quality = self.lock().quality.get(name).copied().unwrap_or_default();
                     points.push(DelayHistoryPoint {
                         at: chrono::Local::now().timestamp(),
                         delay: live_delay,
                         alive,
+                        loss_rate: quality.loss_rate,
+                        jitter: quality.jitter,
                     });
                     if points.len() > MAX_DELAY_HISTORY_POINTS_PER_NODE {
                         let keep_from = points.len() - MAX_DELAY_HISTORY_POINTS_PER_NODE;
@@ -6981,6 +7155,8 @@ impl MihomoCore {
             }
         }
         let (current, average, p95, success_rate) = summarize_delay_history(&points);
+        let current_loss_rate = points.last().and_then(|point| point.loss_rate);
+        let current_jitter = points.last().and_then(|point| point.jitter);
         Ok(DelayHistorySnapshot {
             name: name.to_string(),
             range: range.code().to_string(),
@@ -6988,6 +7164,8 @@ impl MihomoCore {
             average,
             p95,
             success_rate,
+            current_loss_rate,
+            current_jitter,
             points,
         })
     }
@@ -7072,6 +7250,7 @@ impl MihomoCore {
                 } else {
                     previous_success
                 };
+                let result = results.iter().find(|result| &result.name == name);
                 persisted.insert(
                     name.clone(),
                     DelayRecord {
@@ -7081,21 +7260,21 @@ impl MihomoCore {
                         probe_url_fingerprint: Some(probe_url_fingerprint.clone()),
                         delay: *delay,
                         alive: Some(*alive),
+                        loss_rate: result.and_then(|result| result.loss_rate),
+                        jitter: result.and_then(|result| result.jitter),
                     },
                 );
             }
             crate::store::atomic_write_json_compact(&delay_state_path(&self.runtime_dir), &persisted)?;
-            let active_node = self.current_active_node_name();
             let history_results: Vec<TestResult> = results
                 .iter()
-                .filter(|result| result.name == active_node)
+                .filter(|result| current.contains_key(&result.name))
                 .cloned()
                 .collect();
             if !history_results.is_empty() {
                 if let Err(error) = append_delay_history(
                     &self.runtime_dir,
                     &current,
-                    &active_node,
                     &history_results,
                     tested_at,
                     trigger,
@@ -7107,6 +7286,7 @@ impl MihomoCore {
                 }
             }
             let mut inner = self.lock();
+            let inner = &mut *inner;
             prune_delay_entries(&mut inner.delay_tested_at, &current);
             prune_mismatched_probe_url_entries(
                 &mut inner.delay_tested_at,
@@ -7118,7 +7298,7 @@ impl MihomoCore {
                     .get(name)
                     .is_none_or(|existing| record.tested_at >= existing.tested_at);
                 if apply && record_has_result(record) {
-                    apply_delay_record(&mut inner.delays, name, record);
+                    apply_delay_record(&mut inner.delays, &mut inner.quality, name, record);
                 }
                 merge_delay_record(&mut inner.delay_tested_at, name.clone(), record.clone());
             }
@@ -7159,6 +7339,7 @@ impl MihomoCore {
         {
             let mut inner = self.lock();
             inner.delays.clear();
+            inner.quality.clear();
             inner.delay_tested_at.clear();
         }
         if let Ok(_guard) = acquire_delay_state_lock(&self.runtime_dir) {
@@ -7189,6 +7370,10 @@ impl MihomoCore {
         }
         let executable = self.resolve_core_path()?;
         let health_check_url = self.health_check_url();
+        let (samples, concurrency, timeout_ms) = probe_settings_from_store(&self.store);
+        let samples = samples as usize;
+        let timeout = Duration::from_millis(u64::from(timeout_ms));
+        let concurrency = concurrency as usize;
         let total = proxies.len();
         let mut round = DelayTestRound::start(self, trigger, total);
         let mut results: Vec<TestResult> = Vec::with_capacity(total);
@@ -7197,11 +7382,23 @@ impl MihomoCore {
             if crate::config::xray::supports_proxy(&proxy) {
                 pending.push(proxy);
             } else {
-                self.lock().delays.insert(proxy.name.clone(), (None, false));
+                {
+                    let mut inner = self.lock();
+                    inner.delays.insert(proxy.name.clone(), (None, false));
+                    inner.quality.insert(
+                        proxy.name.clone(),
+                        NodeQuality {
+                            loss_rate: Some(100.0),
+                            jitter: None,
+                        },
+                    );
+                }
                 let result = TestResult {
                     name: proxy.name,
                     delay: None,
                     alive: false,
+                    loss_rate: Some(100.0),
+                    jitter: None,
                 };
                 results.push(result.clone());
                 round.record(self, result);
@@ -7213,22 +7410,42 @@ impl MihomoCore {
             let batch: Vec<crate::config::Proxy> = pending[index..end].to_vec();
             index = end;
             let probe_result = self
-                .xray_probe_batch(&executable, &batch, &health_check_url, |offset, delay| {
-                    let proxy = &batch[offset];
-                    {
-                        let mut inner = self.lock();
-                        inner
-                            .delays
-                            .insert(proxy.name.clone(), (delay, delay.is_some()));
-                    }
-                    let result = TestResult {
-                        name: proxy.name.clone(),
-                        delay,
-                        alive: delay.is_some(),
-                    };
-                    results.push(result.clone());
-                    round.record(self, result);
-                })
+                .xray_probe_batch(
+                    &executable,
+                    &batch,
+                    &health_check_url,
+                    samples,
+                    timeout,
+                    concurrency,
+                    |offset, outcome| {
+                        let proxy = &batch[offset];
+                        let delay = outcome.and_then(|item| item.delay);
+                        let loss_rate = outcome.and_then(|item| item.loss_rate);
+                        let jitter = outcome.and_then(|item| item.jitter);
+                        {
+                            let mut inner = self.lock();
+                            inner
+                                .delays
+                                .insert(proxy.name.clone(), (delay, delay.is_some()));
+                            inner.quality.insert(
+                                proxy.name.clone(),
+                                NodeQuality {
+                                    loss_rate,
+                                    jitter,
+                                },
+                            );
+                        }
+                        let result = TestResult {
+                            name: proxy.name.clone(),
+                            delay,
+                            alive: delay.is_some(),
+                            loss_rate,
+                            jitter,
+                        };
+                        results.push(result.clone());
+                        round.record(self, result);
+                    },
+                )
                 .await;
             if let Err(error) = probe_result {
                 self.add_log(&format!("xray 端到端测速不可用：{}", error.message), "warn");
@@ -7245,8 +7462,11 @@ impl MihomoCore {
         executable: &Path,
         proxies: &[crate::config::Proxy],
         health_check_url: &str,
-        mut on_result: impl FnMut(usize, Option<u32>) + Send,
-    ) -> AppResult<Vec<Option<u32>>> {
+        samples: usize,
+        timeout: Duration,
+        concurrency: usize,
+        mut on_result: impl FnMut(usize, Option<ProbeOutcome>) + Send,
+    ) -> AppResult<Vec<Option<ProbeOutcome>>> {
         let ports = allocate_ports(proxies.len())?;
         let cached_version = {
             let inner = self.lock();
@@ -7298,24 +7518,45 @@ impl MihomoCore {
                 "xray 测速实例未能在超时前就绪".to_string(),
             ));
         }
-        let mut values: Vec<Option<u32>> = vec![None; proxies.len()];
+        let mut values: Vec<Option<ProbeOutcome>> = vec![None; proxies.len()];
         let targets: Vec<(usize, u16)> = ports.iter().enumerate().map(|(i, p)| (i, *p)).collect();
         let health_check_url = health_check_url.to_string();
+        let samples = samples.max(1);
         let mut probes = futures_util::stream::iter(targets.into_iter().map(|(index, port)| {
             let health_check_url = health_check_url.clone();
             async move {
-                let delay = probe_through_proxy(port, &health_check_url, Duration::from_secs(4))
-                    .await
-                    .ok();
-                (index, delay)
+                let mut outcomes: Vec<Option<u32>> = Vec::with_capacity(samples);
+                let mut any_success = false;
+                for _ in 0..samples {
+                    let delay = probe_through_proxy(port, &health_check_url, timeout)
+                        .await
+                        .ok();
+                    if delay.is_some() {
+                        any_success = true;
+                    }
+                    outcomes.push(delay);
+                    if !any_success {
+                        break;
+                    }
+                }
+                let (delay, _alive, loss_rate, jitter) = summarize_probe_samples(&outcomes);
+                (
+                    index,
+                    ProbeOutcome {
+                        delay,
+                        loss_rate,
+                        jitter,
+                    },
+                )
             }
         }))
-        .buffer_unordered(TEST_CONCURRENCY);
-        while let Some((index, delay)) = probes.next().await {
+        .buffer_unordered(concurrency.max(1));
+        while let Some((index, outcome)) = probes.next().await {
+            let stored = Some(outcome);
             if let Some(slot) = values.get_mut(index) {
-                *slot = delay;
+                *slot = stored;
             }
-            on_result(index, delay);
+            on_result(index, stored);
         }
         let _ = instance.child.start_kill();
         let _ = instance.child.wait().await;
@@ -8591,6 +8832,8 @@ mod tests {
                     probe_url_fingerprint: None,
                     delay: None,
                     alive: None,
+                    loss_rate: None,
+                    jitter: None,
                 },
             ),
             (
@@ -8602,6 +8845,8 @@ mod tests {
                     probe_url_fingerprint: None,
                     delay: None,
                     alive: None,
+                    loss_rate: None,
+                    jitter: None,
                 },
             ),
             (
@@ -8613,6 +8858,8 @@ mod tests {
                     probe_url_fingerprint: None,
                     delay: None,
                     alive: None,
+                    loss_rate: None,
+                    jitter: None,
                 },
             ),
         ]);
@@ -8644,6 +8891,8 @@ mod tests {
                 )),
                 delay: Some(120),
                 alive: Some(true),
+                loss_rate: None,
+                jitter: None,
             },
         )]);
         assert_eq!(
@@ -8694,16 +8943,22 @@ mod tests {
                 at: 1,
                 delay: Some(100),
                 alive: true,
+                loss_rate: None,
+                jitter: None,
             },
             DelayHistoryPoint {
                 at: 2,
                 delay: None,
                 alive: false,
+                loss_rate: None,
+                jitter: None,
             },
             DelayHistoryPoint {
                 at: 3,
                 delay: Some(200),
                 alive: true,
+                loss_rate: None,
+                jitter: None,
             },
         ];
         let (current, average, p95, success_rate) = summarize_delay_history(&points);
@@ -8743,10 +8998,12 @@ mod tests {
             name: "A".to_string(),
             delay: Some(120),
             alive: true,
+            loss_rate: Some(0.0),
+            jitter: Some(0),
         }];
-        append_delay_history(&dir, &current, "A", &results, now - 60, "schedule")
+        append_delay_history(&dir, &current, &results, now - 60, "schedule")
             .expect("追加历史");
-        append_delay_history(&dir, &current, "A", &results, now - 30, "manual")
+        append_delay_history(&dir, &current, &results, now - 30, "manual")
             .expect("追加历史");
         let points = read_delay_history_points(&dir, "A", "fp-a", DelayRange::Hours3);
         assert_eq!(points.len(), 2);

@@ -334,6 +334,29 @@ fn normalize_traffic(traffic: Option<SubscriptionTraffic>) -> Option<Subscriptio
     Some(traffic)
 }
 
+pub const PROBE_SAMPLES_MIN: u8 = 1;
+pub const PROBE_SAMPLES_MAX: u8 = 10;
+pub const PROBE_CONCURRENCY_MIN: u8 = 1;
+pub const PROBE_CONCURRENCY_MAX: u8 = 32;
+pub const PROBE_TIMEOUT_MIN: u32 = 1000;
+pub const PROBE_TIMEOUT_MAX: u32 = 15000;
+pub const DEFAULT_PROBE_SAMPLES: u8 = 5;
+pub const DEFAULT_PROBE_CONCURRENCY: u8 = 8;
+pub const DEFAULT_PROBE_TIMEOUT_MS: u32 = 5000;
+
+pub fn validate_probe_settings(samples: u8, concurrency: u8, timeout_ms: u32) -> AppResult<()> {
+    if !(PROBE_SAMPLES_MIN..=PROBE_SAMPLES_MAX).contains(&samples) {
+        return Err(AppError::bad_request("采样次数仅支持 1–10"));
+    }
+    if !(PROBE_CONCURRENCY_MIN..=PROBE_CONCURRENCY_MAX).contains(&concurrency) {
+        return Err(AppError::bad_request("并发数仅支持 1–32"));
+    }
+    if !(PROBE_TIMEOUT_MIN..=PROBE_TIMEOUT_MAX).contains(&timeout_ms) {
+        return Err(AppError::bad_request("单次超时仅支持 1000–15000 毫秒"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -367,10 +390,28 @@ pub struct Settings {
     pub xray_conn_minutes: u32,
     pub mirrors: Vec<String>,
     pub mirror_mode: crate::install::MirrorMode,
+    #[serde(default = "default_probe_samples")]
+    pub probe_samples: u8,
+    #[serde(default = "default_probe_concurrency")]
+    pub probe_concurrency: u8,
+    #[serde(default = "default_probe_timeout_ms")]
+    pub probe_timeout_ms: u32,
 }
 
 fn default_health_check_url() -> String {
     DEFAULT_HEALTH_CHECK_URL.to_string()
+}
+
+fn default_probe_samples() -> u8 {
+    DEFAULT_PROBE_SAMPLES
+}
+
+fn default_probe_concurrency() -> u8 {
+    DEFAULT_PROBE_CONCURRENCY
+}
+
+fn default_probe_timeout_ms() -> u32 {
+    DEFAULT_PROBE_TIMEOUT_MS
 }
 
 impl Default for Settings {
@@ -401,6 +442,9 @@ impl Default for Settings {
             xray_conn_minutes: DEFAULT_XRAY_CONN_MINUTES,
             mirrors: crate::install::default_mirrors(),
             mirror_mode: crate::install::MirrorMode::default(),
+            probe_samples: DEFAULT_PROBE_SAMPLES,
+            probe_concurrency: DEFAULT_PROBE_CONCURRENCY,
+            probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
         }
     }
 }
@@ -622,6 +666,18 @@ impl Store {
         }
         if settings.xray_conn_minutes == 0 || settings.xray_conn_minutes > MAX_XRAY_CONN_MINUTES {
             settings.xray_conn_minutes = DEFAULT_XRAY_CONN_MINUTES;
+        }
+        if !(PROBE_SAMPLES_MIN..=PROBE_SAMPLES_MAX).contains(&settings.probe_samples) {
+            settings.probe_samples = DEFAULT_PROBE_SAMPLES;
+            migrated = true;
+        }
+        if !(PROBE_CONCURRENCY_MIN..=PROBE_CONCURRENCY_MAX).contains(&settings.probe_concurrency) {
+            settings.probe_concurrency = DEFAULT_PROBE_CONCURRENCY;
+            migrated = true;
+        }
+        if !(PROBE_TIMEOUT_MIN..=PROBE_TIMEOUT_MAX).contains(&settings.probe_timeout_ms) {
+            settings.probe_timeout_ms = DEFAULT_PROBE_TIMEOUT_MS;
+            migrated = true;
         }
         let raw_subscriptions = std::mem::take(&mut settings.subscriptions);
         let mut subscriptions: Vec<SubscriptionEntry> = Vec::new();
@@ -2085,6 +2141,20 @@ impl Store {
         self.settings.health_check_url = normalized.clone();
         self.persist(previous)?;
         Ok(normalized)
+    }
+
+    pub fn set_probe_settings(
+        &mut self,
+        samples: u8,
+        concurrency: u8,
+        timeout_ms: u32,
+    ) -> AppResult<()> {
+        validate_probe_settings(samples, concurrency, timeout_ms)?;
+        let previous = self.settings.clone();
+        self.settings.probe_samples = samples;
+        self.settings.probe_concurrency = concurrency;
+        self.settings.probe_timeout_ms = timeout_ms;
+        self.persist(previous)
     }
 
     pub fn set_lan_share(&mut self, enabled: bool) -> AppResult<()> {

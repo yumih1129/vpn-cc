@@ -25,28 +25,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App) {
     let show_header = body_width >= 60 && has_rows;
     let want = 4u16 + u16::from(show_header) + row_count.max(1) as u16;
     let compact = area.height < 24;
-    let delay_height = if compact { 3 } else { 4 };
-    let health_height = 3u16;
+    let probe_height = 7u16;
     let refresh_height = if compact { 3 } else { 4 };
-    let avail = area.height.saturating_sub(
-        4 + 3 + delay_height + health_height + refresh_height,
-    );
+    let avail = area.height.saturating_sub(4 + 3 + probe_height + refresh_height);
     let subscription_height = want.min(avail).max(5);
     let chunks = Layout::vertical([
         Constraint::Length(subscription_height),
         Constraint::Length(4),
         Constraint::Min(3),
-        Constraint::Length(delay_height),
-        Constraint::Length(health_height),
+        Constraint::Length(probe_height),
         Constraint::Length(refresh_height),
     ])
     .split(area);
     subscription_block(frame, chunks[0], app);
     mode_block(frame, chunks[1], app);
     rules_block(frame, chunks[2], app);
-    delay_test_block(frame, chunks[3], app);
-    health_check_block(frame, chunks[4], app);
-    subscription_refresh_block(frame, chunks[5], app);
+    node_probe_block(frame, chunks[3], app);
+    subscription_refresh_block(frame, chunks[4], app);
 }
 
 fn format_updated_at(value: Option<&str>) -> String {
@@ -779,60 +774,204 @@ fn render_rule_test(frame: &mut Frame, area: Rect, app: &App, focused: bool) {
     }
 }
 
-fn delay_test_block(frame: &mut Frame, area: Rect, app: &App) {
+fn node_probe_block(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
-    let focused = app.subscription_focus == SubscriptionField::DelayTest;
+    let focused = app.subscription_focus == SubscriptionField::Probe;
     let block = Block::bordered()
-        .title(" 延迟检测 ")
+        .title(" 节点探测 ")
         .border_style(block_style(focused, app))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height == 0 {
+    if inner.height == 0 || inner.width < 4 {
         return;
     }
-    let (current, next_delay) = {
+    let (current, next_delay, health_url, samples, concurrency, timeout_ms) = {
         let store = lock_store(&app.store);
+        let settings = store.settings();
         (
-            store.settings().refresh_minutes,
+            settings.refresh_minutes,
             store.delay_next_test_at(),
+            settings.health_check_url.clone(),
+            settings.probe_samples,
+            settings.probe_concurrency,
+            settings.probe_timeout_ms,
         )
     };
     let progress = app.core.delay_test_progress();
-    let mut spans: Vec<Span> = vec![Span::raw(" ")];
-    for value in crate::store::REFRESH_MINUTE_OPTIONS {
-        let label = crate::store::refresh_period_label(value).replace(' ', "");
-        spans.push(chip_span(theme, current == value, &label));
+    let content_x = inner.x.saturating_add(1);
+    let content_width = inner.width.saturating_sub(2);
+    let caret_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let selected_label_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let label_style = |index: usize| {
+        if focused && app.probe_field == index {
+            selected_label_style
+        } else {
+            Style::default().fg(theme.muted)
+        }
+    };
+    let draw_caret = |frame: &mut Frame, row_y: u16| {
+        if focused && inner.x == 0 {
+            return;
+        }
+        if focused {
+            frame.render_widget(
+                Paragraph::new(Span::styled("›", caret_style)),
+                Rect {
+                    x: inner.x,
+                    y: row_y,
+                    width: 1,
+                    height: 1,
+                },
+            );
+        }
+    };
+    let row_rect = |offset: u16| -> Option<Rect> {
+        if offset >= inner.height || content_width == 0 {
+            return None;
+        }
+        Some(Rect {
+            x: content_x,
+            y: inner.y + offset,
+            width: content_width,
+            height: 1,
+        })
+    };
+    if let Some(rect) = row_rect(0) {
+        if focused && app.probe_field == 0 {
+            draw_caret(frame, rect.y);
+        }
+        let mut spans: Vec<Span> = vec![Span::styled("探测周期：", label_style(0))];
+        for (index, value) in crate::store::REFRESH_MINUTE_OPTIONS.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw(" "));
+            }
+            let label = if *value == 60 {
+                "1 小时".to_string()
+            } else {
+                format!("{value} 分钟")
+            };
+            spans.push(chip_span(theme, current == *value, &label));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), rect);
     }
-    let next_line = Span::styled(
-        format!(
-            " 下次检测时间：{}",
-            format_next_refresh_at(next_delay.as_deref())
-        ),
-        Style::default().fg(theme.muted),
-    );
-    let status_span = if progress.testing {
-        Span::styled(
+    if let Some(rect) = row_rect(1) {
+        let status_span = if progress.testing {
+            Span::styled(
+                format!(
+                    "正在探测：{}/{}（可用 {}，失败 {}）",
+                    progress.completed, progress.total, progress.alive, progress.failed
+                ),
+                Style::default().fg(theme.accent),
+            )
+        } else {
+            Span::styled(
+                format!(
+                    "上次探测完成：{}",
+                    format_next_refresh_at(progress.finished_at.as_deref())
+                ),
+                Style::default().fg(theme.muted),
+            )
+        };
+        let next_line = Span::styled(
             format!(
-                "正在检测：{}/{}（可用 {}，失败 {}）",
-                progress.completed, progress.total, progress.alive, progress.failed
-            ),
-            Style::default().fg(theme.accent),
-        )
-    } else {
-        Span::styled(
-            format!(
-                "上次完成：{}",
-                format_next_refresh_at(progress.finished_at.as_deref())
+                "下次探测时间：{}",
+                format_next_refresh_at(next_delay.as_deref())
             ),
             Style::default().fg(theme.muted),
-        )
-    };
-    let mut lines = vec![Line::from(spans)];
-    if inner.height > 1 {
-        lines.push(Line::from(vec![next_line, Span::raw("  "), status_span]));
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![next_line, Span::raw("  "), status_span])),
+            rect,
+        );
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    if let Some(rect) = row_rect(3) {
+        if focused && app.probe_field == 1 {
+            draw_caret(frame, rect.y);
+        }
+        let label = "探测地址：";
+        let glyph = cursor::glyph(app.cursor_glyph_fallback);
+        let health_editing = app.health_check_editing;
+        let value_width = (rect.width as usize).saturating_sub(display_width(label));
+        let (value, value_style) = if health_editing {
+            (
+                tail_fit(&format!("{}{}", app.health_check_input, glyph), value_width),
+                Style::default().fg(theme.accent),
+            )
+        } else {
+            (
+                truncate_width(&health_url, value_width),
+                Style::default().fg(theme.fg),
+            )
+        };
+        if health_editing && !app.cursor_glyph_fallback && rect.width > 0 {
+            let offset = display_width(label) + app.health_check_input.chars().count();
+            let limit = (rect.width as usize).saturating_sub(1);
+            let cursor_x = rect.x + offset.min(limit) as u16;
+            frame.set_cursor_position(Position::new(cursor_x, rect.y));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(label, label_style(1)),
+                Span::styled(value, value_style),
+            ])),
+            rect,
+        );
+    }
+    if let Some(rect) = row_rect(4) {
+        if focused && (2..=4).contains(&app.probe_field) {
+            draw_caret(frame, rect.y);
+        }
+        let columns = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(rect);
+        let editing_index = if app.probe_editing {
+            Some(app.probe_field)
+        } else {
+            None
+        };
+        let fields = [
+            ("采样次数：", samples.to_string(), 2usize),
+            ("并发数：", concurrency.to_string(), 3usize),
+            ("单次超时（毫秒）：", timeout_ms.to_string(), 4usize),
+        ];
+        for (index, (label, value, field_index)) in fields.iter().enumerate() {
+            let cell = columns[index];
+            if cell.width == 0 {
+                continue;
+            }
+            let editing = editing_index == Some(*field_index);
+            let reserved = display_width(label);
+            let glyph = cursor::glyph(app.cursor_glyph_fallback);
+            let (shown, value_style) = if editing {
+                let width = (cell.width as usize).saturating_sub(reserved);
+                (
+                    tail_fit(&format!("{}{}", app.probe_input, glyph), width),
+                    Style::default().fg(theme.accent),
+                )
+            } else {
+                (
+                    truncate_width(value, (cell.width as usize).saturating_sub(reserved)),
+                    Style::default().fg(theme.fg),
+                )
+            };
+            if editing && !app.cursor_glyph_fallback && cell.width > 0 {
+                let offset = reserved + app.probe_input.chars().count();
+                let limit = (cell.width as usize).saturating_sub(1);
+                let cursor_x = cell.x + offset.min(limit) as u16;
+                frame.set_cursor_position(Position::new(cursor_x, cell.y));
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(*label, label_style(*field_index)),
+                    Span::styled(shown, value_style),
+                ])),
+                cell,
+            );
+        }
+    }
 }
 
 fn chip_span(
@@ -856,73 +995,11 @@ fn chip_span(
     }
 }
 
-fn health_check_block(frame: &mut Frame, area: Rect, app: &App) {
-    let theme = app.theme;
-    let focused = app.subscription_focus == SubscriptionField::HealthCheck;
-    let block = Block::bordered()
-        .title(" 探测地址 ")
-        .border_style(block_style(focused, app))
-        .style(Style::default().bg(theme.surface));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-    let editing = app.health_check_editing;
-    let current_url = {
-        let store = lock_store(&app.store);
-        store.settings().health_check_url.clone()
-    };
-    let glyph = cursor::glyph(app.cursor_glyph_fallback);
-    let content_width = (inner.width as usize).saturating_sub(1).max(1);
-    let (shown, value_style) = if editing {
-        (
-            tail_fit(
-                &format!("{}{}", app.health_check_input, glyph),
-                content_width,
-            ),
-            Style::default().fg(theme.accent),
-        )
-    } else {
-        (
-            truncate_width(&current_url, content_width),
-            Style::default().fg(theme.fg),
-        )
-    };
-    let indicator = if focused || editing {
-        Span::styled("›", Style::default().fg(theme.accent))
-    } else {
-        Span::raw(" ")
-    };
-    let line = Line::from(vec![indicator, Span::styled(shown.clone(), value_style)]);
-    let line = if focused || editing {
-        fill_selection(line, inner.width as usize, theme)
-    } else {
-        line
-    };
-    let line_rect = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: 1,
-    };
-    frame.render_widget(Paragraph::new(line), line_rect);
-    if editing && !app.cursor_glyph_fallback {
-        let text_width =
-            display_width(&shown).saturating_sub(display_width(glyph));
-        let cursor_x = line_rect.x + 1 + text_width as u16;
-        frame.set_cursor_position(Position::new(
-            cursor_x.min(line_rect.x + line_rect.width.saturating_sub(1)),
-            line_rect.y,
-        ));
-    }
-}
-
 fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
     let theme = app.theme;
     let focused = app.subscription_focus == SubscriptionField::SubscriptionRefresh;
     let block = Block::bordered()
-        .title(" 定时刷新 ")
+        .title(" 订阅更新 ")
         .border_style(block_style(focused, app))
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
@@ -939,7 +1016,17 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
         )
     };
     let compact = inner.width < 47;
-    let mut spans: Vec<Span> = vec![Span::raw(" ")];
+    let label_style = if focused {
+        Style::default()
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.muted)
+    };
+    let caret_style = Style::default()
+        .fg(theme.accent)
+        .add_modifier(Modifier::BOLD);
+    let mut spans: Vec<Span> = vec![Span::styled("更新周期：", label_style)];
     for (index, (value, label)) in [
         (0u32, "关闭"),
         (6, "6 小时"),
@@ -951,7 +1038,7 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
     .enumerate()
     {
         if index > 0 {
-            spans.push(Span::raw(if compact { " " } else { "  " }));
+            spans.push(Span::raw(" "));
         }
         let selected = current == value;
         if compact {
@@ -974,13 +1061,6 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
         }
     }
     let progress = crate::subscription_progress::read(&crate::paths::runtime_dir());
-    let next_line = Span::styled(
-        format!(
-            " 下次刷新时间：{}",
-            format_next_refresh_at(next_refresh.as_deref())
-        ),
-        Style::default().fg(theme.muted),
-    );
     let status_span = if progress.refreshing {
         Span::styled(
             format!(
@@ -992,15 +1072,39 @@ fn subscription_refresh_block(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         Span::styled(
             format!(
-                "上次完成：{}",
+                "上次更新完成：{}",
                 format_next_refresh_at(last_completed.as_deref())
             ),
             Style::default().fg(theme.muted),
         )
     };
-    let lines = vec![
-        Line::from(spans),
-        Line::from(vec![next_line, Span::raw("  "), status_span]),
-    ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    if focused && inner.x > 0 {
+        frame.render_widget(
+            Paragraph::new(Span::styled("›", caret_style)),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: 1,
+                height: 1,
+            },
+        );
+    }
+    let content = Rect {
+        x: inner.x.saturating_add(1),
+        y: inner.y,
+        width: inner.width.saturating_sub(2),
+        height: inner.height,
+    };
+    let next_line = Span::styled(
+        format!(
+            "下次刷新时间：{}",
+            format_next_refresh_at(next_refresh.as_deref())
+        ),
+        Style::default().fg(theme.muted),
+    );
+    let mut lines = vec![Line::from(spans)];
+    if inner.height > 1 {
+        lines.push(Line::from(vec![next_line, Span::raw("  "), status_span]));
+    }
+    frame.render_widget(Paragraph::new(lines), content);
 }

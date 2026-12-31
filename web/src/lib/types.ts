@@ -39,12 +39,16 @@ export interface PublicNode {
   backup: boolean
   delay: number | null
   alive: boolean | null
+  lossRate?: number | null
+  jitter?: number | null
 }
 
 export interface DelayHistoryPoint {
   at: number
   delay: number | null
   alive: boolean
+  lossRate?: number | null
+  jitter?: number | null
 }
 
 export interface DelayHistorySnapshot {
@@ -54,6 +58,8 @@ export interface DelayHistorySnapshot {
   average: number | null
   p95: number | null
   successRate: number | null
+  currentLossRate?: number | null
+  currentJitter?: number | null
   points: DelayHistoryPoint[]
 }
 
@@ -240,6 +246,9 @@ export interface ConfigSnapshot {
   lanShare: boolean
   dns: DnsOptions
   healthCheckUrl: string
+  probeSamples: number
+  probeConcurrency: number
+  probeTimeoutMs: number
   mirrors: string[]
   mirrorMode: string
   mirrorModeLabel: string

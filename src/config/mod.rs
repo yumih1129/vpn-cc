@@ -490,6 +490,10 @@ pub struct PublicNode {
     pub backup: bool,
     pub delay: Option<u32>,
     pub alive: Option<bool>,
+    #[serde(default)]
+    pub loss_rate: Option<f64>,
+    #[serde(default)]
+    pub jitter: Option<u32>,
 }
 
 pub fn public_proxy(proxy: &Proxy, selected_node: &str) -> PublicNode {
@@ -505,6 +509,8 @@ pub fn public_proxy(proxy: &Proxy, selected_node: &str) -> PublicNode {
         backup: false,
         delay: None,
         alive: None,
+        loss_rate: None,
+        jitter: None,
     }
 }
 

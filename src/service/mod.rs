@@ -274,6 +274,9 @@ pub struct ConfigSnapshot {
     pub lan_share: bool,
     pub dns: DnsOptions,
     pub health_check_url: String,
+    pub probe_samples: u8,
+    pub probe_concurrency: u8,
+    pub probe_timeout_ms: u32,
     pub mirrors: Vec<String>,
     pub mirror_mode: String,
     pub mirror_mode_label: String,
@@ -686,7 +689,18 @@ pub struct ConfigPatch {
     pub ipv6: Option<bool>,
     pub dns: Option<DnsOptions>,
     pub health_check_url: Option<String>,
+    pub probe_samples: Option<u8>,
+    pub probe_concurrency: Option<u8>,
+    pub probe_timeout_ms: Option<u32>,
     pub mirror_mode: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbePatch {
+    pub samples: Option<u8>,
+    pub concurrency: Option<u8>,
+    pub timeout_ms: Option<u32>,
 }
 
 struct EnvState {
@@ -1209,6 +1223,9 @@ impl ControlService {
             lan_share: settings.lan_share,
             dns: settings.dns.clone(),
             health_check_url: settings.health_check_url.clone(),
+            probe_samples: settings.probe_samples,
+            probe_concurrency: settings.probe_concurrency,
+            probe_timeout_ms: settings.probe_timeout_ms,
             mirrors: settings.mirrors.clone(),
             mirror_mode: settings.mirror_mode.code().to_string(),
             mirror_mode_label: settings.mirror_mode.label().to_string(),
@@ -3169,6 +3186,17 @@ impl ControlService {
         if let Some(url) = patch.health_check_url.as_deref() {
             crate::config::normalize_health_check_url(url)?;
         }
+        if patch.probe_samples.is_some()
+            || patch.probe_concurrency.is_some()
+            || patch.probe_timeout_ms.is_some()
+        {
+            let store = lock_store(&self.store);
+            let settings = store.settings();
+            let samples = patch.probe_samples.unwrap_or(settings.probe_samples);
+            let concurrency = patch.probe_concurrency.unwrap_or(settings.probe_concurrency);
+            let timeout_ms = patch.probe_timeout_ms.unwrap_or(settings.probe_timeout_ms);
+            crate::store::validate_probe_settings(samples, concurrency, timeout_ms)?;
+        }
         let refresh_lan = patch.lan_share.is_some();
         let mut messages = Vec::new();
         if let Some(mode) = patch.capture_mode.as_deref() {
@@ -3241,6 +3269,19 @@ impl ControlService {
         }
         if let Some(url) = patch.health_check_url.as_deref() {
             let value = self.set_health_check_url(url).await?;
+            if let Some(message) = value.get("message").and_then(Value::as_str) {
+                messages.push(message.to_string());
+            }
+        }
+        if patch.probe_samples.is_some()
+            || patch.probe_concurrency.is_some()
+            || patch.probe_timeout_ms.is_some()
+        {
+            let value = self.set_probe_settings(ProbePatch {
+                samples: patch.probe_samples,
+                concurrency: patch.probe_concurrency,
+                timeout_ms: patch.probe_timeout_ms,
+            })?;
             if let Some(message) = value.get("message").and_then(Value::as_str) {
                 messages.push(message.to_string());
             }
@@ -3431,6 +3472,29 @@ impl ControlService {
             "ok": true,
             "healthCheckUrl": normalized,
             "reloaded": reloaded,
+            "message": message,
+        }))
+    }
+
+    pub fn set_probe_settings(&self, patch: ProbePatch) -> AppResult<Value> {
+        self.reload_store_if_changed();
+        let values = {
+            let mut store = lock_store(&self.store);
+            let settings = store.settings();
+            let samples = patch.samples.unwrap_or(settings.probe_samples);
+            let concurrency = patch.concurrency.unwrap_or(settings.probe_concurrency);
+            let timeout_ms = patch.timeout_ms.unwrap_or(settings.probe_timeout_ms);
+            store.set_probe_settings(samples, concurrency, timeout_ms)?;
+            (samples, concurrency, timeout_ms)
+        };
+        let message = "延迟探测配置已保存";
+        self.emit_state();
+        self.announce("success", message);
+        Ok(json!({
+            "ok": true,
+            "probeSamples": values.0,
+            "probeConcurrency": values.1,
+            "probeTimeoutMs": values.2,
             "message": message,
         }))
     }

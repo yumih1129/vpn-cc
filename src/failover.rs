@@ -10,6 +10,8 @@ use crate::error::AppResult;
 use crate::runtime_lock::acquire_runtime_file_lock;
 use crate::store::{atomic_write_json_compact, lock_store, now_iso};
 
+const RECOVERY_CONFIRM_CHECKS: u32 = 2;
+
 pub fn check_interval_secs(refresh_minutes: u32) -> u64 {
     u64::from(refresh_minutes.max(1)) * 60
 }
@@ -45,6 +47,10 @@ pub struct FailoverState {
     pub migration_failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_error: Option<String>,
+    #[serde(default)]
+    pub recovery_streak: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_last_success_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +159,8 @@ fn normalize_state(state: FailoverState) -> FailoverState {
         switch_error: if switch_failed { switch_error } else { None },
         migration_failed,
         migration_error: if migration_failed { migration_error } else { None },
+        recovery_streak: state.recovery_streak,
+        recovery_last_success_at: state.recovery_last_success_at,
         message: state.message.and_then(|value| {
             let trimmed = value.trim().to_string();
             (!trimmed.is_empty()).then_some(trimmed)
@@ -264,7 +272,7 @@ async fn run_cycle_inner(
         return Ok(());
     }
     let store = core.store();
-    let (settings_path, default_node, backup_node) = {
+    let (settings_path, default_node, backup_node, check_interval) = {
         let mut guard = lock_store(&store);
         let _ = guard.reload_if_changed();
         let settings = guard.settings();
@@ -272,6 +280,7 @@ async fn run_cycle_inner(
             guard.file_path().to_path_buf(),
             settings.selected_node.trim().to_string(),
             settings.backup_node.trim().to_string(),
+            check_interval_secs(settings.refresh_minutes) as i64,
         )
     };
     if backup_node.is_empty() {
@@ -519,8 +528,29 @@ async fn run_cycle_inner(
     }
     let default_ok = health.get(&default_node).copied().unwrap_or(false);
     let backup_ok = health.get(&backup_node).copied().unwrap_or(false);
-    let (next_role, both_unavailable) =
-        decide_role(previous_role, default_ok, backup_ok);
+    let now_ts = chrono::Local::now().timestamp();
+    let (recovery_streak, recovery_last_success_at) =
+        if previous_role == ActiveRole::Backup && default_ok {
+            let can_advance = previous
+                .recovery_last_success_at
+                .is_none_or(|last| now_ts.saturating_sub(last) >= check_interval);
+            if can_advance {
+                (
+                    previous.recovery_streak.saturating_add(1),
+                    Some(now_ts),
+                )
+            } else {
+                (previous.recovery_streak, previous.recovery_last_success_at)
+            }
+        } else {
+            (0, None)
+        };
+    let recovery_confirmed = previous_role == ActiveRole::Default
+        || !backup_ok
+        || recovery_streak >= RECOVERY_CONFIRM_CHECKS;
+    let effective_default_ok = default_ok && recovery_confirmed;
+    let (next_role, _) = decide_role(previous_role, effective_default_ok, backup_ok);
+    let both_unavailable = !default_ok && !backup_ok;
     let next_node = match next_role {
         ActiveRole::Default => default_node.clone(),
         ActiveRole::Backup => backup_node.clone(),
@@ -564,6 +594,16 @@ async fn run_cycle_inner(
         switch_error: None,
         migration_failed: false,
         migration_error: None,
+        recovery_streak: if next_role == ActiveRole::Backup {
+            recovery_streak
+        } else {
+            0
+        },
+        recovery_last_success_at: if next_role == ActiveRole::Backup {
+            recovery_last_success_at
+        } else {
+            None
+        },
         message: both_unavailable
             .then(|| "默认节点与备用节点均不可用，当前核心网络不可用".to_string()),
         notice,

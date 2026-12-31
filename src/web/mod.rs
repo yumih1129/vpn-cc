@@ -1210,10 +1210,20 @@ async fn api_download_restart(
 
 const UI_STATE_FILE: &str = "web-ui-state.json";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UiState {
+    #[serde(default)]
     connections_view: String,
+    #[serde(default)]
+    node_trend_range: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UiStatePatch {
+    connections_view: Option<String>,
+    node_trend_range: Option<String>,
 }
 
 fn normalize_connections_view(value: &str) -> Option<&'static str> {
@@ -1224,17 +1234,37 @@ fn normalize_connections_view(value: &str) -> Option<&'static str> {
     }
 }
 
+fn normalize_trend_range(value: &str) -> Option<&'static str> {
+    match value {
+        "10min" => Some("10min"),
+        "30min" => Some("30min"),
+        "1h" => Some("1h"),
+        "3h" => Some("3h"),
+        "6h" => Some("6h"),
+        "24h" => Some("24h"),
+        _ => None,
+    }
+}
+
 fn ui_state_path() -> PathBuf {
     paths::data_directory().join(UI_STATE_FILE)
 }
 
-fn read_ui_state() -> Option<UiState> {
-    let raw = std::fs::read_to_string(ui_state_path()).ok()?;
-    let state: UiState = serde_json::from_str(&raw).ok()?;
-    let connections_view = normalize_connections_view(&state.connections_view)?;
-    Some(UiState {
-        connections_view: connections_view.to_string(),
-    })
+fn read_ui_state() -> UiState {
+    let Ok(raw) = std::fs::read_to_string(ui_state_path()) else {
+        return UiState::default();
+    };
+    let Ok(state) = serde_json::from_str::<UiState>(&raw) else {
+        return UiState::default();
+    };
+    UiState {
+        connections_view: normalize_connections_view(&state.connections_view)
+            .unwrap_or_default()
+            .to_string(),
+        node_trend_range: normalize_trend_range(&state.node_trend_range)
+            .unwrap_or_default()
+            .to_string(),
+    }
 }
 
 fn write_ui_state(state: &UiState) -> AppResult<()> {
@@ -1251,23 +1281,41 @@ async fn api_ui_state() -> Result<Json<Value>, ApiError> {
     let state = read_ui_state();
     Ok(Json(json!({
         "ok": true,
-        "connectionsView": state.map(|value| value.connections_view),
+        "connectionsView": (!state.connections_view.is_empty()).then_some(state.connections_view),
+        "nodeTrendRange": (!state.node_trend_range.is_empty()).then_some(state.node_trend_range),
     })))
 }
 
 async fn api_ui_state_set(
-    payload: Result<Json<UiState>, JsonRejection>,
+    payload: Result<Json<UiStatePatch>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let payload = parse_json(payload)?;
-    let connections_view = normalize_connections_view(&payload.connections_view)
-        .ok_or_else(|| ApiError(AppError::bad_request("连接监控视图仅支持：table / topology")))?;
+    let current = read_ui_state();
+    let connections_view = match payload.connections_view.as_deref() {
+        Some(value) => normalize_connections_view(value)
+            .ok_or_else(|| ApiError(AppError::bad_request("连接监控视图仅支持：table / topology")))?
+            .to_string(),
+        None => current.connections_view,
+    };
+    let node_trend_range = match payload.node_trend_range.as_deref() {
+        Some(value) => normalize_trend_range(value)
+            .ok_or_else(|| {
+                ApiError(AppError::bad_request(
+                    "质量趋势时间范围仅支持：10min / 30min / 1h / 3h / 6h / 24h",
+                ))
+            })?
+            .to_string(),
+        None => current.node_trend_range,
+    };
     let state = UiState {
-        connections_view: connections_view.to_string(),
+        connections_view,
+        node_trend_range,
     };
     write_ui_state(&state).map_err(ApiError)?;
     Ok(Json(json!({
         "ok": true,
-        "connectionsView": state.connections_view,
+        "connectionsView": (!state.connections_view.is_empty()).then_some(state.connections_view),
+        "nodeTrendRange": (!state.node_trend_range.is_empty()).then_some(state.node_trend_range),
     })))
 }
 

@@ -2,7 +2,7 @@
   <img src="assets/illustrations/banner.svg" alt="VPN-CC 本地代理控制台" width="100%">
   <h1>VPN-CC 本地代理控制台</h1>
   <p>
-    <img alt="version" src="https://img.shields.io/badge/version-0.2.11-38bdf8?style=flat-square">
+    <img alt="version" src="https://img.shields.io/badge/version-0.2.12-38bdf8?style=flat-square">
     <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
     <img alt="rust" src="https://img.shields.io/badge/rust-1.88%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
@@ -31,7 +31,7 @@
 - **订阅管理**：支持多订阅（上限 50 条）、自动解析去重、节点校验及流量 / 到期信息展示。
 - **节点与故障切换**：节点支持默认、备用、当前三态；默认节点异常时自动切换备用节点。
 - **分流规则**：内置 20 条默认规则，支持编辑、重置、分流测试及按核心类型适配。
-- **实时监控**：展示流量、速率、活动连接、进程、命中规则与节点延迟趋势；连接监控支持表格与拓扑视图。
+- **实时监控**：展示流量、速率、活动连接、进程、命中规则与质量趋势（延迟 / 丢包 / 抖动）；连接监控支持表格与拓扑视图。
 - **流量接管**：支持系统代理自动接管与还原，以及 TUN 模式。
 - **局域网与后台运行**：支持局域网共享、防火墙状态展示与后台守护模式。
 - **配置与资源**：存储目录可配置并迁移；核心与 Geo 数据支持镜像下载、校验与本地文件上传。
@@ -44,9 +44,9 @@
 
 | 平台 | 下载文件 |
 | --- | --- |
-| macOS（Apple Silicon） | `vpn-cc-0.2.11-macos-arm64.app.zip` |
-| Linux x64 | `vpn-cc-0.2.11-linux-x64` |
-| Windows x64 | `vpn-cc-0.2.11-windows-x64.exe` |
+| macOS（Apple Silicon） | `vpn-cc-0.2.12-macos-arm64.app.zip` |
+| Linux x64 | `vpn-cc-0.2.12-linux-x64` |
+| Windows x64 | `vpn-cc-0.2.12-windows-x64.exe` |
 
 建议使用默认文件名 `vpn-cc` / `vpn-cc.exe`；执行 `vpn-cc cli install` 可注册命令行入口。
 
@@ -57,8 +57,8 @@ macOS 解压后双击 `vpn-cc.app`，自动打开 Web 控制台，不在 Dock �
 Linux 可执行文件：
 
 ```bash
-chmod +x vpn-cc-0.2.11-linux-x64
-mv vpn-cc-0.2.11-linux-x64 vpn-cc
+chmod +x vpn-cc-0.2.12-linux-x64
+mv vpn-cc-0.2.12-linux-x64 vpn-cc
 ./vpn-cc        # 启动 Web 控制台并打开浏览器
 ./vpn-cc tui    # 打开终端 TUI
 ```
@@ -70,7 +70,7 @@ Windows 直接运行 `vpn-cc.exe`。`vpn-cc` 默认启动后台 Web 服务，不
 <img src="assets/illustrations/flow.svg" alt="安装核心、导入订阅、启动代理" width="100%">
 
 1. **安装核心**：在 Web「核心管理」安装，或执行 `vpn-cc core install [mihomo|xray|sing-box]`。
-2. **导入订阅**：在 Web「订阅管理」填写地址，或执行 `vpn-cc subscription import <订阅地址>`。
+2. **导入订阅**：在 Web「订阅管理」填写地址，或执行 `vpn-cc subscription add <订阅地址>`。
 3. **启动代理**：在 Web 顶部点击「启动」，或执行 `vpn-cc start`；后台运行使用 `vpn-cc start --daemon`，TUI 中按 `s`。
 
 客户端默认使用 `127.0.0.1:7890`。mihomo 与 sing-box 提供 HTTP / SOCKS 混合端口；xray 提供 HTTP，并自动使用监听端口 `+1…+5` 中的空闲端口提供 SOCKS。系统代理通常由程序自动接管。
@@ -88,7 +88,7 @@ Windows 直接运行 `vpn-cc.exe`。`vpn-cc` 默认启动后台 Web 服务，不
 - **系统代理**：自动接管失败仅记录日志，不影响代理运行；Linux 自动接管依赖桌面环境支持（GNOME `gsettings`），其他环境需手动配置。
 - **核心切换**：切换前需准备目标核心文件，切换失败时恢复原核心类型并尝试重启。
 - **规则与 Geo**：规则上限 128 条、单条 256 字符，部分规则类型在 xray / sing-box 下会被忽略；Geo 不可用时相关规则暂时失效，通常不影响核心启动；手动放置 Geo 文件时需提供同名 `.ready` 文件。
-- **xray 限制**：切换节点或修改规则会重启核心；连接记录来自访问日志，默认保留 5 分钟，可通过 `vpn-cc config xray-conn-minutes [1-60]` 调整。
+- **xray 限制**：切换节点或修改规则会重启核心；连接记录来自访问日志，默认保留 5 分钟，可通过 `vpn-cc config xray-conn-minutes --value [1-60]` 调整。
 - **会话与界面**：同一数据目录仅允许一个核心实例和一个后台守护；TUI 最小窗口 `72×22`，由 TUI 托管核心时退出会停止核心并还原系统代理。
 - **平台差异**：macOS 提示应用被隔离时可执行 `xattr -d com.apple.quarantine <路径>`；Windows 执行 `cli install` 后需重开终端，移动可执行文件后需重新注册。
 - **源码构建**：构建前需先生成 `web/dist/`；开发构建不可执行 `cli install`。
@@ -135,9 +135,9 @@ vpn-cc web stop
 | 视图 | 功能 |
 | --- | --- |
 | 运行总览 | 核心状态、流量趋势、订阅信息、运行日志与 Geo 状态提示 |
-| 代理节点 | 搜索、筛选、排序、测速、出口切换、备用设置与延迟趋势 |
+| 代理节点 | 搜索、筛选、排序、测速（延迟 / 丢包 / 抖动与质量趋势）、出口切换与备用设置 |
 | 连接监控 | 活动连接表格与拓扑视图，展示进程、命中规则、出口节点与流量 |
-| 订阅管理 | 订阅导入 / 刷新、代理模式、分流规则与测试、延迟检测、定时刷新、探测地址 |
+| 订阅管理 | 订阅导入 / 刷新、代理模式、分流规则与测试、节点探测（探测周期、探测地址与采样参数）、订阅更新 |
 | 核心管理 | 核心与 Geo 管理、端口与存储、CDN 镜像、局域网共享、系统代理 / TUN 切换 |
 
 ### TUI 终端界面
@@ -157,7 +157,7 @@ vpn-cc web stop
 - **运行总览**：`r` 刷新，`s` 启停核心，`c` 清理日志。
 - **代理节点**：`/` 搜索，`Enter` 切换出口，`b` 设为备用，`t` 测速，`a` 全部测速。
 - **连接监控**：展示命中规则与代理节点，`r` 刷新，`s` 启停核心。
-- **订阅管理**：方向键 / `Enter` 切换模式与周期、编辑配置；`t` 执行分流测试；`Ctrl+S` 保存规则；`x` 重置默认规则。
+- **订阅管理**：方向键 / `Enter` 切换模式与周期、编辑配置；节点探测区块内 `←`/`→` 选择探测周期、探测地址、采样次数、并发数、单次超时，`Enter` 切换周期或编辑配置；`t` 执行分流测试；`Ctrl+S` 保存规则；`x` 重置默认规则。
 - **核心管理**：方向键 / `Enter` 切换核心类型及编辑配置，`s` 启停核心，`u` 更新核心。
 
 ### 命令行
@@ -173,7 +173,7 @@ vpn-cc web stop
 | `vpn-cc core` | 安装、更新与切换核心 |
 | `vpn-cc subscription`（`sub`） | 管理订阅、刷新信息与导入地址 |
 | `vpn-cc node` | 列出节点、切换出口与测速 |
-| `vpn-cc config` | 查看或设置模式、端口、接管方式、检测周期与探测地址 |
+| `vpn-cc config` | 查看或设置模式、端口、接管方式、节点探测（探测周期、探测地址、采样参数）与订阅更新周期 |
 | `vpn-cc rules` | 查看、设置或重置分流规则 |
 | `vpn-cc geo` | 安装或查看 Geo 数据 |
 | `vpn-cc mirror` | 管理 CDN 镜像与模式 |
@@ -184,9 +184,11 @@ vpn-cc web stop
 ```bash
 vpn-cc status --json
 vpn-cc core install mihomo
-vpn-cc subscription import "https://example.com/sub"
+vpn-cc subscription add "https://example.com/sub"
 vpn-cc node test --all
-vpn-cc config mode rule
+vpn-cc config probe --cycle 15 --url http://www.gstatic.com/generate_204 --samples 5 --concurrency 8 --timeout 5000
+vpn-cc config subscription-update --cycle 12
+vpn-cc config mode --value rule
 vpn-cc rules set ./rules.txt
 vpn-cc geo install
 ```
@@ -268,7 +270,7 @@ vpn-cc storage repair
 
 配置优先级：命令行参数与 `MIHOMO_PATH` > 存储布局配置 > 旧式目录环境变量；环境变量优先级为进程环境 > `config/.env` > 程序目录 `.env`。
 
-默认配置：mihomo、代理端口 `7890`、Web 端口 `7891`、控制端口 `9090`、全局模式、系统代理、延迟检测 `15 分钟`、定时刷新关闭、xray 连接保留 `5 分钟`、CDN 混合探索。
+默认配置：mihomo、代理端口 `7890`、Web 端口 `7891`、控制端口 `9090`、全局模式、系统代理、节点探测周期 `15 分钟`、订阅更新关闭、xray 连接保留 `5 分钟`、CDN 混合探索；节点探测默认采样次数 `5`（`probeSamples`，连续探测次数 1–10）、并发数 `8`（`probeConcurrency`，并发探测节点数 1–32）、单次超时 `5000` 毫秒（`probeTimeoutMs`，1000–15000），采样次数与超时用于节点探测（丢包 / 抖动），并发数用于批量测速与失败切换探测。
 
 ## 构建与打包
 
@@ -292,7 +294,7 @@ cd web && pnpm dev
 | Linux | `bash scripts/linux/package.sh` | `bash scripts/linux/package-icon.sh` |
 | Windows | `.\scripts\windows\package.ps1` | `.\scripts\windows\package-icon.ps1` |
 
-- 打包可传入输出名生成 Release 附件名；macOS 图标版由 `package-icon.sh` 生成 `dist/vpn-cc.app.zip`，发布时命名为 `vpn-cc-0.2.11-macos-arm64.app.zip`。
+- 打包可传入输出名生成 Release 附件名；macOS 图标版由 `package-icon.sh` 生成 `dist/vpn-cc.app.zip`，发布时命名为 `vpn-cc-0.2.12-macos-arm64.app.zip`。
 - 清理产物使用 `scripts/<平台>/clean.sh`（Windows 为 `clean.ps1` / `clean.cmd`），支持 `--deps` 与 `--no-stop`。
 - 注册命令：`./dist/vpn-cc cli install`；Windows 为 `.\dist\vpn-cc.exe cli install`。
 
@@ -301,7 +303,7 @@ cd web && pnpm dev
 | 场景 | 处理方式 |
 | --- | --- |
 | 核心文件缺失 | 执行 `vpn-cc core install`，或在 Web「核心管理」下载 / 上传 |
-| 提示「请先导入订阅，再启动代理」 | 执行 `vpn-cc subscription import <订阅地址>` |
+| 提示「请先导入订阅，再启动代理」 | 执行 `vpn-cc subscription add <订阅地址>` |
 | 订阅导入失败 | 检查订阅地址与网络后重试 |
 | 找不到 Web 访问地址 | 执行 `vpn-cc web status` 查看 PID、地址与日志 |
 | Web 状态文件权限不足 | 使用与启动时相同的管理员 / root 权限执行命令 |

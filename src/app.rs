@@ -93,19 +93,17 @@ pub enum SubscriptionField {
     Mode,
     Rules,
     RuleTest,
-    DelayTest,
-    HealthCheck,
+    Probe,
     SubscriptionRefresh,
 }
 
 impl SubscriptionField {
-    pub const ALL: [SubscriptionField; 7] = [
+    pub const ALL: [SubscriptionField; 6] = [
         SubscriptionField::Subscription,
         SubscriptionField::Mode,
         SubscriptionField::Rules,
         SubscriptionField::RuleTest,
-        SubscriptionField::DelayTest,
-        SubscriptionField::HealthCheck,
+        SubscriptionField::Probe,
         SubscriptionField::SubscriptionRefresh,
     ];
 
@@ -359,6 +357,11 @@ pub enum AppCommand {
     SetRefreshMinutes(u32),
     SetSubscriptionRefreshHours(u32),
     SetHealthCheckUrl(String),
+    SetProbe {
+        samples: u8,
+        concurrency: u8,
+        timeout_ms: u32,
+    },
     SetProxyPort(u16),
     InstallCore(InstallTarget),
     CheckUpdates,
@@ -458,6 +461,9 @@ pub struct App {
     pub subscription_editing: bool,
     pub health_check_input: String,
     pub health_check_editing: bool,
+    pub probe_input: String,
+    pub probe_editing: bool,
+    pub probe_field: usize,
     pub subscription_edit_index: Option<usize>,
     pub subscription_selected: usize,
     pub rules_text: String,
@@ -550,6 +556,9 @@ impl App {
             subscription_editing: false,
             health_check_input: String::new(),
             health_check_editing: false,
+            probe_input: String::new(),
+            probe_editing: false,
+            probe_field: 0,
             subscription_edit_index: None,
             subscription_selected: 0,
             rules_text: String::new(),
@@ -1369,6 +1378,16 @@ impl App {
         store.settings().health_check_url.clone()
     }
 
+    fn saved_probe_settings(&self) -> (u8, u8, u32) {
+        let store = lock_store(&self.store);
+        let settings = store.settings();
+        (
+            settings.probe_samples,
+            settings.probe_concurrency,
+            settings.probe_timeout_ms,
+        )
+    }
+
     fn subscription_entries(&self) -> Vec<SubscriptionEntry> {
         let store = lock_store(&self.store);
         store.settings().subscriptions.clone()
@@ -1428,16 +1447,6 @@ impl App {
             .position(|value| *value == current)
             .unwrap_or(0);
         options[(index + 1) % options.len()]
-    }
-
-    fn prev_refresh_minutes(&self) -> u32 {
-        let current = self.refresh_minutes();
-        let options = crate::store::REFRESH_MINUTE_OPTIONS;
-        let index = options
-            .iter()
-            .position(|value| *value == current)
-            .unwrap_or(0);
-        options[(index + options.len() - 1) % options.len()]
     }
 
     pub fn subscription_refresh_hours(&self) -> u32 {
@@ -1506,6 +1515,9 @@ impl App {
         }
         if self.health_check_editing {
             return self.handle_health_check_edit(key);
+        }
+        if self.probe_editing {
+            return self.handle_probe_edit(key);
         }
         if self.rule_test_editing {
             return self.handle_rule_test_edit(key);
@@ -1720,6 +1732,66 @@ impl App {
                     && self.health_check_input.chars().count() < 2048 =>
             {
                 self.health_check_input.push(character);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn handle_probe_edit(&mut self, key: KeyEvent) -> Vec<AppCommand> {
+        match key.code {
+            KeyCode::Esc => {
+                self.probe_editing = false;
+                self.probe_input.clear();
+            }
+            KeyCode::Enter => {
+                let raw = self.probe_input.trim().to_string();
+                let (mut samples, mut concurrency, mut timeout_ms) = self.saved_probe_settings();
+                let parsed: Result<(), String> = match self.probe_field {
+                    2 => raw
+                        .parse::<u8>()
+                        .map_err(|_| "采样次数仅支持 1–10".to_string())
+                        .map(|value| samples = value),
+                    3 => raw
+                        .parse::<u8>()
+                        .map_err(|_| "并发数仅支持 1–32".to_string())
+                        .map(|value| concurrency = value),
+                    4 => raw
+                        .parse::<u32>()
+                        .map_err(|_| "单次超时仅支持 1000–15000 毫秒".to_string())
+                        .map(|value| timeout_ms = value),
+                    _ => Ok(()),
+                };
+                match parsed {
+                    Ok(()) => {
+                        match crate::store::validate_probe_settings(samples, concurrency, timeout_ms)
+                        {
+                            Ok(()) => {
+                                self.probe_editing = false;
+                                self.probe_input.clear();
+                                return vec![AppCommand::SetProbe {
+                                    samples,
+                                    concurrency,
+                                    timeout_ms,
+                                }];
+                            }
+                            Err(error) => self.push_toast(ToastLevel::Error, error.message),
+                        }
+                    }
+                    Err(message) => self.push_toast(ToastLevel::Error, message),
+                }
+            }
+            KeyCode::Backspace => {
+                self.probe_input.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.probe_input.clear();
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.probe_input.chars().count() < 8 =>
+            {
+                self.probe_input.push(character);
             }
             _ => {}
         }
@@ -2036,13 +2108,13 @@ impl App {
                 return self.start_rule_test();
             }
             KeyCode::Left => match self.subscription_focus {
+                SubscriptionField::Probe => {
+                    self.probe_field = (self.probe_field + 4) % 5;
+                }
                 SubscriptionField::Mode => {
                     if let Some(mode) = self.previous_mode() {
                         return vec![AppCommand::SetMode(mode)];
                     }
-                }
-                SubscriptionField::DelayTest => {
-                    return vec![AppCommand::SetRefreshMinutes(self.prev_refresh_minutes())];
                 }
                 SubscriptionField::SubscriptionRefresh => {
                     return vec![AppCommand::SetSubscriptionRefreshHours(
@@ -2052,13 +2124,13 @@ impl App {
                 _ => {}
             },
             KeyCode::Right => match self.subscription_focus {
+                SubscriptionField::Probe => {
+                    self.probe_field = (self.probe_field + 1) % 5;
+                }
                 SubscriptionField::Mode => {
                     if let Some(mode) = self.next_mode() {
                         return vec![AppCommand::SetMode(mode)];
                     }
-                }
-                SubscriptionField::DelayTest => {
-                    return vec![AppCommand::SetRefreshMinutes(self.next_refresh_minutes())];
                 }
                 SubscriptionField::SubscriptionRefresh => {
                     return vec![AppCommand::SetSubscriptionRefreshHours(
@@ -2081,18 +2153,29 @@ impl App {
                     );
                 }
                 SubscriptionField::Mode => return vec![AppCommand::SetMode(self.other_mode())],
-                SubscriptionField::DelayTest => {
-                    return vec![AppCommand::SetRefreshMinutes(self.next_refresh_minutes())];
-                }
                 SubscriptionField::SubscriptionRefresh => {
                     return vec![AppCommand::SetSubscriptionRefreshHours(
                         self.next_subscription_refresh_hours(),
                     )];
                 }
-                SubscriptionField::HealthCheck => {
-                    self.health_check_editing = true;
-                    self.health_check_input = self.saved_health_check_url();
-                }
+                SubscriptionField::Probe => match self.probe_field {
+                    0 => return vec![AppCommand::SetRefreshMinutes(self.next_refresh_minutes())],
+                    1 => {
+                        self.health_check_editing = true;
+                        self.health_check_input = self.saved_health_check_url();
+                    }
+                    2 | 3 | 4 => {
+                        let (samples, concurrency, timeout_ms) = self.saved_probe_settings();
+                        let current = match self.probe_field {
+                            2 => samples.to_string(),
+                            3 => concurrency.to_string(),
+                            _ => timeout_ms.to_string(),
+                        };
+                        self.probe_input = current;
+                        self.probe_editing = true;
+                    }
+                    _ => {}
+                },
                 SubscriptionField::Rules => {
                     if self.rule_test_pending {
                         self.push_toast(
@@ -2134,7 +2217,8 @@ impl App {
                     self.push_toast(ToastLevel::Error, "请先选择一条订阅".to_string());
                 }
             }
-            KeyCode::Char('e') if self.subscription_focus == SubscriptionField::HealthCheck => {
+            KeyCode::Char('e') if self.subscription_focus == SubscriptionField::Probe => {
+                self.probe_field = 1;
                 self.health_check_editing = true;
                 self.health_check_input = self.saved_health_check_url();
             }
@@ -2985,6 +3069,24 @@ impl App {
             AppCommand::TestNode(name) => {
                 self.push_toast(ToastLevel::Info, format!("正在测速：{name}"));
                 return Ok(CommandOutcome::Background(background_test_node(core, name)));
+            }
+            AppCommand::SetProbe {
+                samples,
+                concurrency,
+                timeout_ms,
+            } => {
+                let result = {
+                    let mut store = lock_store(&self.store);
+                    store
+                        .set_probe_settings(samples, concurrency, timeout_ms)
+                        .map_err(|error| error.message)
+                };
+                match result {
+                    Ok(()) => {
+                        self.push_toast(ToastLevel::Success, "延迟探测配置已保存".to_string())
+                    }
+                    Err(message) => self.push_toast(ToastLevel::Error, message),
+                }
             }
             AppCommand::TestAll => {
                 self.push_toast(ToastLevel::Info, "正在后台并发测速…".to_string());

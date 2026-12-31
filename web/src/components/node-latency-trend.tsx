@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ChartLine } from 'lucide-react'
 import {
   CartesianGrid,
@@ -12,6 +12,7 @@ import {
 } from 'recharts'
 
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { api } from '@/lib/api'
 import { errorMessage } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -32,9 +33,13 @@ const RANGE_SECONDS: Record<RangeKey, number> = {
 type ChartPoint = {
   at: number
   delay: number | null
+  jitter: number | null
+  loss: number | null
   failure: number | null
   alive: boolean
   rawDelay: number | null
+  lossRate: number | null
+  rawJitter: number | null
 }
 
 type NodeLatencyTrendProps = {
@@ -70,7 +75,8 @@ function historySignature(history: DelayHistorySnapshot) {
     history.p95 ?? '',
     history.successRate ?? '',
     ...history.points.map(
-      (point) => `${point.at}:${point.delay ?? 'none'}:${point.alive ? '1' : '0'}`,
+      (point) =>
+        `${point.at}:${point.delay ?? 'none'}:${point.alive ? '1' : '0'}:${point.lossRate ?? ''}:${point.jitter ?? ''}`,
     ),
   ].join('|')
 }
@@ -85,22 +91,53 @@ function TrendTooltip({
   if (!active || !payload?.length) return null
   const point = payload[0]?.payload
   if (!point) return null
+  const delayText = point.alive
+    ? point.rawDelay !== null
+      ? `${point.rawDelay} ms`
+      : '—'
+    : '超时'
+  const rows: Array<{ label: string; value: string; dot: string; valueClass?: string }> = [
+    {
+      label: '延迟',
+      value: delayText,
+      dot: 'bg-[#10b981]',
+      valueClass: point.alive ? undefined : 'text-red-400',
+    },
+    {
+      label: '抖动',
+      value: point.rawJitter === null ? '—' : `${point.rawJitter} ms`,
+      dot: 'bg-[#f59e0b]',
+    },
+    {
+      label: '丢包',
+      value: point.lossRate === null ? '—' : `${point.lossRate.toFixed(1)}%`,
+      dot: 'bg-[#ef4444]',
+    },
+  ]
   return (
-    <div className="grid min-w-32 max-w-xs items-start gap-1.5 rounded-xl bg-foreground px-3 py-1.5 text-xs text-background">
-      <div className="flex items-center gap-2 leading-none">
-        <span
-          className={cn(
-            'h-2.5 w-2.5 shrink-0 border',
-            point.alive
-              ? 'rounded-full border-emerald-500 bg-emerald-500'
-              : 'rounded-[2px] border-destructive bg-destructive',
-          )}
-        />
-        <span className="font-mono font-medium text-background tabular-nums">
-          {point.alive ? (point.rawDelay !== null ? `${point.rawDelay} ms` : '—') : '超时'}
-        </span>
+    <div className="grid min-w-[150px] max-w-xs gap-1 rounded-xl bg-foreground px-3 py-2 text-xs text-background">
+      {rows.map((row) => (
+        <div
+          key={row.label}
+          className="flex items-center justify-between gap-4 leading-none"
+        >
+          <span className="flex items-center gap-2 text-background/75">
+            <span className={cn('h-2 w-2 shrink-0 rounded-full', row.dot)} />
+            {row.label}
+          </span>
+          <span
+            className={cn(
+              'font-mono font-medium tabular-nums',
+              row.valueClass ?? 'text-background',
+            )}
+          >
+            {row.value}
+          </span>
+        </div>
+      ))}
+      <div className="mt-1 border-t border-background/15 pt-1.5 font-mono text-[11px] text-background/60 tabular-nums">
+        {formatFullTime(point.at)}
       </div>
-      <div className="font-mono text-background/70 tabular-nums">{formatFullTime(point.at)}</div>
     </div>
   )
 }
@@ -112,6 +149,24 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
   const [range, setRange] = useState<RangeKey>('10min')
   const [snapshot, setSnapshot] = useState<DelayHistorySnapshot | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const rangeTouchedRef = useRef(false)
+
+  useEffect(() => {
+    let cancelled = false
+    void api
+      .getUiState()
+      .then((state) => {
+        if (cancelled || rangeTouchedRef.current) return
+        const saved = state.nodeTrendRange
+        if (saved && (RANGES as string[]).includes(saved)) {
+          setRange(saved as RangeKey)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     if (!nodeName) {
@@ -169,14 +224,27 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
       ? `${activeSnapshot.successRate.toFixed(1)}%`
       : '—'
 
+  const lossText =
+    activeSnapshot?.currentLossRate !== null && activeSnapshot?.currentLossRate !== undefined
+      ? `${activeSnapshot.currentLossRate.toFixed(1)}%`
+      : '—'
+  const jitterText =
+    activeSnapshot?.currentJitter !== null && activeSnapshot?.currentJitter !== undefined
+      ? `${activeSnapshot.currentJitter} ms`
+      : '—'
+
   const chartData = useMemo<ChartPoint[]>(
     () =>
       points.map((point) => ({
         at: point.at,
         delay: point.alive ? point.delay : null,
+        jitter: point.jitter ?? null,
+        loss: point.lossRate ?? null,
         failure: point.alive ? null : 0,
         alive: point.alive,
         rawDelay: point.delay,
+        lossRate: point.lossRate ?? null,
+        rawJitter: point.jitter ?? null,
       })),
     [points],
   )
@@ -202,66 +270,83 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
       point.alive && point.delay !== null ? Math.max(current, point.delay) : current,
     10,
   )
-  const yMax = Math.max(10, Math.ceil(maxDelay * 1.2))
+  const maxJitter = points.reduce((current, point) => {
+    const value = point.jitter ?? null
+    return value !== null ? Math.max(current, value) : current
+  }, 0)
+  const yMax = Math.max(10, Math.ceil(Math.max(maxDelay, maxJitter) * 1.2))
+  const formatYAxis = (value: number) => `${Math.round(value)}ms`
 
   return (
     <Card className="h-[332px] shrink-0">
       <CardHeader className="shrink-0">
         <CardTitle className="flex items-center gap-2 text-base">
-          <ChartLine className="h-4 w-4 text-muted-foreground" /> 延迟趋势
+          <ChartLine className="h-4 w-4 text-muted-foreground" /> 质量趋势
         </CardTitle>
       </CardHeader>
-      <CardContent className="flex min-h-0 flex-1 flex-col gap-4">
-        <div className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-2 md:grid-cols-3">
+      <CardContent className="min-h-0 flex-1 overflow-x-auto pb-1">
+        <div className="flex h-full min-w-[1200px] flex-col gap-4">
+        <div className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-2 md:grid-cols-4">
           <div className="flex min-w-0 items-center justify-between gap-3">
             <span className="shrink-0 text-sm text-muted-foreground">节点名称：</span>
-            <span className="truncate text-sm font-semibold" title={nodeName ?? undefined}>
+            <span className="truncate text-sm" title={nodeName ?? undefined}>
               {nodeName ?? '—'}
             </span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2">
             <span className="shrink-0 text-sm text-muted-foreground">当前延迟：</span>
-            <span className="truncate font-mono text-sm font-semibold">{currentText}</span>
+            <span className="truncate font-mono text-sm">{currentText}</span>
           </div>
-          <div className="flex min-w-0 items-center justify-between gap-3">
-            <span className="shrink-0 text-sm text-muted-foreground">时间范围：</span>
-            <div
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-0.5"
-              role="tablist"
-              aria-label="时间范围"
-            >
-              {RANGES.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  role="tab"
-                  aria-selected={range === item}
-                  onClick={() => setRange(item)}
-                  className={cn(
-                    'rounded-md px-2 py-0.5 text-sm font-medium transition-colors',
-                    range === item
-                      ? 'bg-background text-foreground shadow-sm'
-                      : 'text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  {item}
-                </button>
-              ))}
-            </div>
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <span className="shrink-0 text-sm text-muted-foreground">当前丢包：</span>
+            <span className="truncate font-mono text-sm">{lossText}</span>
+          </div>
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <span className="shrink-0 text-sm text-muted-foreground">当前抖动：</span>
+            <span className="truncate font-mono text-sm">{jitterText}</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2">
             <span className="shrink-0 text-sm text-muted-foreground">平均延迟：</span>
-            <span className="truncate font-mono text-sm font-semibold">{averageText}</span>
+            <span className="truncate font-mono text-sm">{averageText}</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2">
             <span className="shrink-0 text-sm text-muted-foreground">P95：</span>
-            <span className="truncate font-mono text-sm font-semibold">{p95Text}</span>
+            <span className="truncate font-mono text-sm">{p95Text}</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2">
             <span className="shrink-0 text-sm text-muted-foreground">成功率：</span>
-            <span className="truncate font-mono text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+            <span className="truncate font-mono text-sm text-emerald-600 dark:text-emerald-400">
               {successText}
             </span>
+          </div>
+          <div className="flex min-w-0 items-center justify-between gap-3">
+            <span className="shrink-0 text-sm text-muted-foreground">时间范围：</span>
+            <Tabs
+              value={range}
+              onValueChange={(value) => {
+                if (typeof value !== 'string') return
+                const next = value as RangeKey
+                if (!(RANGES as string[]).includes(next)) return
+                rangeTouchedRef.current = true
+                setRange(next)
+                void api.setNodeTrendRange(next).catch(() => {})
+              }}
+            >
+              <TabsList
+                aria-label="时间范围"
+                className="h-6 rounded-lg border border-border/60 p-0.5"
+              >
+                {RANGES.map((item) => (
+                  <TabsTrigger
+                    key={item}
+                    value={item}
+                    className="h-[18px] gap-1 rounded-md px-2 py-0 text-xs leading-none"
+                  >
+                    {item}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
           </div>
         </div>
 
@@ -270,10 +355,16 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
           <span className="text-sm font-medium">趋势图</span>
           <div className="flex items-center gap-3 text-sm text-muted-foreground">
             <span className="flex items-center gap-1">
-              <span className="h-0.5 w-4 rounded-full bg-emerald-500 dark:bg-emerald-400" /> 延迟
+              <span className="h-0.5 w-4 rounded-full bg-[#10b981]" /> 延迟
             </span>
             <span className="flex items-center gap-1">
-              <span className="text-destructive">×</span> 失败
+              <span className="h-0.5 w-4 rounded-full bg-[#ef4444]" /> 丢包
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="h-0.5 w-4 rounded-full bg-[#f59e0b]" /> 抖动
+            </span>
+            <span className="flex items-center gap-1">
+              <span className="text-[#ef4444]">×</span> 失败
             </span>
           </div>
         </div>
@@ -317,10 +408,23 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
                   minTickGap={28}
                 />
                 <YAxis
+                  yAxisId="ms"
                   width={56}
                   domain={[0, yMax]}
                   allowDecimals={false}
-                  tickFormatter={(value) => `${Math.round(Number(value))}ms`}
+                  tickFormatter={(value) => formatYAxis(Number(value))}
+                  tick={{ fontSize: 14, fill: 'var(--color-muted-foreground)' }}
+                  tickMargin={4}
+                  tickLine={false}
+                  axisLine={false}
+                />
+                <YAxis
+                  yAxisId="percent"
+                  orientation="right"
+                  width={44}
+                  domain={[0, 100]}
+                  allowDecimals={false}
+                  tickFormatter={(value) => `${Math.round(Number(value))}%`}
                   tick={{ fontSize: 14, fill: 'var(--color-muted-foreground)' }}
                   tickMargin={4}
                   tickLine={false}
@@ -328,6 +432,7 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
                 />
                 <Tooltip content={<TrendTooltip />} cursor={{ stroke: 'var(--color-border)' }} />
                 <Line
+                  yAxisId="ms"
                   type="linear"
                   dataKey="delay"
                   stroke="#10b981"
@@ -337,15 +442,39 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
                   connectNulls={false}
                   isAnimationActive={false}
                 />
+                <Line
+                  yAxisId="percent"
+                  type="linear"
+                  dataKey="loss"
+                  stroke="#ef4444"
+                  strokeWidth={2}
+                  dot={{ r: 2.5, strokeWidth: 1.5, fill: 'var(--color-card)', stroke: '#ef4444' }}
+                  activeDot={{ r: 4, fill: '#ef4444', stroke: '#ef4444' }}
+                  connectNulls={false}
+                  isAnimationActive={false}
+                />
+                <Line
+                  yAxisId="ms"
+                  type="linear"
+                  dataKey="jitter"
+                  stroke="#f59e0b"
+                  strokeWidth={2}
+                  dot={{ r: 2.5, strokeWidth: 1.5, fill: 'var(--color-card)', stroke: '#f59e0b' }}
+                  activeDot={{ r: 4, fill: '#f59e0b', stroke: '#f59e0b' }}
+                  connectNulls={false}
+                  isAnimationActive={false}
+                />
                 <Scatter
+                  yAxisId="ms"
                   dataKey="failure"
                   shape="cross"
-                  fill="var(--destructive)"
+                  fill="#ef4444"
                   isAnimationActive={false}
                 />
               </ComposedChart>
             </ResponsiveContainer>
           )}
+        </div>
         </div>
         </div>
       </CardContent>

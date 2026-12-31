@@ -285,9 +285,9 @@ fn renders_two_column_layout_with_all_panels() {
                 "订阅地址",
                 "代理模式",
                 "分流规则",
-                "延迟检测",
+                "节点探测",
                 "探测地址",
-                "定时刷新",
+                "订阅更新",
                 "5分钟",
                 "15分钟",
                 "30分钟",
@@ -439,6 +439,8 @@ fn node(name: &str, delay: Option<u32>) -> PublicNode {
         backup: false,
         delay,
         alive: delay.map(|_| true),
+        loss_rate: None,
+        jitter: None,
     }
 }
 
@@ -1759,7 +1761,7 @@ fn cursor_fallback_mode_draws_line_glyph() {
     );
 
     app.subscription_editing = false;
-    app.subscription_focus = SubscriptionField::HealthCheck;
+    app.subscription_focus = SubscriptionField::Probe;
     app.health_check_editing = true;
     app.health_check_input = "https://example.com/health".to_string();
     let terminal = render_sized(&mut app, 100, 32);
@@ -1923,7 +1925,7 @@ fn own_settings_save_does_not_trigger_store_reload() {
     app.execute(AppCommand::SetRefreshMinutes(60))
         .expect("保存延迟检测周期");
     app.execute(AppCommand::SetSubscriptionRefreshHours(12))
-        .expect("保存定时刷新周期");
+        .expect("保存订阅更新周期");
     assert!(
         !app.poll_store_changes(),
         "TUI 自身保存设置后不应再次触发自动重载"
@@ -2187,8 +2189,8 @@ fn subscription_refresh_block_lists_options_without_description() {
     let terminal = render_sized(&mut app, 100, 32);
     let compact_text = compact(&buffer_text(&terminal));
     for expected in [
-        "延迟检测",
-        "定时刷新",
+        "节点探测",
+        "订阅更新",
         "○5分钟",
         "●15分钟",
         "○30分钟",
@@ -2198,21 +2200,21 @@ fn subscription_refresh_block_lists_options_without_description() {
         "○12小时",
         "○24小时",
         "○每天03:00",
-        "下次检测时间：",
+        "下次探测时间：",
         "下次刷新时间：",
     ] {
         assert!(
             compact_text.contains(expected),
-            "延迟检测与定时刷新应独立展示选项（默认 15 分钟 / 关闭）：缺少 {expected}\n{compact_text}"
+            "节点探测与订阅更新应独立展示选项（默认 15 分钟 / 关闭）：缺少 {expected}\n{compact_text}"
         );
     }
     assert!(
         !compact_text.contains("可用节点延迟的周期测速间隔"),
-        "延迟检测块不应再显示底部说明\n{compact_text}"
+        "节点探测块不应再显示底部说明\n{compact_text}"
     );
     let (first_x, first_y) = locate(&terminal, "○5分钟").expect("未找到 5 分钟选项");
     let (_, third_y) = locate(&terminal, "○1小时").expect("未找到 1 小时选项");
-    assert_eq!(first_y, third_y, "四个刷新周期选项应在同一行");
+    assert_eq!(first_y, third_y, "四个探测周期选项应在同一行");
     let buffer = terminal.backend().buffer();
     assert_eq!(
         buffer[(first_x, first_y)].bg,
@@ -2227,17 +2229,17 @@ fn subscription_refresh_block_lists_options_without_description() {
         "选中选项应为强调色底"
     );
     let (delay_next_x, delay_next_y) =
-        locate(&terminal, "下次检测时间：").expect("未找到下次检测时间");
-    let (_, delay_last_y) = locate(&terminal, "上次完成：").expect("未找到上次完成");
+        locate(&terminal, "下次探测时间：").expect("未找到下次探测时间");
+    let (_, delay_last_y) = locate(&terminal, "上次探测完成：").expect("未找到上次探测完成");
     let (refresh_next_x, _) =
         locate(&terminal, "下次刷新时间：").expect("未找到下次刷新时间");
     assert_eq!(
         delay_next_y, delay_last_y,
-        "延迟检测的下次检测时间与上次完成应在同一行"
+        "节点探测的下次探测时间与上次探测完成应在同一行"
     );
     assert_eq!(
         delay_next_x, refresh_next_x,
-        "延迟检测时间行左侧应与定时刷新时间行对齐"
+        "节点探测时间行左侧应与订阅更新时间行对齐"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2385,7 +2387,8 @@ fn subscription_health_check_edit_matches_subscription_url_flow() {
     );
     let mut app = App::new(core, store);
     app.view = View::Subscription;
-    app.subscription_focus = SubscriptionField::HealthCheck;
+    app.subscription_focus = SubscriptionField::Probe;
+    app.probe_field = 1;
     app.sync_texts();
 
     let terminal = render_sized(&mut app, 100, 32);
@@ -2627,7 +2630,7 @@ fn arrow_keys_cycle_refresh_minutes_directionally() {
     );
     let mut app = App::new(core, store);
     app.view = View::Subscription;
-    app.subscription_focus = SubscriptionField::DelayTest;
+    app.subscription_focus = SubscriptionField::Probe;
 
     let right = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
     assert_eq!(

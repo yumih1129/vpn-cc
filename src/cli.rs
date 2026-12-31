@@ -38,34 +38,38 @@ use crate::ui;
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
-    #[arg(long, global = true, help = "指定 Mihomo 核心可执行文件路径")]
+    #[arg(long, global = true, help = "指定 Mihomo 可执行文件路径")]
     pub core_path: Option<PathBuf>,
-    #[arg(long, global = true, help = "自定义数据目录")]
+    #[arg(long, global = true, help = "指定数据目录")]
     pub data_dir: Option<PathBuf>,
-    #[arg(long, global = true, help = "覆盖监听端口（写入设置文件）")]
+    #[arg(long, global = true, help = "设置监听端口（写入配置）")]
     pub port: Option<u16>,
-    #[arg(long, global = true, help = "以 JSON 格式输出结果")]
+    #[arg(long, global = true, help = "以 JSON 格式输出")]
     pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// 启动 Web 控制台（默认后台服务，并打开系统默认浏览器）
+    /// 启动 Web 控制台
+    ///
+    /// 全局 --port 写入核心监听端口；--web-port 仅覆盖 Web 控制台端口。
     Web {
         #[command(subcommand)]
         cmd: Option<WebCommand>,
-        /// Web 控制台监听端口
+        /// Web 控制台端口
         #[arg(long)]
         web_port: Option<u16>,
-        /// 启动后不自动打开浏览器
+        /// 不自动打开浏览器
         #[arg(long)]
         no_open: bool,
     },
     /// 启动 TUI 界面
     Tui,
-    /// 启动核心并常驻，Ctrl+C 停止并还原系统代理
+    /// 启动核心并常驻（Ctrl+C 停止）
+    ///
+    /// 与 `vpn-cc web` 区别：start 启动代理核心常驻；web 启动 Web 控制台。
     Start {
-        /// 后台运行：分离出守护进程后立即返回，关闭终端不退出
+        /// 后台运行（关闭终端不退出）
         #[arg(long, short = 'd')]
         daemon: bool,
     },
@@ -84,7 +88,7 @@ pub enum Command {
     },
     /// 停止核心并还原系统代理
     Stop,
-    /// 查看运行状态总览
+    /// 查看运行状态
     Status,
     /// 查看活动连接
     #[command(visible_alias = "conn")]
@@ -115,12 +119,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: NodeCommand,
     },
-    /// 分流规则
+    /// 分流规则管理
     Rules {
         #[command(subcommand)]
         cmd: RulesCommand,
     },
-    /// 核心管理（mihomo / xray / sing-box）
+    /// 核心管理
     Core {
         #[command(subcommand)]
         cmd: CoreCommand,
@@ -130,13 +134,13 @@ pub enum Command {
         #[command(subcommand)]
         cmd: StorageCommand,
     },
-    /// 命令行入口（把 vpn-cc 注册到系统 PATH）
+    /// 命令行入口管理
     #[command(name = "cli")]
     Cli {
         #[command(subcommand)]
         cmd: CliCommand,
     },
-    /// Geo 数据（GeoSite.dat / Country.mmdb / geoip.dat）管理
+    /// Geo 数据管理
     Geo {
         #[command(subcommand)]
         cmd: GeoCommand,
@@ -145,131 +149,137 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum WebCommand {
-    /// 查看 Web 后台服务状态
+    /// 查看 Web 服务状态
     Status,
-    /// 停止 Web 后台服务
+    /// 停止 Web 服务
     Stop,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum LogsCommand {
-    /// 清理当前运行日志内容
+    /// 清空运行日志
     Clear,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommand {
-    /// 查看配置摘要（核心、端口、模式、延迟检测与定时刷新、CDN 模式与镜像）
+    /// 查看配置摘要
     Show,
-    /// 查看或设置代理模式：global / rule
+    /// 查看或设置代理模式（global / rule）
     Mode {
         /// 代理模式；省略时为查看
+        #[arg(long)]
         value: Option<String>,
     },
-    /// 查看或设置流量接管：system-proxy / tun
+    /// 查看或设置流量接管（system-proxy / tun）
     Capture {
-        /// 流量接管（system-proxy / tun）；省略时为查看
+        /// 流量接管；省略时为查看
+        #[arg(long)]
         value: Option<String>,
     },
-    /// 查看或设置监听端口：1–65535
+    /// 查看或设置监听端口（1–65535）
     Port {
         /// 监听端口；省略时为查看
+        #[arg(long)]
         value: Option<u16>,
     },
-    /// 查看或设置延迟检测周期：5 / 15 / 30 / 60（分钟）
-    #[command(
-        name = "delay-test-minutes",
-        visible_aliases = ["refresh-minutes", "refresh"]
-    )]
-    DelayTestMinutes {
-        /// 分钟数；省略时为查看
-        value: Option<u32>,
-    },
-    /// 查看或设置定时刷新周期：off / 0 / 6 / 12 / 24（小时） / daily（每天 03:00）
-    #[command(
-        name = "subscription-refresh-hours",
-        visible_alias = "subscription-refresh"
-    )]
-    SubscriptionRefreshHours {
+    /// 查看或设置订阅更新周期（off / 0 / 6 / 12 / 24 / daily）
+    ///
+    /// 周期支持 off / 0 / 6 / 12 / 24 / daily，另兼容 关闭、每天 03:00 等写法。
+    #[command(name = "subscription-update")]
+    SubscriptionUpdate {
         /// 周期（off / 0 / 6 / 12 / 24 / daily）；省略时为查看
-        value: Option<String>,
+        #[arg(long)]
+        cycle: Option<String>,
     },
-    /// 查看或设置 Xray 连接保留时间：1–60（分钟）
+    /// 查看或设置 Xray 连接保留时间（1–60 分钟）
     XrayConnMinutes {
         /// 分钟数；省略时为查看
+        #[arg(long)]
         value: Option<u32>,
     },
-    /// 查看或设置节点探测地址（仅支持 http / https）
-    HealthCheckUrl {
-        /// 探测地址；省略时为查看
-        value: Option<String>,
+    /// 查看或设置节点探测（探测周期、探测地址、采样参数）
+    Probe {
+        /// 探测周期（5 / 15 / 30 / 60 分钟）
+        #[arg(long)]
+        cycle: Option<u32>,
+        /// 探测地址（http / https）
+        #[arg(long)]
+        url: Option<String>,
+        /// 采样次数（1–10，默认 5）
+        #[arg(long)]
+        samples: Option<u8>,
+        /// 并发数（1–32，默认 8）
+        #[arg(long)]
+        concurrency: Option<u8>,
+        /// 单次超时（毫秒，1000–15000，默认 5000）
+        #[arg(long)]
+        timeout: Option<u32>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum MirrorCommand {
-    /// 列出 CDN 镜像与当前 CDN 模式
+    /// 查看 CDN 镜像与当前模式
     List,
-    /// 追加一条 CDN 镜像（支持 https://host/{url} 模板）
+    /// 添加 CDN 镜像（支持 https://host/{url}）
     Add {
-        /// 镜像地址；支持 https://host/{url} 或 https://host/
+        /// 镜像地址
         url: String,
     },
-    /// 删除一条 CDN 镜像（序号从 1 开始，或地址 / 主机名）
+    /// 删除 CDN 镜像（序号、地址或主机名）
     Remove {
-        /// 镜像序号（从 1 开始）或镜像地址 / 主机名
+        /// 镜像序号、地址或主机名
         target: String,
     },
-    /// 查看或设置 CDN 模式：mixed / direct / mirror
+    /// 查看或设置 CDN 模式（mixed / direct / mirror）
     Mode {
         /// CDN 模式；省略时为查看
+        #[arg(long)]
         value: Option<String>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum SubscriptionCommand {
-    /// 列出订阅列表（* 为当前订阅）
+    /// 查看订阅列表（* 为当前订阅）
     List,
-    /// 添加订阅到列表（列表为空时自动设为当前并拉取）
+    /// 添加订阅（列表为空时自动设为当前并拉取）
     Add {
         /// 订阅地址
         url: String,
     },
     /// 切换当前订阅并拉取
     Use {
-        /// 订阅序号（从 1 开始）、地址或主机名
+        /// 订阅序号、地址或主机名
         target: String,
     },
-    /// 删除订阅（删除当前订阅时自动切换到剩余第一条）
+    /// 删除订阅（当前订阅删除后自动切换首条）
     Remove {
-        /// 订阅序号（从 1 开始）、地址或主机名
+        /// 订阅序号、地址或主机名
         target: String,
     },
-    /// 修改订阅地址（修改当前订阅后重新拉取）
+    /// 修改订阅地址（当前订阅修改后重新拉取）
     Edit {
-        /// 订阅序号（从 1 开始）、地址或主机名
+        /// 订阅序号、地址或主机名
         target: String,
         /// 新订阅地址
         url: String,
     },
     /// 刷新订阅（省略目标时为当前订阅）
+    ///
+    /// 完整拉取订阅并应用节点配置；仅更新流量与到期信息请使用 `info --refresh`。
     Refresh {
-        /// 订阅序号（从 1 开始）、ID、地址或主机名
+        /// 订阅序号、ID、地址或主机名；省略时为当前订阅
         target: Option<String>,
     },
-    /// 查看订阅详情与流量信息；--refresh 时先更新流量与到期信息
+    /// 查看订阅详情与流量信息
     Info {
-        /// 订阅序号（从 1 开始）、ID、地址或主机名；省略时为当前订阅
+        /// 订阅序号、ID、地址或主机名；省略时为当前订阅
         target: Option<String>,
-        /// 仅拉取订阅响应头更新流量与到期信息（不修改节点、不重启核心）
+        /// 仅更新流量与到期信息（不修改节点、不重启核心）
         #[arg(long)]
         refresh: bool,
-    },
-    /// 导入订阅地址（添加到列表并立即切换，兼容旧用法）
-    Import {
-        /// 订阅地址
-        url: String,
     },
     /// 查看当前订阅摘要
     Show,
@@ -277,16 +287,16 @@ pub enum SubscriptionCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum NodeCommand {
-    /// 列出节点
+    /// 查看节点列表
     List,
     /// 切换出口节点
     Use {
         /// 节点名称
         name: String,
     },
-    /// 节点测速：默认单个节点，`--all` 为全部节点（4 并发）
+    /// 节点测速（默认单节点，--all 为全部节点）
     Test {
-        /// 节点名称；与 --all 不可同时使用
+        /// 节点名称（与 --all 互斥）
         name: Option<String>,
         /// 测速全部节点
         #[arg(long)]
@@ -296,38 +306,38 @@ pub enum NodeCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum RulesCommand {
-    /// 查看当前分流规则
+    /// 查看分流规则
     Show,
-    /// 写入分流规则（文件路径；省略或 `-` 读标准输入）
+    /// 设置分流规则（文件路径；省略或 - 读取标准输入）
     Set {
-        /// 规则文件；省略或 `-` 为标准输入
+        /// 规则文件；省略或 - 为标准输入
         file: Option<String>,
     },
-    /// 重置为默认分流规则
+    /// 重置为默认规则
     Reset,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum CoreCommand {
-    /// 下载并安装核心（缺省安装全部，已存在则跳过，--force 强制重装）
+    /// 安装核心（缺省全部，已存在跳过，--force 重装）
     Install {
-        /// 核心类型：mihomo / xray / sing-box / all（缺省 all）
+        /// 核心类型（mihomo / xray / sing-box / all，默认 all）
         #[arg(value_name = "KIND")]
         kinds: Vec<String>,
-        /// 重新下载已就绪的核心
+        /// 强制重新下载
         #[arg(long)]
         force: bool,
     },
-    /// 显示解析到的核心可执行文件路径
+    /// 显示核心可执行文件路径
     Path,
-    /// 显示核心版本（未运行时直接探测可执行文件）
+    /// 显示核心版本
     Version,
-    /// 切换当前核心类型（mihomo / xray / sing-box，支持核心运行中切换）
+    /// 切换当前核心类型
     Use {
         /// 核心类型
         kind: String,
     },
-    /// 查看或设置核心目录（相对可执行文件目录或绝对路径）
+    /// 查看或设置核心目录（相对或绝对路径）
     Dir {
         /// 目录；省略时为查看
         value: Option<String>,
@@ -336,52 +346,47 @@ pub enum CoreCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum StorageCommand {
-    /// 查看程序目录 / 配置目录 / 核心目录 / 数据目录配置
+    /// 查看存储目录
     Show,
-    /// 修改程序目录（bin）并迁移现有文件（支持相对路径和绝对路径）
-    Set {
-        /// 程序目录；相对路径基于可执行文件目录
-        path: String,
-    },
-    /// 修改目录路径并迁移现有文件
+    /// 修改指定目录并迁移现有文件
     SetField {
-        /// 字段：bin（程序目录） / config（配置目录） / core（核心目录） / data（数据目录）
+        /// 字段（bin / config / core / data）
         field: String,
-        /// 相对可执行文件目录的路径或绝对路径
+        /// 相对可执行文件目录或绝对路径
         path: String,
     },
-    /// 将旧版 vpn-cc-data 目录迁移到当前目录配置
+    /// 迁移旧版数据目录（vpn-cc-data）
     Migrate {
-        /// 只显示迁移计划，不实际移动
+        /// 仅显示迁移计划
         #[arg(long)]
         dry_run: bool,
     },
     /// 初始化或修复目录结构
     Repair,
-    /// 打开可执行文件所在目录
+    /// 打开程序目录
     Open,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum GeoCommand {
-    /// 下载 Geo 数据（缺省全部，已就绪跳过，--force 强制重装）
+    /// 安装 Geo 数据（缺省全部，--force 重装）
     Install {
-        /// 目标文件：geosite / mmdb / geoip / all（缺省 all）
+        /// 目标文件（geosite / mmdb / geoip / all，默认 all）
         #[arg(value_name = "FILE")]
         files: Vec<String>,
-        /// 重新下载已就绪的文件
+        /// 强制重新下载
         #[arg(long)]
         force: bool,
     },
-    /// 查看 Geo 数据就绪状态与路径
+    /// 查看 Geo 数据状态
     Status,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
-    /// 注册命令行入口（Unix 建符号链接，Windows 写入用户 PATH）
+    /// 注册命令行入口（Unix 符号链接，Windows 用户 PATH）
     Install,
-    /// 取消注册（只移除自己写入的符号链接或 PATH 项）
+    /// 移除命令行入口
     Remove,
     /// 查看注册状态
     Show,
@@ -411,32 +416,6 @@ fn storage_command(cmd: &StorageCommand, json: bool) -> AppResult<()> {
                 println!("配置目录：{}", info.config_dir);
                 println!("核心目录：{}", info.core_dir);
                 println!("数据目录：{}", info.data_dir);
-            }
-            Ok(())
-        }
-        StorageCommand::Set { path } => {
-            let outcome = crate::storage::set_storage_dir(path)?;
-            if json {
-                print_json(&json!({
-                    "ok": true,
-                    "field": outcome.field,
-                    "fieldLabel": outcome.field_label,
-                    "config": outcome.config,
-                    "from": outcome.from,
-                    "to": outcome.to,
-                    "moved": outcome.moved,
-                    "restartRequired": outcome.restart_required,
-                }));
-            } else {
-                if outcome.moved {
-                    println!("已迁移{}：{} → {}", outcome.field_label, outcome.from, outcome.to);
-                } else {
-                    println!("{}未变化：{}", outcome.field_label, outcome.to);
-                }
-                println!("{}：{}", outcome.field_label, outcome.config);
-                if outcome.restart_required {
-                    println!("提示：路径已变化，若存在运行中的进程请重启 vpn-cc 后生效");
-                }
             }
             Ok(())
         }
@@ -603,7 +582,6 @@ async fn ensure_geo_after_start(
 
 #[derive(Clone, Copy)]
 enum CliSubscriptionAction {
-    Import,
     Switch,
     Refresh,
     Edit,
@@ -612,7 +590,6 @@ enum CliSubscriptionAction {
 impl CliSubscriptionAction {
     fn code(self) -> &'static str {
         match self {
-            Self::Import => "import",
             Self::Switch => "switch",
             Self::Refresh => "refresh",
             Self::Edit => "edit",
@@ -621,7 +598,6 @@ impl CliSubscriptionAction {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Import => "订阅已导入",
             Self::Switch => "订阅已切换",
             Self::Refresh => "订阅已刷新",
             Self::Edit => "订阅已更新",
@@ -750,8 +726,8 @@ async fn save_cli_subscription(
             "restartFailed": restart_warning.is_some(),
             "warning": warnings.first(),
             "warnings": warnings,
-            "nextRefreshAt": next_refresh_at,
-            "lastCompletedAt": last_completed_at,
+            "nextSubscriptionUpdateAt": next_refresh_at,
+            "lastSubscriptionUpdateCompletedAt": last_completed_at,
             "subscriptions": subscription_entries_json(store),
         }));
     } else {
@@ -760,13 +736,6 @@ async fn save_cli_subscription(
                 "订阅刷新完成：{} 个节点，跳过 {} 个",
                 result.proxies.len(),
                 result.skipped.len()
-            );
-        } else if matches!(action, CliSubscriptionAction::Import) {
-            println!(
-                "订阅已导入：新增 {} 个节点，跳过 {} 个（来源：{}）",
-                result.proxies.len(),
-                result.skipped.len(),
-                result.source_type
             );
         } else {
             println!(
@@ -1719,12 +1688,15 @@ fn config_summary(store: &Arc<Mutex<Store>>) -> Value {
             "captureModeLabel": settings.capture_mode.label(),
             "port": settings.mixed_port,
             "address": format!("127.0.0.1:{}", settings.mixed_port),
-            "refreshMinutes": settings.refresh_minutes,
+            "probeCycleMinutes": settings.refresh_minutes,
             "xrayConnMinutes": settings.xray_conn_minutes,
-            "healthCheckUrl": settings.health_check_url,
+            "probeUrl": settings.health_check_url,
         },
-        "nextDelayTestAt": next_delay_test_at,
-        "delayTestProgress": {
+        "probeSamples": settings.probe_samples,
+        "probeConcurrency": settings.probe_concurrency,
+        "probeTimeoutMs": settings.probe_timeout_ms,
+        "nextProbeAt": next_delay_test_at,
+        "probeProgress": {
             "testing": delay_progress.testing,
             "completed": delay_progress.completed,
             "total": delay_progress.total,
@@ -1732,10 +1704,10 @@ fn config_summary(store: &Arc<Mutex<Store>>) -> Value {
             "failed": delay_progress.failed,
             "finishedAt": delay_progress.finished_at,
         },
-        "subscriptionRefreshHours": settings.subscription_refresh_hours,
-        "subscriptionNextRefreshAt": subscription_next_refresh_at,
-        "subscriptionLastCompletedAt": subscription_last_completed_at,
-        "subscriptionRefreshProgress": {
+        "subscriptionUpdateHours": settings.subscription_refresh_hours,
+        "nextSubscriptionUpdateAt": subscription_next_refresh_at,
+        "lastSubscriptionUpdateCompletedAt": subscription_last_completed_at,
+        "subscriptionUpdateProgress": {
             "refreshing": subscription_progress.refreshing,
             "completed": subscription_progress.completed,
             "total": subscription_progress.total,
@@ -1779,10 +1751,201 @@ fn node_json(node: &crate::config::PublicNode) -> Value {
         "tls": node.tls,
         "delay": node.delay,
         "alive": node.alive,
+        "lossRate": node.loss_rate,
+        "jitter": node.jitter,
         "selected": node.selected,
     })
 }
-fn core_target(core: &MihomoCore) -> (PathBuf, AssetStatus) {
+
+async fn probe_config_command(
+    core: &Arc<MihomoCore>,
+    store: &Arc<Mutex<Store>>,
+    cycle: Option<u32>,
+    url: Option<String>,
+    samples: Option<u8>,
+    concurrency: Option<u8>,
+    timeout: Option<u32>,
+    json: bool,
+) -> AppResult<()> {
+    let changed = cycle.is_some()
+        || url.is_some()
+        || samples.is_some()
+        || concurrency.is_some()
+        || timeout.is_some();
+    if let Some(raw) = url.as_deref() {
+        crate::config::normalize_health_check_url(raw)?;
+    }
+    if let Some(minutes) = cycle {
+        if !crate::store::REFRESH_MINUTE_OPTIONS.contains(&minutes) {
+            return Err(AppError::conflict(
+                "探测周期仅支持 5 / 15 / 30 / 60 分钟",
+            ));
+        }
+    }
+    let mut url_reloaded = false;
+    let mut url_warning: Option<String> = None;
+    let (minutes, health_url, values, next_test_at, progress) = {
+        let mut guard = lock_store(store);
+        let values = {
+            let settings = guard.settings();
+            (
+                samples.unwrap_or(settings.probe_samples),
+                concurrency.unwrap_or(settings.probe_concurrency),
+                timeout.unwrap_or(settings.probe_timeout_ms),
+            )
+        };
+        crate::store::validate_probe_settings(values.0, values.1, values.2)?;
+        if let Some(minutes) = cycle {
+            guard.set_refresh_minutes(minutes)?;
+        }
+        if let Some(raw) = url.as_deref() {
+            guard.set_health_check_url(raw)?;
+        }
+        if samples.is_some() || concurrency.is_some() || timeout.is_some() {
+            guard.set_probe_settings(values.0, values.1, values.2)?;
+        }
+        let settings = guard.settings();
+        (
+            settings.refresh_minutes,
+            settings.health_check_url.clone(),
+            values,
+            guard.delay_next_test_at(),
+            crate::delay_progress::read(&paths::runtime_dir()),
+        )
+    };
+    if url.is_some() {
+        match core.reload_mihomo_health_check_url().await {
+            Ok(reloaded) => url_reloaded = reloaded,
+            Err(error) => {
+                url_warning = Some(format!(
+                    "核心配置重载失败，请重启核心后生效：{}",
+                    error.message
+                ));
+            }
+        }
+    }
+    if json {
+        let mut payload = json!({
+            "probeCycleMinutes": minutes,
+            "probeUrl": health_url,
+            "probeSamples": values.0,
+            "probeConcurrency": values.1,
+            "probeTimeoutMs": values.2,
+            "nextProbeAt": next_test_at,
+            "probeProgress": {
+                "testing": progress.testing,
+                "completed": progress.completed,
+                "total": progress.total,
+                "alive": progress.alive,
+                "failed": progress.failed,
+                "finishedAt": progress.finished_at,
+            },
+        });
+        if changed {
+            payload["ok"] = json!(true);
+        }
+        if url.is_some() {
+            payload["reloaded"] = json!(url_reloaded);
+            payload["warning"] = json!(url_warning);
+        }
+        print_json(&payload);
+        return Ok(());
+    }
+    println!("节点探测：");
+    println!("探测周期：{}", refresh_period_label(minutes));
+    println!("探测地址：{health_url}");
+    println!(
+        "采样次数：{} 并发数：{} 单次超时（毫秒）：{}",
+        values.0, values.1, values.2
+    );
+    println!(
+        "下次探测时间：{}",
+        format_cli_schedule_at(next_test_at.as_deref())
+    );
+    if progress.testing {
+        println!(
+            "正在探测：{}/{}（可用 {}，失败 {}）",
+            progress.completed, progress.total, progress.alive, progress.failed
+        );
+    } else {
+        println!(
+            "上次探测完成：{}",
+            format_cli_schedule_at(progress.finished_at.as_deref())
+        );
+    }
+    if changed {
+        if let Some(warning) = url_warning {
+            println!("节点探测配置已保存；{warning}");
+        } else if url_reloaded {
+            println!("节点探测配置已保存，核心配置已重载");
+        } else {
+            println!("节点探测配置已保存");
+        }
+    }
+    Ok(())
+}
+
+fn subscription_update_command(
+    store: &Arc<Mutex<Store>>,
+    cycle: Option<&str>,
+    json: bool,
+) -> AppResult<()> {
+    if let Some(raw) = cycle {
+        let normalized = raw.trim().to_ascii_lowercase();
+        let hours = match normalized.as_str() {
+            "off" | "0" | "关闭" => 0,
+            "6" => 6,
+            "12" => 12,
+            "24" => 24,
+            "3" | "03:00" | "3:00" | "3点" | "凌晨3点" | "每天3点" | "每天凌晨3点"
+            | "daily" | "每天" | "每天 03:00" => crate::store::SUBSCRIPTION_REFRESH_DAILY_AT,
+            _ => {
+                return Err(AppError::conflict(
+                    "更新周期仅支持 off / 0 / 6 / 12 / 24 / daily（每天 03:00）",
+                ))
+            }
+        };
+        lock_store(store).set_subscription_refresh_hours(hours)?;
+        if json {
+            print_json(&json!({
+                "ok": true,
+                "subscriptionUpdateHours": hours,
+            }));
+        } else {
+            println!(
+                "更新周期已设置为 {}",
+                subscription_refresh_hours_label(hours)
+            );
+        }
+        return Ok(());
+    }
+    let (hours, next_refresh_at, last_completed_at) = {
+        let guard = lock_store(store);
+        (
+            guard.settings().subscription_refresh_hours,
+            guard.subscription_next_refresh_at(),
+            guard.subscription_last_completed_at(),
+        )
+    };
+    if json {
+        print_json(&json!({
+            "subscriptionUpdateHours": hours,
+            "nextSubscriptionUpdateAt": next_refresh_at,
+            "lastSubscriptionUpdateCompletedAt": last_completed_at,
+        }));
+    } else {
+        println!("更新周期：{}", subscription_refresh_hours_label(hours));
+        println!(
+            "下次刷新时间：{}",
+            format_cli_schedule_at(next_refresh_at.as_deref())
+        );
+        println!(
+            "上次更新完成：{}",
+            format_cli_schedule_at(last_completed_at.as_deref())
+        );
+    }
+    Ok(())
+}fn core_target(core: &MihomoCore) -> (PathBuf, AssetStatus) {
     let kind = core.core_kind();
     let path = core.core_file_target(kind);
     let status = asset::core_file(&path);
@@ -2290,16 +2453,27 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     summary["proxy"]["captureMode"].as_str().unwrap_or("—")
                 );
                 let refresh_minutes =
-                    summary["proxy"]["refreshMinutes"].as_u64().unwrap_or(0) as u32;
-                println!("延迟检测周期：{}", refresh_period_label(refresh_minutes));
+                    summary["proxy"]["probeCycleMinutes"].as_u64().unwrap_or(0) as u32;
+                println!("节点探测：");
+                println!("探测周期：{}", refresh_period_label(refresh_minutes));
                 println!(
-                    "下次检测时间：{}",
-                    format_cli_schedule_at(summary["nextDelayTestAt"].as_str())
+                    "探测地址：{}",
+                    summary["proxy"]["probeUrl"].as_str().unwrap_or("—")
                 );
-                let delay_progress = &summary["delayTestProgress"];
+                println!(
+                    "采样次数={} 并发数={} 单次超时（毫秒）={}",
+                    summary["probeSamples"].as_u64().unwrap_or(0),
+                    summary["probeConcurrency"].as_u64().unwrap_or(0),
+                    summary["probeTimeoutMs"].as_u64().unwrap_or(0),
+                );
+                println!(
+                    "下次探测时间：{}",
+                    format_cli_schedule_at(summary["nextProbeAt"].as_str())
+                );
+                let delay_progress = &summary["probeProgress"];
                 if delay_progress["testing"].as_bool().unwrap_or(false) {
                     println!(
-                        "正在检测：{}/{}（可用 {}，失败 {}）",
+                        "正在探测：{}/{}（可用 {}，失败 {}）",
                         delay_progress["completed"].as_u64().unwrap_or(0),
                         delay_progress["total"].as_u64().unwrap_or(0),
                         delay_progress["alive"].as_u64().unwrap_or(0),
@@ -2307,22 +2481,23 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     );
                 } else {
                     println!(
-                        "延迟检测上次完成：{}",
+                        "上次探测完成：{}",
                         format_cli_schedule_at(delay_progress["finishedAt"].as_str())
                     );
                 }
-                let subscription_refresh_hours = summary["subscriptionRefreshHours"]
+                let subscription_refresh_hours = summary["subscriptionUpdateHours"]
                     .as_u64()
                     .unwrap_or(0) as u32;
+                println!("订阅更新：");
                 println!(
-                    "定时刷新：{}",
+                    "更新周期：{}",
                     subscription_refresh_hours_label(subscription_refresh_hours)
                 );
                 println!(
                     "下次刷新时间：{}",
-                    format_cli_schedule_at(summary["subscriptionNextRefreshAt"].as_str())
+                    format_cli_schedule_at(summary["nextSubscriptionUpdateAt"].as_str())
                 );
-                let subscription_progress = &summary["subscriptionRefreshProgress"];
+                let subscription_progress = &summary["subscriptionUpdateProgress"];
                 if subscription_progress["refreshing"].as_bool().unwrap_or(false) {
                     println!(
                         "正在刷新：{}/{}（成功 {}，失败 {}）",
@@ -2333,17 +2508,13 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     );
                 } else {
                     println!(
-                        "定时刷新上次完成：{}",
-                        format_cli_schedule_at(summary["subscriptionLastCompletedAt"].as_str())
+                        "上次更新完成：{}",
+                        format_cli_schedule_at(summary["lastSubscriptionUpdateCompletedAt"].as_str())
                     );
                 }
                 let xray_conn_minutes =
                     summary["proxy"]["xrayConnMinutes"].as_u64().unwrap_or(0) as u32;
                 println!("Xray 连接保留：{xray_conn_minutes} 分钟");
-                println!(
-                    "探测地址：{}",
-                    summary["proxy"]["healthCheckUrl"].as_str().unwrap_or("—")
-                );
                 println!(
                     "CDN 模式：{}（{}）",
                     summary["cdn"]["modeLabel"].as_str().unwrap_or("—"),
@@ -2461,123 +2632,6 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     Ok(())
                 }
             },
-            ConfigCommand::DelayTestMinutes { value } => match value {
-                None => {
-                    let (minutes, next_test_at) = {
-                        let guard = lock_store(&store);
-                        (
-                            guard.settings().refresh_minutes,
-                            guard.delay_next_test_at(),
-                        )
-                    };
-                    let progress = crate::delay_progress::read(&paths::runtime_dir());
-                    if json {
-                        print_json(&json!({
-                            "refreshMinutes": minutes,
-                            "nextDelayTestAt": next_test_at,
-                            "delayTestProgress": {
-                                "testing": progress.testing,
-                                "completed": progress.completed,
-                                "total": progress.total,
-                                "alive": progress.alive,
-                                "failed": progress.failed,
-                                "finishedAt": progress.finished_at,
-                            },
-                        }));
-                    } else {
-                        println!("延迟检测周期：{}", refresh_period_label(minutes));
-                        println!(
-                            "下次检测时间：{}",
-                            format_cli_schedule_at(next_test_at.as_deref())
-                        );
-                        if progress.testing {
-                            println!(
-                                "正在检测：{}/{}（可用 {}，失败 {}）",
-                                progress.completed, progress.total, progress.alive, progress.failed
-                            );
-                        } else {
-                            println!(
-                                "上次完成：{}",
-                                format_cli_schedule_at(progress.finished_at.as_deref())
-                            );
-                        }
-                    }
-                    Ok(())
-                }
-                Some(minutes) => {
-                    lock_store(&store).set_refresh_minutes(minutes)?;
-                    if json {
-                        print_json(&json!({ "ok": true, "refreshMinutes": minutes }));
-                    } else {
-                        println!("延迟检测周期已设置为 {}", refresh_period_label(minutes));
-                    }
-                    Ok(())
-                }
-            },
-            ConfigCommand::SubscriptionRefreshHours { value } => match value {
-                None => {
-                    let (hours, next_refresh_at, last_completed_at) = {
-                        let guard = lock_store(&store);
-                        (
-                            guard.settings().subscription_refresh_hours,
-                            guard.subscription_next_refresh_at(),
-                            guard.subscription_last_completed_at(),
-                        )
-                    };
-                    if json {
-                        print_json(&json!({
-                            "subscriptionRefreshHours": hours,
-                            "subscriptionNextRefreshAt": next_refresh_at,
-                            "subscriptionLastCompletedAt": last_completed_at,
-                        }));
-                    } else {
-                        println!("定时刷新：{}", subscription_refresh_hours_label(hours));
-                        println!(
-                            "下次刷新时间：{}",
-                            format_cli_schedule_at(next_refresh_at.as_deref())
-                        );
-                        println!(
-                            "上次完成：{}",
-                            format_cli_schedule_at(last_completed_at.as_deref())
-                        );
-                    }
-                    Ok(())
-                }
-                Some(raw) => {
-                    let normalized = raw.trim().to_ascii_lowercase();
-                    let hours = match normalized.as_str() {
-                        "off" | "0" | "关闭" => 0,
-                        "6" => 6,
-                        "12" => 12,
-                        "24" => 24,
-                        "3" | "03:00" | "3:00" | "3点" | "凌晨3点" | "每天3点"
-                        | "每天凌晨3点" | "daily" | "每天" | "每天 03:00" => {
-                            crate::store::SUBSCRIPTION_REFRESH_DAILY_AT
-                        }
-                        _ => {
-                            return Err(AppError::conflict(
-                                "定时刷新仅支持 off / 0 / 6 / 12 / 24 / daily（每天 03:00）"
-                                    .to_string(),
-                            ))
-                        }
-                    };
-                    lock_store(&store).set_subscription_refresh_hours(hours)?;
-                    if json {
-                        print_json(&json!({
-                            "ok": true,
-                            "subscriptionRefreshHours": hours,
-                        }));
-                    } else if hours == 0 {
-                        println!("定时刷新已关闭");
-                    } else {
-                        println!(
-                            "定时刷新已设置为 {}",
-                            subscription_refresh_hours_label(hours)
-                        );
-                    }
-                    Ok(())
-                }
-            },
             ConfigCommand::XrayConnMinutes { value } => match value {
                 None => {
                     let minutes = {
@@ -2601,50 +2655,28 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     Ok(())
                 }
             },
-            ConfigCommand::HealthCheckUrl { value } => match value {
-                None => {
-                    let url = {
-                        let guard = lock_store(&store);
-                        guard.settings().health_check_url.clone()
-                    };
-                    if json {
-                        print_json(&json!({ "healthCheckUrl": url }));
-                    } else {
-                        println!("探测地址：{url}");
-                    }
-                    Ok(())
-                }
-                Some(raw) => {
-                    let normalized = lock_store(&store).set_health_check_url(&raw)?;
-                    let (reloaded, warning) = match core.reload_mihomo_health_check_url().await {
-                        Ok(reloaded) => (reloaded, None),
-                        Err(error) => (
-                            false,
-                            Some(format!(
-                                "核心配置重载失败，请重启核心后生效：{}",
-                                error.message
-                            )),
-                        ),
-                    };
-                    if json {
-                        print_json(&json!({
-                            "ok": true,
-                            "healthCheckUrl": normalized,
-                            "reloaded": reloaded,
-                            "warning": warning,
-                        }));
-                    } else if let Some(warning) = warning {
-                        println!(
-                            "探测地址已保存；{warning}"
-                        );
-                    } else if reloaded {
-                        println!("探测地址已保存，核心配置已重载");
-                    } else {
-                        println!("探测地址已保存");
-                    }
-                    Ok(())
-                }
-            },
+            ConfigCommand::SubscriptionUpdate { cycle } => {
+                subscription_update_command(&store, cycle.as_deref(), json)
+            }
+            ConfigCommand::Probe {
+                cycle,
+                url,
+                samples,
+                concurrency,
+                timeout,
+            } => {
+                probe_config_command(
+                    &core,
+                    &store,
+                    cycle,
+                    url,
+                    samples,
+                    concurrency,
+                    timeout,
+                    json,
+                )
+                .await
+            }
         },
         Command::Mirror { cmd } => match cmd {
             MirrorCommand::List => {
@@ -2764,9 +2796,9 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     let subscriptions = subscription_entries_json(&store);
                     print_json(&json!({
                         "current": (!current.is_empty()).then_some(current.clone()),
-                        "subscriptionRefreshHours": refresh_hours,
-                        "nextRefreshAt": next_refresh_at,
-                        "lastCompletedAt": last_completed_at,
+                        "subscriptionUpdateHours": refresh_hours,
+                        "nextSubscriptionUpdateAt": next_refresh_at,
+                        "lastSubscriptionUpdateCompletedAt": last_completed_at,
                         "subscriptions": subscriptions,
                     }));
                     return Ok(());
@@ -2784,7 +2816,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     }
                 );
                 println!(
-                    "定时刷新：{}",
+                    "更新周期：{}",
                     subscription_refresh_hours_label(refresh_hours)
                 );
                 println!(
@@ -2792,7 +2824,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     format_cli_schedule_at(next_refresh_at.as_deref())
                 );
                 println!(
-                    "上次完成：{}",
+                    "上次更新完成：{}",
                     format_cli_schedule_at(last_completed_at.as_deref())
                 );
                 for (index, entry) in entries.iter().enumerate() {
@@ -3034,8 +3066,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "imported": result.proxies.len(),
                         "skipped": result.skipped.len(),
                         "sourceType": result.source_type,
-                        "nextRefreshAt": next_refresh_at,
-                        "lastCompletedAt": last_completed_at,
+                        "nextSubscriptionUpdateAt": next_refresh_at,
+                        "lastSubscriptionUpdateCompletedAt": last_completed_at,
                         "subscriptions": subscription_entries_json(&store),
                     }));
                 } else {
@@ -3172,17 +3204,6 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 }
                 Ok(())
             }
-            SubscriptionCommand::Import { url } => {
-                save_cli_subscription(
-                    &core,
-                    &store,
-                    &url,
-                    json,
-                    CliSubscriptionAction::Import,
-                    None,
-                )
-                .await
-            }
             SubscriptionCommand::Show => {
                 let (
                     summary,
@@ -3226,9 +3247,9 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "origin": summary.origin,
                         "updatedAt": summary.updated_at,
                         "nodes": nodes,
-                        "subscriptionRefreshHours": refresh_hours,
-                        "nextRefreshAt": next_refresh_at,
-                        "lastCompletedAt": last_completed_at,
+                        "subscriptionUpdateHours": refresh_hours,
+                        "nextSubscriptionUpdateAt": next_refresh_at,
+                        "lastSubscriptionUpdateCompletedAt": last_completed_at,
                         "traffic": subscription_traffic_json(current_traffic.as_ref()),
                         "subscriptions": subscriptions,
                         "skipped": summary
@@ -3256,7 +3277,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     format_cli_updated_at(summary.updated_at.as_deref())
                 );
                 println!(
-                    "定时刷新：{}",
+                    "更新周期：{}",
                     subscription_refresh_hours_label(refresh_hours)
                 );
                 println!(
@@ -3264,7 +3285,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     format_cli_schedule_at(next_refresh_at.as_deref())
                 );
                 println!(
-                    "上次完成：{}",
+                    "上次更新完成：{}",
                     format_cli_schedule_at(last_completed_at.as_deref())
                 );
                 println!(
@@ -3369,6 +3390,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                                     "name": result.name,
                                     "delay": result.delay,
                                     "alive": result.alive,
+                                    "lossRate": result.loss_rate,
+                                    "jitter": result.jitter,
                                 }))
                                 .collect::<Vec<_>>(),
                         }));
@@ -3395,15 +3418,29 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "name": result.name,
                         "delay": result.delay,
                         "alive": result.alive,
+                        "lossRate": result.loss_rate,
+                        "jitter": result.jitter,
                     }));
                 } else {
+                    let extras = format!(
+                        "{}{}",
+                        result
+                            .loss_rate
+                            .map(|loss| format!("，丢包 {loss:.1}%"))
+                            .unwrap_or_default(),
+                        result
+                            .jitter
+                            .map(|jitter| format!("，抖动 {jitter} ms"))
+                            .unwrap_or_default(),
+                    );
                     println!(
-                        "节点 {}：{}",
+                        "节点 {}：{}{}",
                         result.name,
                         match (result.delay, result.alive) {
                             (Some(delay), true) => format!("{delay} ms"),
                             _ => "超时".to_string(),
-                        }
+                        },
+                        extras
                     );
                 }
                 Ok(())

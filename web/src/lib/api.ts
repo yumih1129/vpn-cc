@@ -137,9 +137,15 @@ export const api = {
     request<DashboardSnapshot>('/snapshot', { signal, cache: 'no-store' }),
   clearLogs: () => post<{ ok: boolean; message?: string }>('/logs/clear'),
   getUiState: () =>
-    get<{ ok: boolean; connectionsView?: 'table' | 'topology' | null }>('/ui-state'),
+    get<{
+      ok: boolean
+      connectionsView?: 'table' | 'topology' | null
+      nodeTrendRange?: string | null
+    }>('/ui-state'),
   setConnectionsView: (connectionsView: 'table' | 'topology') =>
     put('/ui-state', { connectionsView }),
+  setNodeTrendRange: (nodeTrendRange: string) =>
+    put('/ui-state', { nodeTrendRange }),
   startCore: () => post('/core/start'),
   stopCore: () =>
     post<{

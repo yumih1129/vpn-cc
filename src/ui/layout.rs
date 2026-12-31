@@ -229,7 +229,7 @@ fn view_hint(app: &App) -> &'static str {
         if app.rule_test_editing {
             return "Enter 测试 Esc 取消";
         }
-        if app.subscription_editing || app.health_check_editing {
+        if app.subscription_editing || app.health_check_editing || app.probe_editing {
             return "Enter 保存 Esc 取消";
         }
         if app.subscription_focus == crate::app::SubscriptionField::Subscription {
@@ -238,8 +238,8 @@ fn view_hint(app: &App) -> &'static str {
         if app.subscription_focus == crate::app::SubscriptionField::RuleTest {
             return "Enter 编辑地址 t 测试";
         }
-        if app.subscription_focus == crate::app::SubscriptionField::HealthCheck {
-            return "Enter/e 编辑探测地址";
+        if app.subscription_focus == crate::app::SubscriptionField::Probe {
+            return "←→ 选择项目 Enter 编辑/切换";
         }
     }
     if app.view == View::Core {
