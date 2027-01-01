@@ -2,7 +2,7 @@
   <img src="assets/illustrations/banner.svg" alt="VPN-CC 本地代理控制台" width="100%">
   <h1>VPN-CC 本地代理控制台</h1>
   <p>
-    <img alt="version" src="https://img.shields.io/badge/version-0.2.12-38bdf8?style=flat-square">
+    <img alt="version" src="https://img.shields.io/badge/version-0.3.0-38bdf8?style=flat-square">
     <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-4ade80?style=flat-square">
     <img alt="rust" src="https://img.shields.io/badge/rust-1.88%2B-fbbf24?style=flat-square">
     <img alt="platform" src="https://img.shields.io/badge/macOS%20%7C%20Linux%20%7C%20Windows-0b1220?style=flat-square">
@@ -44,9 +44,9 @@
 
 | 平台 | 下载文件 |
 | --- | --- |
-| macOS（Apple Silicon） | `vpn-cc-0.2.12-macos-arm64.app.zip` |
-| Linux x64 | `vpn-cc-0.2.12-linux-x64` |
-| Windows x64 | `vpn-cc-0.2.12-windows-x64.exe` |
+| macOS（Apple Silicon） | `vpn-cc-0.3.0-macos-arm64.app.zip` |
+| Linux x64 | `vpn-cc-0.3.0-linux-x64` |
+| Windows x64 | `vpn-cc-0.3.0-windows-x64.exe` |
 
 建议使用默认文件名 `vpn-cc` / `vpn-cc.exe`；执行 `vpn-cc cli install` 可注册命令行入口。
 
@@ -57,8 +57,8 @@ macOS 解压后双击 `vpn-cc.app`，自动打开 Web 控制台，不在 Dock �
 Linux 可执行文件：
 
 ```bash
-chmod +x vpn-cc-0.2.12-linux-x64
-mv vpn-cc-0.2.12-linux-x64 vpn-cc
+chmod +x vpn-cc-0.3.0-linux-x64
+mv vpn-cc-0.3.0-linux-x64 vpn-cc
 ./vpn-cc        # 启动 Web 控制台并打开浏览器
 ./vpn-cc tui    # 打开终端 TUI
 ```
@@ -294,7 +294,7 @@ cd web && pnpm dev
 | Linux | `bash scripts/linux/package.sh` | `bash scripts/linux/package-icon.sh` |
 | Windows | `.\scripts\windows\package.ps1` | `.\scripts\windows\package-icon.ps1` |
 
-- 打包可传入输出名生成 Release 附件名；macOS 图标版由 `package-icon.sh` 生成 `dist/vpn-cc.app.zip`，发布时命名为 `vpn-cc-0.2.12-macos-arm64.app.zip`。
+- 打包可传入输出名生成 Release 附件名；macOS 图标版由 `package-icon.sh` 生成 `dist/vpn-cc.app.zip`，发布时命名为 `vpn-cc-0.3.0-macos-arm64.app.zip`。
 - 清理产物使用 `scripts/<平台>/clean.sh`（Windows 为 `clean.ps1` / `clean.cmd`），支持 `--deps` 与 `--no-stop`。
 - 注册命令：`./dist/vpn-cc cli install`；Windows 为 `.\dist\vpn-cc.exe cli install`。
 

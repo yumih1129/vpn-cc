@@ -1,181 +1,49 @@
-pub mod launch;
+pub mod process;
+pub use process as launch;
+mod static_assets;
+mod upload;
+mod middleware;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
 use axum::http::header::{self, HeaderValue};
-use axum::http::{Method, StatusCode};
-use axum::middleware::{self, Next};
+use axum::http::StatusCode;
+use axum::middleware as axum_middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 
 use crate::core::MihomoCore;
 use crate::error::{AppError, AppResult};
-use crate::install::UploadFile;
 use crate::paths;
 use crate::service::{ConfigPatch, ControlService, ServiceEvent};
 use crate::store::Store;
+use static_assets::static_handler;
+use middleware::{auth_middleware, host_guard};
+#[cfg(test)]
+use middleware::{host_allowed, origin_allowed, token_matches};
+use upload::{receive_upload_files, UploadTempDir};
 
-use launch::{WebInfo, WebLock};
+use process::{WebInfo, WebLock};
 
-const INDEX: &str = "index.html";
 const UPLOAD_BODY_LIMIT: usize = 320 * 1024 * 1024;
-const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
-const MAX_UPLOAD_FILES: usize = 16;
-const STALE_UPLOAD_AGE: Duration = Duration::from_secs(60 * 60);
 const WEB_EXIT_GRACE: Duration = Duration::from_secs(6);
 const WEB_EXIT_AUTO_CONFIRM: Duration = Duration::from_secs(10);
 const WEB_PORT_RELEASE_WAIT: Duration = Duration::from_secs(5);
-static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[derive(RustEmbed)]
-#[folder = "web/dist/"]
-struct WebAssets;
-
-struct UploadTempDir {
-    path: PathBuf,
-}
-
-impl UploadTempDir {
-    fn create() -> AppResult<Self> {
-        let root = paths::runtime_dir();
-        std::fs::create_dir_all(&root)?;
-        cleanup_stale_upload_dirs(&root);
-        let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|value| value.as_nanos())
-            .unwrap_or(0);
-        let path = root.join(format!(
-            ".vpn-cc-upload-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&path)?;
-        let _ = crate::config::mihomo::restrict_dir(&path);
-        Ok(Self { path })
-    }
-}
-
-impl Drop for UploadTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn cleanup_stale_upload_dirs(root: &Path) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(".vpn-cc-upload-") {
-            continue;
-        }
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|time| time.elapsed().ok())
-            .is_some_and(|elapsed| elapsed > STALE_UPLOAD_AGE);
-        if old {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
-fn sanitize_upload_name(raw: &str) -> AppResult<String> {
-    let base = raw
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    if base.is_empty()
-        || base == "."
-        || base == ".."
-        || base.contains('\0')
-        || base.chars().count() > 240
-    {
-        return Err(AppError::bad_request("上传文件名无效"));
-    }
-    Ok(base.to_string())
-}
-
-fn map_multipart_error(error: axum::extract::multipart::MultipartError) -> AppError {
-    let status = error.status();
-    let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
-        "上传内容超过大小上限".to_string()
-    } else {
-        format!("上传请求解析失败：{}", error.body_text())
-    };
-    AppError::new(message, status.as_u16())
-}
-
-async fn receive_upload_files(
-    mut multipart: Multipart,
-    temp: &UploadTempDir,
-) -> AppResult<Vec<UploadFile>> {
-    let mut files: Vec<UploadFile> = Vec::new();
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(map_multipart_error)?
-    {
-        let Some(raw_name) = field.file_name().map(str::to_string) else {
-            continue;
-        };
-        let name = sanitize_upload_name(&raw_name)?;
-        if files.len() >= MAX_UPLOAD_FILES {
-            return Err(AppError::new("一次最多上传 16 个文件", 413));
-        }
-        let index = files.len() + 1;
-        let path = temp.path.join(format!("{index:02}.upload"));
-        let mut output = tokio::fs::File::create(&path).await?;
-        let mut bytes = 0u64;
-        while let Some(chunk) = field.chunk().await.map_err(map_multipart_error)? {
-            bytes += chunk.len() as u64;
-            if bytes > MAX_UPLOAD_FILE_BYTES {
-                return Err(AppError::new(
-                    format!("文件 {name} 超过 100 MB 上限，已中止上传"),
-                    413,
-                ));
-            }
-            output.write_all(&chunk).await?;
-        }
-        output.flush().await?;
-        drop(output);
-        if bytes == 0 {
-            return Err(AppError::unprocessable(format!("文件 {name} 为空，校验失败")));
-        }
-        files.push(UploadFile { name, path });
-    }
-    if files.is_empty() {
-        return Err(AppError::bad_request("请选择要上传的文件"));
-    }
-    Ok(files)
-}
 
 #[derive(Default)]
 struct WebExitState {
@@ -333,233 +201,6 @@ fn parse_json<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiError>
             rejection.body_text()
         )))
     })
-}
-
-fn token_matches(provided: &str, expected: &str) -> bool {
-    if provided.len() != expected.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (left, right) in provided.bytes().zip(expected.bytes()) {
-        diff |= left ^ right;
-    }
-    diff == 0
-}
-
-fn host_allowed(host: &str, port: u16) -> bool {
-    let host = host.trim().to_ascii_lowercase();
-    let mut candidates = vec![
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-    ];
-    if port == 80 {
-        candidates.extend([
-            "127.0.0.1".to_string(),
-            "localhost".to_string(),
-            "[::1]".to_string(),
-        ]);
-    }
-    candidates.iter().any(|candidate| candidate == &host)
-}
-
-fn origin_allowed(origin: &str, port: u16) -> bool {
-    let origin = origin.trim().trim_end_matches('/').to_ascii_lowercase();
-    let mut candidates = vec![
-        format!("http://127.0.0.1:{port}"),
-        format!("http://localhost:{port}"),
-        format!("http://[::1]:{port}"),
-    ];
-    if port == 80 {
-        candidates.extend([
-            "http://127.0.0.1".to_string(),
-            "http://localhost".to_string(),
-            "http://[::1]".to_string(),
-        ]);
-    }
-    candidates.iter().any(|candidate| candidate == &origin)
-}
-
-fn token_from_query(query: Option<&str>) -> Option<String> {
-    let query = query?;
-    url::form_urlencoded::parse(query.as_bytes())
-        .find(|(key, _)| key == "token")
-        .map(|(_, value)| value.into_owned())
-}
-
-async fn host_guard(State(state): State<WebState>, request: Request, next: Next) -> Response {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    if !host_allowed(host, state.port) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "ok": false,
-                "error": { "code": 403, "message": "Host 不受信任" }
-            })),
-        )
-            .into_response();
-    }
-    next.run(request).await
-}
-
-async fn auth_middleware(State(state): State<WebState>, request: Request, next: Next) -> Response {
-    if let Some(origin) = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    {
-        if !origin_allowed(origin, state.port) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "ok": false,
-                    "error": { "code": 403, "message": "Origin 不受信任" }
-                })),
-            )
-                .into_response();
-        }
-    }
-    let header_token = request
-        .headers()
-        .get("x-vpn-cc-token")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let query_token = if request.method() == Method::GET {
-        token_from_query(request.uri().query())
-    } else {
-        None
-    };
-    let provided = header_token.or(query_token);
-    let authorized = provided
-        .as_deref()
-        .is_some_and(|token| token_matches(token, state.token.as_str()));
-    if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "ok": false,
-                "error": { "code": 401, "message": "访问令牌无效或已过期，请通过 vpn-cc web 命令重新打开控制台" }
-            })),
-        )
-            .into_response();
-    }
-    let path = request.uri().path();
-    if state.exit.is_exiting()
-        && request.method() != Method::GET
-        && !path.ends_with("/web/exit")
-        && !path.ends_with("/web/exit/confirm")
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "ok": false,
-                "error": { "code": 409, "message": "Web 服务正在退出，已停止接收新的操作请求" }
-            })),
-        )
-            .into_response();
-    }
-    if crate::storage::restart_required()
-        && request.method() != Method::GET
-        && !path.ends_with("/storage")
-        && !path.ends_with("/logs/clear")
-        && !path.ends_with("/web/exit")
-        && !path.ends_with("/web/exit/confirm")
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "ok": false,
-                "error": { "code": 409, "message": "存储路径已修改，请重启 vpn-cc 后继续操作" }
-            })),
-        )
-            .into_response();
-    }
-    next.run(request).await
-}
-
-fn asset_response(path: &str, content: rust_embed::EmbeddedFile) -> Response {
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let cache = if path == INDEX {
-        "no-cache"
-    } else if path.starts_with("assets/") {
-        "public, max-age=31536000, immutable"
-    } else {
-        "public, max-age=3600"
-    };
-    let mut response = Response::new(axum::body::Body::from(content.data.into_owned()));
-    let headers = response.headers_mut();
-    if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
-        headers.insert(header::CONTENT_TYPE, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(cache) {
-        headers.insert(header::CACHE_CONTROL, value);
-    }
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-        ),
-    );
-    response
-}
-
-async fn static_handler(uri: axum::http::Uri) -> Response {
-    let raw = uri.path().trim_start_matches('/');
-    if raw.starts_with("api/") || raw == "api" {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "ok": false,
-                "error": { "code": 404, "message": "接口不存在" }
-            })),
-        )
-            .into_response();
-    }
-    let lower = raw.to_ascii_lowercase();
-    if raw.contains('\\')
-        || raw.contains('\0')
-        || raw
-            .split('/')
-            .any(|segment| segment == ".." || segment == ".")
-        || lower.contains("%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
-    {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
-    }
-    let path = if raw.is_empty() { INDEX } else { raw };
-    if let Some(content) = WebAssets::get(path) {
-        return asset_response(path, content);
-    }
-    if path.starts_with("assets/")
-        || path
-            .rsplit('/')
-            .next()
-            .is_some_and(|name| name.contains('.'))
-    {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
-    }
-    match WebAssets::get(INDEX) {
-        Some(content) => asset_response(INDEX, content),
-        None => (
-            StatusCode::NOT_FOUND,
-            "Web UI 未构建，请先执行 pnpm --dir web build",
-        )
-            .into_response(),
-    }
 }
 
 fn exit_event() -> Event {
@@ -1370,14 +1011,14 @@ fn build_router(state: WebState) -> Router {
         .route("/jobs/{id}/cancel", post(api_job_cancel))
         .route("/downloads/{target}/cancel", post(api_download_cancel))
         .route("/downloads/{target}/restart", post(api_download_restart))
-        .route_layer(middleware::from_fn_with_state(
+        .route_layer(axum_middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
         ));
     Router::new()
         .nest("/api/v1", api)
         .fallback(get(static_handler))
-        .layer(middleware::from_fn_with_state(state.clone(), host_guard))
+        .layer(axum_middleware::from_fn_with_state(state.clone(), host_guard))
         .with_state(state)
 }
 
@@ -1387,7 +1028,7 @@ enum ShutdownTrigger {
 }
 
 async fn wait_shutdown(owner: u32) -> ShutdownTrigger {
-    let shutdown = crate::cli::shutdown_signal();
+    let shutdown = crate::daemon::control::shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
@@ -1420,7 +1061,7 @@ pub async fn run_web_server(
                 AppError::internal(format!("Web 端口 {port} 启动失败：{error}"))
             }
         })?;
-    let token = launch::generate_token()?;
+    let token = process::generate_token()?;
     let launch_source = if launch_source == "icon" {
         "icon".to_string()
     } else {
@@ -1479,7 +1120,7 @@ pub async fn run_web_server(
                         let slot = match control_task.lock() {
                             Ok(slot) => slot,
                             Err(_) => {
-                                crate::cli::requeue_control_request_if_empty(
+                                crate::daemon::control::requeue_control_request_if_empty(
                                     &paths::stop_request_path(),
                                     owner,
                                 );
@@ -1493,7 +1134,7 @@ pub async fn run_web_server(
                         }
                     };
                     if busy {
-                        crate::cli::requeue_control_request_if_empty(
+                        crate::daemon::control::requeue_control_request_if_empty(
                             &paths::stop_request_path(),
                             owner,
                         );
@@ -1516,7 +1157,7 @@ pub async fn run_web_server(
                         let handle = tokio::spawn(async move {
                             if let Err(error) = patrol_service.handle_external_reload().await {
                                 if error.code == 409 {
-                                    crate::cli::requeue_control_request_if_empty(
+                                    crate::daemon::control::requeue_control_request_if_empty(
                                         &paths::reload_request_path(),
                                         owner,
                                     );
@@ -1552,9 +1193,9 @@ pub async fn run_web_server(
         log_path: paths::web_log_path().display().to_string(),
         url: format!("http://127.0.0.1:{port}/"),
         token,
-        process_start: launch::process_start_key(owner).unwrap_or_default(),
+        process_start: process::process_start_key(owner).unwrap_or_default(),
     };
-    launch::write_info(&info)?;
+    process::write_info(&info)?;
     println!("[vpn-cc] Web 控制台已启动：{}（PID {owner}）", info.url);
     let app = build_router(state);
     let mut trigger_shutdown = shutdown_watch.clone();
@@ -1662,11 +1303,11 @@ pub async fn run_web_server(
         );
     }
     let port_released =
-        launch::wait_web_port_released(port, WEB_PORT_RELEASE_WAIT).await;
+        process::wait_web_port_released(port, WEB_PORT_RELEASE_WAIT).await;
     if !port_released {
         eprintln!("[vpn-cc] Web 端口 {port} 尚未释放");
     }
-    launch::clear_info(owner);
+    process::clear_info(owner);
     drop(_lock);
     if !port_released {
         return Err(AppError::internal(format!(

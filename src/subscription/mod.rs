@@ -1,8 +1,9 @@
 pub mod id;
-pub mod links;
-pub mod schedule;
+pub mod parser;
 pub mod userinfo;
-pub mod yaml;
+
+pub use crate::runtime::schedule::subscription as schedule;
+pub use parser::{links, yaml};
 
 use std::time::Duration;
 
