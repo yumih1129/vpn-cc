@@ -5065,9 +5065,6 @@ impl MihomoCore {
             });
         }
         let was_running = self.is_running();
-        let _install_locks = crate::install::acquire_all_core_install_locks().map_err(|error| {
-            AppError::conflict(format!("无法切换核心类型：{}", error.message))
-        })?;
         if let Some(session) = self.foreign_session() {
             if let Err(error) = self.resolve_core_path_for(kind) {
                 return Err(AppError::conflict(format!(
@@ -5119,6 +5116,9 @@ impl MihomoCore {
                 }
             };
         }
+        let _install_locks = crate::install::acquire_all_core_install_locks().map_err(|error| {
+            AppError::conflict(format!("无法切换核心类型：{}", error.message))
+        })?;
         let _rule_test_lock = try_acquire_runtime_file_lock(&self.rule_test_lock_path())?
             .ok_or_else(|| {
                 AppError::conflict("核心切换或分流测试正在进行中，暂不能切换核心类型")
