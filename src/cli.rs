@@ -371,7 +371,7 @@ pub enum StorageCommand {
 pub enum GeoCommand {
     /// 安装 Geo 数据（缺省全部，--force 重装）
     Install {
-        /// 目标文件（geosite / mmdb / geoip / all，默认 all）
+        /// 目标文件（geosite / metadb / asn / mmdb / geoip / all，默认 all）
         #[arg(value_name = "FILE")]
         files: Vec<String>,
         /// 强制重新下载
@@ -531,9 +531,11 @@ fn geo_files(values: &[String]) -> AppResult<Vec<&'static str>> {
             "geosite" | "geosite.dat" => &[geo::GEOSITE_FILE],
             "mmdb" | "country" | "country.mmdb" => &[geo::MMDB_FILE],
             "geoip" | "geoip.dat" => &[geo::GEOIP_FILE],
+            "metadb" | "geoip.metadb" => &[geo::GEOIP_META_FILE],
+            "asn" | "asn.mmdb" | "geolite2-asn.mmdb" => &[geo::ASN_FILE],
             _ => {
                 return Err(AppError::conflict(
-                    "Geo 文件仅支持：geosite / mmdb / geoip / all",
+                    "Geo 文件仅支持：geosite / metadb / asn / mmdb / geoip / all",
                 ))
             }
         };
@@ -553,10 +555,10 @@ async fn ensure_geo_after_start(
     _store: &Arc<Mutex<Store>>,
 ) -> AppResult<()> {
     let runtime_dir = paths::runtime_dir();
-    if geo::is_ready_for(&runtime_dir, core.core_kind()) {
+    if !geo::needs_prepare_for(&runtime_dir, core.core_kind()) {
         return Ok(());
     }
-    println!("[geo] Geo 数据不可用，开始下载…");
+    println!("[geo] Geo 数据待补齐，开始下载…");
     geo::ensure_downloaded(&runtime_dir, core.clone())
         .await
         .map_err(|error| {
@@ -1979,7 +1981,7 @@ fn geo_status_json(
         })
         .collect::<serde_json::Map<_, _>>();
     let overall = asset::aggregate(
-        geo::files_for(kind)
+        geo::readiness_files_for(runtime, kind)
             .iter()
             .map(|file| asset::geo_file(runtime, status, file)),
     );
@@ -2285,6 +2287,8 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             println!("流量接管：{}", status.capture_mode.label());
             let geo_labels = [
                 (geo::GEOSITE_FILE, "GeoSite.dat"),
+                (geo::GEOIP_META_FILE, "geoip.metadb"),
+                (geo::ASN_FILE, "ASN.mmdb"),
                 (geo::MMDB_FILE, "Country.mmdb"),
                 (geo::GEOIP_FILE, "geoip.dat"),
             ]

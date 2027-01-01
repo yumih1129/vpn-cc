@@ -18,16 +18,15 @@ import { errorMessage } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import type { DelayHistorySnapshot } from '@/lib/types'
 
-type RangeKey = '10min' | '30min' | '1h' | '3h' | '6h' | '24h'
+type RangeKey = '10min' | '30min' | '1h' | '3h' | '6h'
 
-const RANGES: RangeKey[] = ['10min', '30min', '1h', '3h', '6h', '24h']
+const RANGES: RangeKey[] = ['10min', '30min', '1h', '3h', '6h']
 const RANGE_SECONDS: Record<RangeKey, number> = {
   '10min': 10 * 60,
   '30min': 30 * 60,
   '1h': 60 * 60,
   '3h': 3 * 60 * 60,
   '6h': 6 * 60 * 60,
-  '24h': 24 * 60 * 60,
 }
 
 type ChartPoint = {
@@ -54,7 +53,7 @@ function pad(value: number) {
 function formatAxisTime(at: number, range: RangeKey) {
   const date = new Date(at * 1000)
   if (Number.isNaN(date.getTime())) return ''
-  if (range === '6h' || range === '24h') {
+  if (range === '6h') {
     return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`
   }
   return `${pad(date.getHours())}:${pad(date.getMinutes())}`

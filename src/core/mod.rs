@@ -23,8 +23,8 @@ use crate::config::mihomo::{write_mihomo_config, ConfigOptions};
 use crate::config::singbox::{write_singbox_config, SingBoxOptions};
 use crate::config::xray::{write_xray_config, XrayOptions, XraySchema};
 use crate::config::{
-    is_geoip_rule, is_geosite_rule, public_proxy, CaptureMode, NodeTags, Proxy, ProxyMode,
-    PublicNode,
+    is_asn_rule, is_geoip_rule, is_geosite_rule, public_proxy, CaptureMode, NodeTags, Proxy,
+    ProxyMode, PublicNode,
 };
 use crate::error::{AppError, AppResult};
 use crate::paths;
@@ -542,17 +542,15 @@ pub enum DelayRange {
     Hours1,
     Hours3,
     Hours6,
-    Hours24,
 }
 
 impl DelayRange {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Minutes10,
         Self::Minutes30,
         Self::Hours1,
         Self::Hours3,
         Self::Hours6,
-        Self::Hours24,
     ];
 
     pub fn code(self) -> &'static str {
@@ -562,7 +560,6 @@ impl DelayRange {
             Self::Hours1 => "1h",
             Self::Hours3 => "3h",
             Self::Hours6 => "6h",
-            Self::Hours24 => "24h",
         }
     }
 
@@ -573,7 +570,6 @@ impl DelayRange {
             Self::Hours1 => 60 * 60,
             Self::Hours3 => 3 * 60 * 60,
             Self::Hours6 => 6 * 60 * 60,
-            Self::Hours24 => 24 * 60 * 60,
         }
     }
 
@@ -584,9 +580,8 @@ impl DelayRange {
             "1h" => Ok(Self::Hours1),
             "3h" => Ok(Self::Hours3),
             "6h" => Ok(Self::Hours6),
-            "24h" => Ok(Self::Hours24),
             _ => Err(AppError::bad_request(
-                "时间范围仅支持 10min / 30min / 1h / 3h / 6h / 24h",
+                "时间范围仅支持 10min / 30min / 1h / 3h / 6h",
             )),
         }
     }
@@ -597,19 +592,17 @@ impl DelayRange {
             Self::Minutes30 => Self::Hours1,
             Self::Hours1 => Self::Hours3,
             Self::Hours3 => Self::Hours6,
-            Self::Hours6 => Self::Hours24,
-            Self::Hours24 => Self::Minutes10,
+            Self::Hours6 => Self::Minutes10,
         }
     }
 
     pub fn previous(self) -> Self {
         match self {
-            Self::Minutes10 => Self::Hours24,
+            Self::Minutes10 => Self::Hours6,
             Self::Minutes30 => Self::Minutes10,
             Self::Hours1 => Self::Minutes30,
             Self::Hours3 => Self::Hours1,
             Self::Hours6 => Self::Hours3,
-            Self::Hours24 => Self::Hours6,
         }
     }
 }
@@ -3217,6 +3210,11 @@ impl MihomoCore {
         }
         let secret = random_secret()?;
         let owner_process_start = crate::daemon::process_start_key(std::process::id());
+        if kind == CoreKind::Mihomo {
+            for warning in geo::sync_mihomo_geo_precedence(&self.runtime_dir) {
+                self.add_log(&warning, "warn");
+            }
+        }
         let geo_status = geo::status(&self.runtime_dir);
         let rules = crate::config::effective_rules(&rules, block_ads);
         let rules = if profile_active && kind != CoreKind::Mihomo {
@@ -3253,12 +3251,23 @@ impl MihomoCore {
                 );
             }
         }
-        if kind == CoreKind::Mihomo && !geo_status.mmdb {
+        if kind == CoreKind::Mihomo && !geo_status.mihomo_geoip_ready() {
             let skipped = rules.iter().filter(|rule| is_geoip_rule(rule)).count();
             if skipped > 0 {
                 self.add_log(
                     &format!(
-                        "Country.mmdb 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（执行 vpn-cc geo install 安装）"
+                        "geoip.metadb 与 Country.mmdb 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（执行 vpn-cc geo install 安装）"
+                    ),
+                    "warn",
+                );
+            }
+        }
+        if kind == CoreKind::Mihomo && !geo_status.asn {
+            let skipped = rules.iter().filter(|rule| is_asn_rule(rule)).count();
+            if skipped > 0 {
+                self.add_log(
+                    &format!(
+                        "ASN.mmdb 未就绪，本次启动临时忽略 {skipped} 条 IP-ASN 规则（执行 vpn-cc geo install 安装）"
                     ),
                     "warn",
                 );
@@ -3387,7 +3396,8 @@ impl MihomoCore {
                     proxy_mode: mode,
                     rules,
                     geosite_ready: geo_status.geosite,
-                    geoip_ready: geo_status.mmdb,
+                    geoip_ready: geo_status.mihomo_geoip_ready(),
+                    asn_ready: geo_status.asn,
                     dns: dns.clone(),
                     ipv6,
                     sniffer: true,
@@ -3524,7 +3534,7 @@ impl MihomoCore {
         self.add_log(&format!("正在启动 {} 核心", kind.display_name()), "info");
         let core = self.clone();
         tokio::spawn(async move { core.watch_child(pid, generation, child, kill_rx).await });
-        if kind != CoreKind::Xray && !geo::is_ready_for(&self.runtime_dir, kind) {
+        if kind != CoreKind::Xray && geo::needs_prepare_for(&self.runtime_dir, kind) {
             geo::spawn_prepare(&self.runtime_dir, self.clone());
         }
         if let Err(error) = self.wait_until_ready(kind, mixed_port).await {
@@ -8977,11 +8987,11 @@ mod tests {
         assert_eq!(DelayRange::parse("1h").expect("1h"), DelayRange::Hours1);
         assert_eq!(DelayRange::parse("3h").expect("3h"), DelayRange::Hours3);
         assert_eq!(DelayRange::parse("6h").expect("6h"), DelayRange::Hours6);
-        assert_eq!(DelayRange::parse("24h").expect("24h"), DelayRange::Hours24);
+        assert!(DelayRange::parse("24h").is_err());
         assert!(DelayRange::parse("12h").is_err());
         assert!(DelayRange::parse("2h").is_err());
-        assert_eq!(DelayRange::Hours24.next(), DelayRange::Minutes10);
-        assert_eq!(DelayRange::Minutes10.previous(), DelayRange::Hours24);
+        assert_eq!(DelayRange::Hours6.next(), DelayRange::Minutes10);
+        assert_eq!(DelayRange::Minutes10.previous(), DelayRange::Hours6);
     }
 
     #[test]

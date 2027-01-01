@@ -10,8 +10,16 @@ enum MmdbValue {
     String(String),
     Uint(u64),
     Map(Vec<(String, MmdbValue)>),
-    Array,
+    Array(Vec<MmdbValue>),
     Bool,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MmdbKind {
+    Country,
+    MetaGeoip,
+    Asn,
     Other,
 }
 
@@ -26,6 +34,7 @@ pub struct Mmdb {
     data_end: usize,
     ip_version: u16,
     ipv4_start: Option<u64>,
+    database_type: String,
 }
 
 impl Mmdb {
@@ -47,6 +56,9 @@ impl Mmdb {
         let node_count = map_u64(&metadata, "node_count")?;
         let record_size = u32::try_from(map_u64(&metadata, "record_size")?).ok()?;
         let ip_version = u16::try_from(map_u64(&metadata, "ip_version")?).ok()?;
+        let database_type = map_string(&metadata, "database_type")
+            .unwrap_or_default()
+            .to_string();
         if !matches!(record_size, 24 | 28 | 32) || !matches!(ip_version, 4 | 6) {
             return None;
         }
@@ -66,6 +78,7 @@ impl Mmdb {
             data_end: marker_pos,
             ip_version,
             ipv4_start: None,
+            database_type,
         };
         if ip_version == 6 {
             mmdb.ipv4_start = mmdb.find_ipv4_start();
@@ -73,19 +86,27 @@ impl Mmdb {
         Some(mmdb)
     }
 
+    pub fn database_type(&self) -> &str {
+        &self.database_type
+    }
+
+    pub fn kind(&self) -> MmdbKind {
+        let lower = self.database_type.to_ascii_lowercase();
+        if lower.starts_with("meta-geoip") {
+            MmdbKind::MetaGeoip
+        } else if lower.contains("asn") {
+            MmdbKind::Asn
+        } else if lower.is_empty() || lower.contains("country") {
+            MmdbKind::Country
+        } else {
+            MmdbKind::Other
+        }
+    }
+
     pub fn country_code(&self, ip: IpAddr) -> Option<String> {
-        let normalized = match ip {
-            IpAddr::V6(addr) => addr.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-            other => other,
-        };
-        let offset = self.lookup_data_offset(normalized)?;
-        let decoder = Decoder {
-            buf: self.bytes.get(self.data_start..self.data_end)?,
-        };
-        let (value, _) = decoder.decode_at(offset, 0)?;
-        let map = match value {
-            MmdbValue::Map(map) => map,
-            _ => return None,
+        let value = self.lookup_value(ip)?;
+        let MmdbValue::Map(map) = value else {
+            return None;
         };
         for key in ["country", "registered_country"] {
             let Some(MmdbValue::Map(country)) = map_get(&map, key) else {
@@ -99,6 +120,49 @@ impl Mmdb {
             }
         }
         None
+    }
+
+    pub fn matches_geoip(&self, ip: IpAddr, code: &str) -> bool {
+        let code = code.trim();
+        if code.is_empty() {
+            return false;
+        }
+        match self.kind() {
+            MmdbKind::MetaGeoip => self
+                .lookup_value(ip)
+                .is_some_and(|value| record_matches_code(&value, code)),
+            MmdbKind::Country => self
+                .country_code(ip)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(code)),
+            _ => false,
+        }
+    }
+
+    pub fn autonomous_system_number(&self, ip: IpAddr) -> Option<u32> {
+        if self.kind() != MmdbKind::Asn {
+            return None;
+        }
+        let value = self.lookup_value(ip)?;
+        let MmdbValue::Map(map) = value else {
+            return None;
+        };
+        match map_get(&map, "autonomous_system_number")? {
+            MmdbValue::Uint(number) => u32::try_from(*number).ok(),
+            MmdbValue::String(raw) => raw.trim().parse::<u32>().ok(),
+            _ => None,
+        }
+    }
+
+    fn lookup_value(&self, ip: IpAddr) -> Option<MmdbValue> {
+        let normalized = match ip {
+            IpAddr::V6(addr) => addr.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+            other => other,
+        };
+        let offset = self.lookup_data_offset(normalized)?;
+        let decoder = Decoder {
+            buf: self.bytes.get(self.data_start..self.data_end)?,
+        };
+        decoder.decode_at(offset, 0).map(|(value, _)| value)
     }
 
     fn find_ipv4_start(&self) -> Option<u64> {
@@ -284,11 +348,13 @@ impl<'a> Decoder<'a> {
                 if size > 10_000 {
                     return None;
                 }
+                let mut items = Vec::with_capacity(size);
                 for _ in 0..size {
-                    let (_, next) = self.decode_at(pos, depth + 1)?;
+                    let (value, next) = self.decode_at(pos, depth + 1)?;
                     pos = next;
+                    items.push(value);
                 }
-                Some((MmdbValue::Array, pos))
+                Some((MmdbValue::Array(items), pos))
             }
             14 => Some((MmdbValue::Bool, pos)),
             _ => {
@@ -332,6 +398,23 @@ fn map_u64(map: &[(String, MmdbValue)], key: &str) -> Option<u64> {
     match map_get(map, key)? {
         MmdbValue::Uint(value) => Some(*value),
         _ => None,
+    }
+}
+
+fn map_string<'a>(map: &'a [(String, MmdbValue)], key: &str) -> Option<&'a str> {
+    match map_get(map, key)? {
+        MmdbValue::String(value) => Some(value.as_str()),
+        _ => None,
+    }
+}
+
+fn record_matches_code(value: &MmdbValue, code: &str) -> bool {
+    match value {
+        MmdbValue::String(entry) => entry.trim().eq_ignore_ascii_case(code),
+        MmdbValue::Array(items) => items
+            .iter()
+            .any(|item| record_matches_code(item, code)),
+        _ => false,
     }
 }
 

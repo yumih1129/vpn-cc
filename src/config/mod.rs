@@ -69,7 +69,7 @@ pub fn normalize_health_check_url(raw: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
-const MIHOMO_RULE_KINDS: [&str; 21] = [
+const MIHOMO_RULE_KINDS: [&str; 22] = [
     "DOMAIN",
     "DOMAIN-SUFFIX",
     "DOMAIN-KEYWORD",
@@ -77,6 +77,7 @@ const MIHOMO_RULE_KINDS: [&str; 21] = [
     "DOMAIN-REGEX",
     "GEOSITE",
     "GEOIP",
+    "IP-ASN",
     "IP-CIDR",
     "IP-CIDR6",
     "IP-SUFFIX",
@@ -687,6 +688,23 @@ pub fn is_geoip_rule(rule: &str) -> bool {
     contains_rule_kind(rule, "GEOIP") || contains_rule_kind(rule, "SRC-GEOIP")
 }
 
+pub fn is_asn_rule(rule: &str) -> bool {
+    contains_rule_kind(rule, "IP-ASN")
+}
+
+pub(crate) fn parse_asn_payload(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let digits = lower
+        .strip_prefix("asn")
+        .or_else(|| lower.strip_prefix("as"))
+        .unwrap_or(&lower);
+    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|value| *value > 0)
+}
+
 fn contains_rule_kind(rule: &str, target: &str) -> bool {
     let kind = rule_kind(rule);
     if kind == target {
@@ -891,6 +909,7 @@ pub(crate) fn validate_rule_payload(kind: &str, payload: &str) -> bool {
             !payload.chars().any(char::is_whitespace) && regex::Regex::new(payload).is_ok()
         }
         "IP-CIDR" => validate_cidr_payload(payload, false),
+        "IP-ASN" => parse_asn_payload(payload).is_some(),
         "IP-CIDR6" => validate_cidr_payload(payload, true),
         "SRC-IP-CIDR" => {
             validate_cidr_payload(payload, false) || validate_cidr_payload(payload, true)
@@ -956,7 +975,7 @@ pub(crate) fn normalize_rule(raw: &str, tags: Option<&NodeTags>) -> AppResult<Op
         .is_some_and(|part| part.eq_ignore_ascii_case("no-resolve"))
         && !matches!(
             kind.as_str(),
-            "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" | "GEOIP"
+            "IP-CIDR" | "IP-CIDR6" | "IP-SUFFIX" | "GEOIP" | "IP-ASN"
         )
     {
         return Err(AppError::bad_request("当前规则类型不支持 no-resolve"));
@@ -1366,7 +1385,7 @@ fn collect_rule_issues(core: CoreKind, rule: &str, issues: &mut Vec<RuleIssue>) 
     let supported = rule_support(core);
     let reason = if !supported.contains(&kind.as_str()) {
         Some(if kind == "IP-ASN" {
-            "缺少经过校验的 ASN.mmdb，已禁止自动下载或静默忽略".to_string()
+            "当前核心不支持 IP-ASN 规则".to_string()
         } else if matches!(kind.as_str(), "RULE-SET" | "SUB-RULE") {
             "本工具不生成 rule-providers，该类型不会生效".to_string()
         } else {

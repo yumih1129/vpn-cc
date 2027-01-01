@@ -167,6 +167,7 @@ impl CoreField {
 pub enum SortMode {
     Default,
     Latency,
+    Loss,
     Name,
 }
 
@@ -174,7 +175,8 @@ impl SortMode {
     pub fn next(self) -> Self {
         match self {
             SortMode::Default => SortMode::Latency,
-            SortMode::Latency => SortMode::Name,
+            SortMode::Latency => SortMode::Loss,
+            SortMode::Loss => SortMode::Name,
             SortMode::Name => SortMode::Default,
         }
     }
@@ -183,6 +185,7 @@ impl SortMode {
         match self {
             SortMode::Default => "默认排序",
             SortMode::Latency => "延迟升序",
+            SortMode::Loss => "丢包升序",
             SortMode::Name => "名称升序",
         }
     }
@@ -1322,6 +1325,16 @@ impl App {
         match self.sort {
             SortMode::Default => {}
             SortMode::Name => indices.sort_by(|a, b| self.nodes[*a].name.cmp(&self.nodes[*b].name)),
+            SortMode::Loss => indices.sort_by(|a, b| {
+                let left = self.nodes[*a].loss_rate;
+                let right = self.nodes[*b].loss_rate;
+                match (left, right) {
+                    (Some(left), Some(right)) => left.total_cmp(&right),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+            }),
             SortMode::Latency => indices.sort_by_key(|index| {
                 let node = &self.nodes[*index];
                 let delay = match node.alive {

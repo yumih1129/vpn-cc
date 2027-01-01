@@ -226,7 +226,7 @@ vpn-cc stop
 | 连接监控 | 实时 | 访问日志（默认 5 分钟） | 实时 |
 | 延迟检测 | 控制接口 | 临时实例探测 | 控制接口 |
 | 规则类型 | 全部 | 部分 | 部分 |
-| Geo 数据 | `GeoSite.dat` + `Country.mmdb` | `GeoSite.dat` + `geoip.dat` | `GeoSite.dat` + `geoip.dat` |
+| Geo 数据 | `GeoSite.dat` + `geoip.metadb` + `ASN.mmdb`（兼容回退 `Country.mmdb`） | `GeoSite.dat` + `geoip.dat` | `GeoSite.dat` + `geoip.dat` |
 
 - **xray**：切换节点或修改规则会重启核心；Windows TUN 模式需 `wintun.dll`。
 - **sing-box**：要求 1.12 及以上。

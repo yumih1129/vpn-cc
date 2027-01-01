@@ -43,7 +43,8 @@ const CORE_SUPPORT: Record<string, string> = {
   'sing-box': 'sing-box-<版本>-<平台>-<架构>.tar.gz / .zip 或 sing-box',
 }
 
-const GEO_SUPPORT = 'GeoSite.dat / Country.mmdb / geoip.dat，支持 zip 或文件夹'
+const GEO_SUPPORT =
+  'GeoSite.dat / geoip.metadb / ASN.mmdb / Country.mmdb / geoip.dat，支持 zip 或文件夹'
 
 function relativeName(file: File) {
   const path = (file as File & { webkitRelativePath?: string }).webkitRelativePath

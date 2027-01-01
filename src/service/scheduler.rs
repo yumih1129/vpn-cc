@@ -422,7 +422,7 @@ async fn apply_current_subscription_result(
         core.restart().await?;
     }
     let runtime_dir = crate::paths::runtime_dir();
-    if !crate::core::geo::is_ready_for(&runtime_dir, core.core_kind()) {
+    if crate::core::geo::needs_prepare_for(&runtime_dir, core.core_kind()) {
         let geo_core = core.clone();
         tokio::spawn(async move {
             match crate::core::geo::ensure_downloaded(&runtime_dir, geo_core.clone()).await {

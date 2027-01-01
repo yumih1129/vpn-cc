@@ -778,7 +778,7 @@ fn format_history_axis(at: i64, range: DelayRange) -> String {
         return String::new();
     };
     let local = stamp.with_timezone(&chrono::Local);
-    let pattern = if matches!(range, DelayRange::Hours6 | DelayRange::Hours24) {
+    let pattern = if matches!(range, DelayRange::Hours6) {
         "%m-%d %H:%M"
     } else {
         "%H:%M"

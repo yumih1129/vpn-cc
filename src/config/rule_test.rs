@@ -390,6 +390,20 @@ fn condition_match(kind: &str, payloads: &[String], context: &mut EvalContext) -
             };
             matched
         }
+        "IP-ASN" => {
+            let Some(ip) = context.target.ip else {
+                return MatchResult::Unmatched;
+            };
+            if !matches!(context.core_kind, None | Some(CoreKind::Mihomo)) {
+                return MatchResult::Unknown;
+            }
+            let geo = context.geo();
+            return match geo.asn_matches(payload, ip) {
+                Some(true) => MatchResult::Matched,
+                Some(false) => MatchResult::Unmatched,
+                None => MatchResult::Unknown,
+            };
+        }
         "IP-CIDR" | "IP-CIDR6" => context
             .target
             .ip

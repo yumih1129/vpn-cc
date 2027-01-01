@@ -1241,7 +1241,6 @@ fn normalize_trend_range(value: &str) -> Option<&'static str> {
         "1h" => Some("1h"),
         "3h" => Some("3h"),
         "6h" => Some("6h"),
-        "24h" => Some("24h"),
         _ => None,
     }
 }
@@ -1301,7 +1300,7 @@ async fn api_ui_state_set(
         Some(value) => normalize_trend_range(value)
             .ok_or_else(|| {
                 ApiError(AppError::bad_request(
-                    "质量趋势时间范围仅支持：10min / 30min / 1h / 3h / 6h / 24h",
+                    "质量趋势时间范围仅支持：10min / 30min / 1h / 3h / 6h",
                 ))
             })?
             .to_string(),

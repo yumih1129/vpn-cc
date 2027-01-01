@@ -808,7 +808,7 @@ impl ControlService {
     }
 
     pub fn prepare_geo(self: &Arc<Self>) {
-        if !geo::is_ready_for(&paths::runtime_dir(), self.core.core_kind()) {
+        if geo::needs_prepare_for(&paths::runtime_dir(), self.core.core_kind()) {
             self.spawn_geo_prepare();
         }
     }
@@ -1171,7 +1171,7 @@ impl ControlService {
             })
             .collect();
         let overall = asset::aggregate(
-            geo::files_for(kind)
+            geo::readiness_files_for(&runtime_dir, kind)
                 .iter()
                 .map(|file| asset::geo_file(&runtime_dir, &status, file)),
         );
@@ -4135,7 +4135,7 @@ impl ControlService {
             DownloadTarget::Geo => {
                 let runtime_dir = paths::runtime_dir();
                 let kind = self.core.core_kind();
-                geo::files_for(kind)
+                geo::prepare_files_for(kind)
                     .iter()
                     .map(|file| asset::geo_download_marker(&runtime_dir, file))
                     .collect()

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
-use super::mmdb::Mmdb;
+use super::mmdb::{Mmdb, MmdbKind};
+use super::parse_asn_payload;
 use crate::error::{AppError, AppResult};
 
 #[derive(Clone, Debug, Default)]
@@ -31,30 +33,89 @@ impl SiteRule {
 
 #[derive(Clone, Debug, Default)]
 pub struct GeoStore {
-    sites: Option<BTreeMap<String, SiteRule>>,
-    ips: Option<BTreeMap<String, Vec<String>>>,
-    mmdb: Option<Mmdb>,
+    runtime_dir: PathBuf,
+    sites: Arc<OnceLock<Option<BTreeMap<String, SiteRule>>>>,
+    ips: Arc<OnceLock<Option<BTreeMap<String, Vec<String>>>>>,
+    geoip: Arc<OnceLock<Option<Mmdb>>>,
+    asn: Arc<OnceLock<Option<Mmdb>>>,
 }
 
 impl GeoStore {
     pub fn load(runtime_dir: &Path) -> Self {
-        let sites = ["GeoSite.dat", "geosite.dat"].iter().find_map(|file| {
-            crate::core::geo::read_verified_geo(runtime_dir, file)
-                .and_then(|bytes| parse_geosite(&bytes).ok())
-        });
-        let ips = ["geoip.dat", "GeoIP.dat"].iter().find_map(|file| {
-            crate::core::geo::read_verified_geo(runtime_dir, file)
-                .and_then(|bytes| parse_geoip(&bytes).ok())
-        });
-        let mmdb = ["Country.mmdb", "country.mmdb"].iter().find_map(|file| {
-            crate::core::geo::read_verified_geo(runtime_dir, file)
-                .and_then(|bytes| Mmdb::parse(bytes))
-        });
-        Self { sites, ips, mmdb }
+        Self {
+            runtime_dir: runtime_dir.to_path_buf(),
+            sites: Arc::new(OnceLock::new()),
+            ips: Arc::new(OnceLock::new()),
+            geoip: Arc::new(OnceLock::new()),
+            asn: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn sites(&self) -> Option<&BTreeMap<String, SiteRule>> {
+        self.sites
+            .get_or_init(|| {
+                ["GeoSite.dat", "geosite.dat"].iter().find_map(|file| {
+                    crate::core::geo::read_verified_geo(&self.runtime_dir, file)
+                        .and_then(|bytes| parse_geosite(&bytes).ok())
+                })
+            })
+            .as_ref()
+    }
+
+    fn ips(&self) -> Option<&BTreeMap<String, Vec<String>>> {
+        self.ips
+            .get_or_init(|| {
+                ["geoip.dat", "GeoIP.dat"].iter().find_map(|file| {
+                    crate::core::geo::read_verified_geo(&self.runtime_dir, file)
+                        .and_then(|bytes| parse_geoip(&bytes).ok())
+                })
+            })
+            .as_ref()
+    }
+
+    fn geoip_db(&self) -> Option<&Mmdb> {
+        self.geoip
+            .get_or_init(|| {
+                load_mmdb(
+                    &self.runtime_dir,
+                    &["geoip.metadb", "GeoIP.metadb"],
+                    MmdbKind::MetaGeoip,
+                )
+                .or_else(|| {
+                    load_mmdb(
+                        &self.runtime_dir,
+                        &[
+                            "Country.mmdb",
+                            "country.mmdb",
+                            ".Country.mmdb.legacy",
+                            ".country.mmdb.legacy",
+                        ],
+                        MmdbKind::Country,
+                    )
+                })
+            })
+            .as_ref()
+    }
+
+    fn asn_db(&self) -> Option<&Mmdb> {
+        self.asn
+            .get_or_init(|| {
+                load_mmdb(
+                    &self.runtime_dir,
+                    &[
+                        "ASN.mmdb",
+                        "asn.mmdb",
+                        "GeoLite2-ASN.mmdb",
+                        "geolite2-asn.mmdb",
+                    ],
+                    MmdbKind::Asn,
+                )
+            })
+            .as_ref()
     }
 
     pub fn site(&self, raw: &str) -> Option<&SiteRule> {
-        let sites = self.sites.as_ref()?;
+        let sites = self.sites()?;
         for name in site_names(raw) {
             if let Some(rule) = sites.get(&name) {
                 if !rule.is_empty() {
@@ -66,7 +127,7 @@ impl GeoStore {
     }
 
     pub fn ip(&self, raw: &str) -> Option<&[String]> {
-        let ips = self.ips.as_ref()?;
+        let ips = self.ips()?;
         for name in ip_names(raw) {
             if let Some(cidrs) = ips.get(&name) {
                 if !cidrs.is_empty() {
@@ -78,17 +139,33 @@ impl GeoStore {
     }
 
     pub fn country_matches(&self, raw: &str, ip: IpAddr) -> Option<bool> {
-        let mmdb = self.mmdb.as_ref()?;
+        let mmdb = self.geoip_db()?;
         let lower = raw.trim().to_ascii_lowercase();
         let code = lower.strip_prefix("geoip:").unwrap_or(&lower).trim();
         if code.is_empty() {
             return Some(false);
         }
+        Some(mmdb.matches_geoip(ip, code))
+    }
+
+    pub fn asn_matches(&self, raw: &str, ip: IpAddr) -> Option<bool> {
+        let mmdb = self.asn_db()?;
+        let Some(number) = parse_asn_payload(raw) else {
+            return Some(false);
+        };
         Some(
-            mmdb.country_code(ip)
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(code)),
+            mmdb.autonomous_system_number(ip)
+                .is_some_and(|actual| actual == number),
         )
     }
+}
+
+fn load_mmdb(runtime_dir: &Path, files: &[&str], kind: MmdbKind) -> Option<Mmdb> {
+    files.iter().find_map(|file| {
+        crate::core::geo::read_verified_geo(runtime_dir, file)
+            .and_then(Mmdb::parse)
+            .filter(|mmdb| mmdb.kind() == kind)
+    })
 }
 
 fn site_names(raw: &str) -> Vec<String> {

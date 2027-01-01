@@ -185,7 +185,7 @@ pub fn aggregate(statuses: impl IntoIterator<Item = AssetStatus>) -> AssetStatus
 pub fn geo_overall(runtime_dir: &Path, kind: CoreKind) -> AssetStatus {
     let status = geo::status(runtime_dir);
     aggregate(
-        geo::files_for(kind)
+        geo::readiness_files_for(runtime_dir, kind)
             .iter()
             .map(|file| geo_file(runtime_dir, &status, file)),
     )
@@ -271,6 +271,8 @@ mod tests {
             geosite: false,
             mmdb: false,
             geoip: false,
+            geoip_metadb: false,
+            asn: false,
         };
         let geo_marker =
             mark_downloading(&geo_download_marker(&dir, "GeoSite.dat")).unwrap();

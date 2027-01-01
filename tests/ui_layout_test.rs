@@ -591,6 +591,28 @@ fn renders_nodes_condition_box_and_latency_sort() {
         "延迟升序应先列有值节点（升序），超时/无值节点排末尾"
     );
 
+    assert_eq!(SortMode::Default.next(), SortMode::Latency);
+    assert_eq!(SortMode::Latency.next(), SortMode::Loss);
+    assert_eq!(SortMode::Loss.next(), SortMode::Name);
+    assert_eq!(SortMode::Name.next(), SortMode::Default);
+    assert_eq!(SortMode::Loss.label(), "丢包升序");
+
+    app.nodes[0].loss_rate = Some(5.0);
+    app.nodes[1].loss_rate = Some(0.5);
+    app.nodes[2].loss_rate = None;
+    app.nodes[3].loss_rate = Some(1.0);
+    app.sort = SortMode::Loss;
+    let ordered: Vec<String> = app
+        .filtered_nodes()
+        .iter()
+        .map(|index| app.nodes[*index].name.clone())
+        .collect();
+    assert_eq!(
+        ordered,
+        vec!["慢节点", "超时节点", "无延迟", "快节点"],
+        "丢包升序应按丢包率升序，无丢包数据节点排末尾"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

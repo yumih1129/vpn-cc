@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use serde_yaml::{Mapping, Value};
 
 use crate::config::{
-    default_rules, is_geoip_rule, is_geosite_rule, normalize_rules_for_nodes, split_rule_fields,
-    validate_port, DnsOptions, NodeTags, Proxy, ProxyMode, RULE_POLICIES,
+    default_rules, is_asn_rule, is_geoip_rule, is_geosite_rule, normalize_rules_for_nodes,
+    split_rule_fields, validate_port, DnsOptions, NodeTags, Proxy, ProxyMode, RULE_POLICIES,
 };
 use crate::error::{AppError, AppResult};
 
-pub(crate) const GEOX_URLS: [(&str, &str); 3] = [
+pub(crate) const GEOX_URLS: [(&str, &str); 4] = [
     (
         "geoip",
-        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
     ),
     (
         "geosite",
@@ -20,7 +20,11 @@ pub(crate) const GEOX_URLS: [(&str, &str); 3] = [
     ),
     (
         "mmdb",
-        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/country.mmdb",
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb",
+    ),
+    (
+        "asn",
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb",
     ),
 ];
 
@@ -32,6 +36,7 @@ pub struct ConfigOptions {
     pub rules: Vec<String>,
     pub geosite_ready: bool,
     pub geoip_ready: bool,
+    pub asn_ready: bool,
     pub dns: DnsOptions,
     pub ipv6: bool,
     pub sniffer: bool,
@@ -334,15 +339,7 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
             let redirect_targets = rule_redirect_targets(&tags, &[]);
             let source: Vec<String> = source
                 .into_iter()
-                .filter(|rule| {
-                    if is_geosite_rule(rule) {
-                        options.geosite_ready
-                    } else if is_geoip_rule(rule) {
-                        options.geoip_ready
-                    } else {
-                        true
-                    }
-                })
+                .filter(|rule| rule_available(options, rule))
                 .map(|rule| rewrite_rule_node(&rule, &tags))
                 .map(|rule| {
                     if failover_active {
@@ -385,6 +382,7 @@ pub fn create_mihomo_config(proxies: &[Proxy], options: &ConfigOptions) -> AppRe
         text(format!("127.0.0.1:{controller_port}")),
     );
     root.insert(text("secret"), text(options.secret.clone()));
+    root.insert(text("geodata-mode"), Value::Bool(false));
     root.insert(text("unified-delay"), Value::Bool(true));
     root.insert(text("tcp-concurrent"), Value::Bool(true));
     root.insert(text("find-process-mode"), text("always"));
@@ -461,6 +459,12 @@ fn ensure_match_rule(mut rules: Vec<Value>) -> Vec<Value> {
     rules
 }
 
+fn rule_available(options: &ConfigOptions, rule: &str) -> bool {
+    !(is_geosite_rule(rule) && !options.geosite_ready)
+        && !(is_geoip_rule(rule) && !options.geoip_ready)
+        && !(is_asn_rule(rule) && !options.asn_ready)
+}
+
 fn generated_mihomo_rules(options: &ConfigOptions, tags: &NodeTags) -> AppResult<Vec<Value>> {
     let source = if options.rules.is_empty() {
         default_rules()
@@ -471,15 +475,7 @@ fn generated_mihomo_rules(options: &ConfigOptions, tags: &NodeTags) -> AppResult
     crate::config::validate_rules_for_core(crate::core::kind::CoreKind::Mihomo, &source)?;
     let source: Vec<String> = source
         .into_iter()
-        .filter(|rule| {
-            if is_geosite_rule(rule) {
-                options.geosite_ready
-            } else if is_geoip_rule(rule) {
-                options.geoip_ready
-            } else {
-                true
-            }
-        })
+        .filter(|rule| rule_available(options, rule))
         .map(|rule| rewrite_rule_node(&rule, tags))
         .collect();
     Ok(source.into_iter().map(text).collect())
@@ -651,7 +647,9 @@ fn create_mihomo_profile_config(
                     .rules
                     .iter()
                     .map(|rule| rule.trim())
-                    .filter(|rule| !rule.is_empty() && !rule.starts_with('#'))
+                    .filter(|rule| {
+                        !rule.is_empty() && !rule.starts_with('#') && rule_available(options, rule)
+                    })
                     .map(text)
                     .collect();
                 if edited.is_empty() {
@@ -662,6 +660,14 @@ fn create_mihomo_profile_config(
             } else if raw_rules.is_empty() {
                 generated_mihomo_rules(options, &tags)?
             } else {
+                let raw_rules: Vec<Value> = raw_rules
+                    .into_iter()
+                    .filter(|value| {
+                        value
+                            .as_str()
+                            .map_or(true, |rule| rule_available(options, rule))
+                    })
+                    .collect();
                 ensure_match_rule(raw_rules)
             }
         }
@@ -699,6 +705,7 @@ fn create_mihomo_profile_config(
         text(format!("127.0.0.1:{controller_port}")),
     );
     root.insert(text("secret"), text(options.secret.clone()));
+    root.insert(text("geodata-mode"), Value::Bool(false));
     root.insert(text("unified-delay"), Value::Bool(true));
     root.insert(text("tcp-concurrent"), Value::Bool(true));
     root.insert(text("find-process-mode"), text("always"));

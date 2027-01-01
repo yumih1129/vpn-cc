@@ -37,6 +37,7 @@ fn options(mode: ProxyMode, rules: Vec<String>) -> ConfigOptions {
         rules,
         geosite_ready: true,
         geoip_ready: true,
+        asn_ready: true,
         dns: DnsOptions::default(),
         ipv6: false,
         sniffer: false,
@@ -1412,6 +1413,9 @@ fn rule_payload_validation_covers_extended_kinds_and_logical_expressions() {
         "DOMAIN-REGEX,^[a,b]$,DIRECT",
         "DOMAIN-REGEX,^[(]$,DIRECT",
         "IP-SUFFIX,10.0.0.0/8,DIRECT",
+        "IP-ASN,13335,DIRECT",
+        "IP-ASN,AS13335,DIRECT,no-resolve",
+        "AND,((DOMAIN,a.com),(IP-ASN,13335)),PROXY",
         "AND,((DOMAIN,a.com),(NETWORK,tcp)),PROXY",
         "AND,((DOMAIN-REGEX,^[(]$),(NETWORK,tcp)),PROXY",
         "OR,((DOMAIN,a.com),(DOMAIN,b.com)),DIRECT",
@@ -1781,28 +1785,31 @@ fn unsupported_rules_fail_closed_and_ip_asn_is_not_downloaded() {
     );
     assert!(validate_rules_for_core(CoreKind::Xray, &rules).is_err());
     assert!(validate_rules_for_core(CoreKind::SingBox, &rules).is_err());
+    assert!(unsupported_rules_for_core(
+        CoreKind::Mihomo,
+        &["AND,((DOMAIN,a.com),(IP-ASN,13335)),PROXY".to_string()]
+    )
+    .is_empty());
+    assert!(
+        validate_rules_for_core(CoreKind::Mihomo, &["IP-ASN,13335,DIRECT".to_string()]).is_ok()
+    );
+    assert!(normalize_rules(&["IP-ASN,13335,DIRECT".to_string()]).is_ok());
+    assert!(rule_support(CoreKind::Mihomo).contains(&"IP-ASN"));
     assert_eq!(
-        unsupported_rules_for_core(
-            CoreKind::Mihomo,
-            &["AND,((DOMAIN,a.com),(IP-ASN,13335)),PROXY".to_string()]
-        )
-        .iter()
-        .map(|issue| issue.kind.as_str())
-        .collect::<Vec<_>>(),
+        unsupported_rules_for_core(CoreKind::Xray, &["IP-ASN,13335,DIRECT".to_string()])
+            .iter()
+            .map(|issue| issue.kind.as_str())
+            .collect::<Vec<_>>(),
         vec!["IP-ASN"]
     );
-    assert!(
-        validate_rules_for_core(CoreKind::Mihomo, &["IP-ASN,13335,DIRECT".to_string()]).is_err()
-    );
-    assert!(normalize_rules(&["IP-ASN,13335,DIRECT".to_string()]).is_err());
-    assert!(!rule_support(CoreKind::Mihomo).contains(&"IP-ASN"));
 
     let yaml = serialize_mihomo_config(
         &[sample_proxy("A")],
         &options(ProxyMode::Global, Vec::new()),
     )
     .expect("Mihomo 配置");
-    assert!(!yaml.contains("ASN.mmdb"));
+    assert!(yaml.contains("GeoLite2-ASN.mmdb"));
+    assert!(yaml.contains("geoip.metadb"));
 }
 
 #[test]

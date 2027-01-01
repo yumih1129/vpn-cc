@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Mutex;
 
+use crate::config::mmdb::{Mmdb, MmdbKind};
 use crate::core::asset;
 use crate::core::kind::CoreKind;
 use crate::error::{AppError, AppResult};
@@ -18,6 +19,8 @@ use super::MihomoCore;
 pub const GEOSITE_FILE: &str = "GeoSite.dat";
 pub const MMDB_FILE: &str = "Country.mmdb";
 pub const GEOIP_FILE: &str = "geoip.dat";
+pub const GEOIP_META_FILE: &str = "geoip.metadb";
+pub const ASN_FILE: &str = "ASN.mmdb";
 pub const XRAY_ASSET_DIR: &str = "xray-assets";
 const READY_SUFFIX: &str = ".ready";
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -35,8 +38,6 @@ const GEO_RELEASE_BASE: &str =
     "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
 const MIN_GEO_BYTES: u64 = 1024 * 1024;
 const MAX_GEO_BYTES: u64 = 100 * 1024 * 1024;
-const MMDB_TAIL_SCAN: u64 = 512 * 1024;
-const MMDB_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 const GEO_LOCK_STALE_AGE: Duration = Duration::from_secs(30);
 const PROCESS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const OFFICIAL_DIGEST_TIMEOUT: Duration = Duration::from_secs(12);
@@ -237,6 +238,8 @@ pub struct GeoStatus {
     pub geosite: bool,
     pub mmdb: bool,
     pub geoip: bool,
+    pub geoip_metadb: bool,
+    pub asn: bool,
 }
 
 impl GeoStatus {
@@ -245,17 +248,29 @@ impl GeoStatus {
             GEOSITE_FILE => self.geosite,
             MMDB_FILE => self.mmdb,
             GEOIP_FILE => self.geoip,
+            GEOIP_META_FILE => self.geoip_metadb,
+            ASN_FILE => self.asn,
             _ => false,
         }
     }
+
+    pub fn mihomo_geoip_ready(&self) -> bool {
+        self.geoip_metadb || self.mmdb
+    }
 }
 
-pub const FILES: [&str; 3] = [GEOSITE_FILE, MMDB_FILE, GEOIP_FILE];
-pub const MIHOMO_FILES: [&str; 2] = [GEOSITE_FILE, MMDB_FILE];
+pub const FILES: [&str; 5] = [
+    GEOSITE_FILE,
+    GEOIP_META_FILE,
+    ASN_FILE,
+    MMDB_FILE,
+    GEOIP_FILE,
+];
+pub const MIHOMO_FILES: [&str; 3] = [GEOSITE_FILE, GEOIP_META_FILE, ASN_FILE];
 pub const SINGBOX_FILES: [&str; 2] = [GEOSITE_FILE, GEOIP_FILE];
 pub const XRAY_FILES: [&str; 2] = [GEOSITE_FILE, GEOIP_FILE];
 
-pub fn files_for(kind: CoreKind) -> &'static [&'static str] {
+pub fn prepare_files_for(kind: CoreKind) -> &'static [&'static str] {
     match kind {
         CoreKind::Mihomo => &MIHOMO_FILES,
         CoreKind::Xray => &XRAY_FILES,
@@ -386,11 +401,106 @@ fn file_ready(runtime_dir: &Path, file: &str) -> bool {
     read_verified_geo_impl(runtime_dir, file, false).is_some()
 }
 
+const COUNTRY_MMDB_FILES: [&str; 2] = ["Country.mmdb", "country.mmdb"];
+const OTHER_MMDB_FILES: [&str; 2] = ["geoip.db", "GeoIP.db"];
+const ASN_VARIANT_FILES: [&str; 3] = ["asn.mmdb", "GeoLite2-ASN.mmdb", "geolite2-asn.mmdb"];
+
+fn legacy_backup_name(file: &str) -> String {
+    format!(".{file}.legacy")
+}
+
+fn country_mmdb_ready(runtime_dir: &Path) -> bool {
+    COUNTRY_MMDB_FILES.iter().any(|file| {
+        let backup = legacy_backup_name(file);
+        file_ready(runtime_dir, file) || file_ready(runtime_dir, &backup)
+    })
+}
+
+fn geoip_metadb_ready(runtime_dir: &Path) -> bool {
+    ["geoip.metadb", "GeoIP.metadb"]
+        .iter()
+        .any(|file| file_ready(runtime_dir, file))
+}
+
+fn asn_ready(runtime_dir: &Path) -> bool {
+    file_ready(runtime_dir, ASN_FILE)
+        || ASN_VARIANT_FILES
+            .iter()
+            .any(|file| file_ready(runtime_dir, file))
+}
+
+fn move_geo_file(runtime_dir: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    let source = file_path(runtime_dir, from);
+    let target = file_path(runtime_dir, to);
+    if target.exists() {
+        fs::remove_file(&target)?;
+    }
+    fs::rename(&source, &target)?;
+    let source_marker = ready_path(runtime_dir, from);
+    if source_marker.is_file() {
+        let target_marker = ready_path(runtime_dir, to);
+        if target_marker.exists() {
+            let _ = fs::remove_file(&target_marker);
+        }
+        fs::rename(&source_marker, &target_marker)?;
+    }
+    Ok(())
+}
+
+fn normalize_asn_filename(runtime_dir: &Path, warnings: &mut Vec<String>) {
+    if file_ready(runtime_dir, ASN_FILE) {
+        return;
+    }
+    let Some(source) = ASN_VARIANT_FILES
+        .iter()
+        .copied()
+        .find(|file| file_ready(runtime_dir, *file))
+    else {
+        return;
+    };
+    if let Err(error) = move_geo_file(runtime_dir, source, ASN_FILE) {
+        warnings.push(format!(
+            "Geo 数据规范化失败：无法将 {source} 重命名为 {ASN_FILE}（{error}）"
+        ));
+    }
+}
+
+pub fn sync_mihomo_geo_precedence(runtime_dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    normalize_asn_filename(runtime_dir, &mut warnings);
+    let prefer_metadb = geoip_metadb_ready(runtime_dir);
+    let names = COUNTRY_MMDB_FILES
+        .iter()
+        .chain(OTHER_MMDB_FILES.iter());
+    for &file in names {
+        let target = file_path(runtime_dir, file);
+        let backup_name = legacy_backup_name(file);
+        let backup = file_path(runtime_dir, &backup_name);
+        if prefer_metadb {
+            if !target.is_file() {
+                continue;
+            }
+            if let Err(error) = move_geo_file(runtime_dir, file, &backup_name) {
+                warnings.push(format!(
+                    "Geo 数据优先级同步失败：无法移出 {file}（{error}）；mihomo 可能仍读取旧 MMDB"
+                ));
+            }
+        } else if backup.is_file() && !target.exists() {
+            if let Err(error) = move_geo_file(runtime_dir, &backup_name, file) {
+                warnings.push(format!("Geo 数据回退失败：无法还原 {file}（{error}）"));
+            }
+        }
+    }
+    warnings
+}
+
 pub fn status(runtime_dir: &Path) -> GeoStatus {
     GeoStatus {
         geosite: file_ready(runtime_dir, GEOSITE_FILE),
-        mmdb: file_ready(runtime_dir, MMDB_FILE),
+        mmdb: country_mmdb_ready(runtime_dir),
         geoip: file_ready(runtime_dir, GEOIP_FILE),
+        geoip_metadb: geoip_metadb_ready(runtime_dir),
+        asn: asn_ready(runtime_dir),
     }
 }
 
@@ -401,8 +511,32 @@ pub fn is_ready(runtime_dir: &Path) -> bool {
 pub fn is_ready_for(runtime_dir: &Path, kind: CoreKind) -> bool {
     let status = status(runtime_dir);
     match kind {
-        CoreKind::Mihomo => status.geosite && status.mmdb,
+        CoreKind::Mihomo => status.geosite && status.mihomo_geoip_ready(),
         CoreKind::Xray | CoreKind::SingBox => status.geosite && status.geoip,
+    }
+}
+
+pub fn needs_prepare_for(runtime_dir: &Path, kind: CoreKind) -> bool {
+    let status = status(runtime_dir);
+    match kind {
+        CoreKind::Mihomo => !status.geosite || !status.geoip_metadb || !status.asn,
+        CoreKind::Xray | CoreKind::SingBox => !status.geosite || !status.geoip,
+    }
+}
+
+pub fn readiness_files_for(runtime_dir: &Path, kind: CoreKind) -> Vec<&'static str> {
+    match kind {
+        CoreKind::Mihomo => {
+            let status = status(runtime_dir);
+            let mut files = vec![GEOSITE_FILE];
+            if !status.geoip_metadb && status.mmdb {
+                files.push(MMDB_FILE);
+            } else {
+                files.push(GEOIP_META_FILE);
+            }
+            files
+        }
+        CoreKind::Xray | CoreKind::SingBox => prepare_files_for(kind).to_vec(),
     }
 }
 
@@ -414,8 +548,8 @@ pub fn install_hint_for(runtime_dir: &Path, kind: CoreKind) -> Option<String> {
     }
     match kind {
         CoreKind::Mihomo => {
-            if !status.mmdb {
-                missing.push(MMDB_FILE);
+            if !status.mihomo_geoip_ready() {
+                missing.push(GEOIP_META_FILE);
             }
         }
         CoreKind::Xray | CoreKind::SingBox => {
@@ -433,8 +567,16 @@ pub fn install_hint_for(runtime_dir: &Path, kind: CoreKind) -> Option<String> {
     ))
 }
 
+fn remote_file_name(file: &str) -> String {
+    if file == ASN_FILE {
+        "GeoLite2-ASN.mmdb".to_string()
+    } else {
+        file.to_ascii_lowercase()
+    }
+}
+
 fn candidates(file: &str, release_base: &str) -> Vec<(String, String)> {
-    let remote = file.to_ascii_lowercase();
+    let remote = remote_file_name(file);
     let direct = (
         "GitHub 直连".to_string(),
         format!("{release_base}/{remote}"),
@@ -584,17 +726,25 @@ fn validate_geo(file: &str, path: &Path) -> AppResult<()> {
             )));
         }
     } else if file.ends_with(".mmdb") || file.ends_with(".metadb") {
-        let mut handle = fs::File::open(path)?;
-        let scan = size.min(MMDB_TAIL_SCAN);
-        handle.seek(SeekFrom::End(-(scan as i64)))?;
-        let mut tail = vec![0u8; scan as usize];
-        handle.read_exact(&mut tail)?;
-        if !tail
-            .windows(MMDB_MARKER.len())
-            .any(|part| part == MMDB_MARKER)
-        {
+        let bytes = fs::read(path)?;
+        let mmdb = Mmdb::parse(bytes).ok_or_else(|| {
+            AppError::bad_gateway(format!("Geo 数据校验失败：{file} 不是有效的 MMDB 数据"))
+        })?;
+        let expected = if file == GEOIP_META_FILE {
+            MmdbKind::MetaGeoip
+        } else if file == ASN_FILE {
+            MmdbKind::Asn
+        } else if file == MMDB_FILE {
+            MmdbKind::Country
+        } else if file.ends_with(".metadb") {
+            MmdbKind::MetaGeoip
+        } else {
+            MmdbKind::Country
+        };
+        if mmdb.kind() != expected {
             return Err(AppError::bad_gateway(format!(
-                "Geo 数据校验失败：{file} 不是有效的 MMDB 数据"
+                "Geo 数据校验失败：{file} 数据库类型不匹配（{}）",
+                mmdb.database_type()
             )));
         }
     }
@@ -773,7 +923,7 @@ fn valid_digest(raw: &str) -> Option<String> {
 }
 
 fn release_asset_digest(value: &serde_json::Value, file: &str) -> Option<String> {
-    let target = file.to_ascii_lowercase();
+    let target = remote_file_name(file).to_ascii_lowercase();
     value
         .get("assets")?
         .as_array()?
@@ -909,7 +1059,7 @@ async fn stage_geo_file(
     let target = file_path(runtime_dir, file);
     let manual = format!(
         "也可手动下载 {} 放入 {} 并重命名为 {file} 后重试；可通过 VPN_CC_GEO_SHA256_<FILE> 固定官方摘要",
-        file.to_ascii_lowercase(),
+        remote_file_name(file),
         runtime_dir.display()
     );
     let order = match crate::install::mirror_mode() {
@@ -1046,9 +1196,16 @@ pub fn cleanup_stale_temp_files(runtime_dir: &Path) {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        let is_download_temp = ["geosite.dat.", "country.mmdb.", "geoip.dat."]
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
+        let is_download_temp = [
+            "geosite.dat.",
+            "country.mmdb.",
+            "geoip.dat.",
+            "geoip.metadb.",
+            "asn.mmdb.",
+            "geolite2-asn.mmdb.",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
             && lower.ends_with(".download");
         if !is_download_temp || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
@@ -1075,9 +1232,16 @@ fn cleanup_geo_download_temps(runtime_dir: &Path) {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        let is_geo_temp = ["geosite.dat.", "country.mmdb.", "geoip.dat."]
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
+        let is_geo_temp = [
+            "geosite.dat.",
+            "country.mmdb.",
+            "geoip.dat.",
+            "geoip.metadb.",
+            "asn.mmdb.",
+            "geolite2-asn.mmdb.",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
             && lower.ends_with(".download");
         if is_geo_temp && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             let _ = fs::remove_file(entry.path());
@@ -1087,7 +1251,7 @@ fn cleanup_geo_download_temps(runtime_dir: &Path) {
 
 pub async fn ensure_downloaded(runtime_dir: &Path, core: Arc<MihomoCore>) -> AppResult<bool> {
     let kind = core.core_kind();
-    if is_ready_for(runtime_dir, kind) {
+    if !needs_prepare_for(runtime_dir, kind) {
         return Ok(false);
     }
     let generation = PREPARE_GENERATION.load(Ordering::SeqCst);
@@ -1106,7 +1270,7 @@ pub async fn ensure_downloaded(runtime_dir: &Path, core: Arc<MihomoCore>) -> App
         Err(_) if prepare_cancelled(generation) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if is_ready_for(runtime_dir, kind) {
+    if !needs_prepare_for(runtime_dir, kind) {
         return Ok(false);
     }
     if prepare_cancelled(generation) {
@@ -1131,14 +1295,14 @@ pub async fn ensure_downloaded(runtime_dir: &Path, core: Arc<MihomoCore>) -> App
 
 pub fn spawn_prepare(runtime_dir: &Path, core: Arc<MihomoCore>) {
     let kind = core.core_kind();
-    if is_ready_for(runtime_dir, kind) {
+    if !needs_prepare_for(runtime_dir, kind) {
         return;
     }
     let dir = runtime_dir.to_path_buf();
     tokio::spawn(async move {
         match ensure_downloaded(&dir, core.clone()).await {
             Ok(true) => {
-                let files = files_for(kind).join(" / ");
+                let files = prepare_files_for(kind).join(" / ");
                 core.add_log(
                     &format!("Geo 数据已就绪（{files}）；重启核心后 GEOSITE / GEOIP 规则生效"),
                     "info",
@@ -1212,7 +1376,7 @@ async fn stage_geo_with_log(
 }
 
 async fn prepare(runtime_dir: &Path, kind: CoreKind, core: &MihomoCore) -> AppResult<()> {
-    let files = files_for(kind);
+    let files = prepare_files_for(kind);
     let pending: Vec<&'static str> = files
         .iter()
         .copied()
@@ -1516,6 +1680,8 @@ fn canonical_geo_upload_name(name: &str) -> Option<&'static str> {
         "geosite.dat" => Some(GEOSITE_FILE),
         "country.mmdb" => Some(MMDB_FILE),
         "geoip.dat" => Some(GEOIP_FILE),
+        "geoip.metadb" => Some(GEOIP_META_FILE),
+        "asn.mmdb" | "geolite2-asn.mmdb" => Some(ASN_FILE),
         _ => None,
     }
 }
@@ -1757,11 +1923,11 @@ async fn import_local_inner(
     if order.is_empty() {
         if ignored_zip {
             return Err(AppError::unprocessable(
-                "Geo 数据校验失败：未找到有效的 GeoSite.dat / Country.mmdb / geoip.dat（已忽略无效或无关压缩包）",
+                "Geo 数据校验失败：未找到有效的 GeoSite.dat / geoip.metadb / ASN.mmdb / Country.mmdb / geoip.dat（已忽略无效或无关压缩包）",
             ));
         }
         return Err(AppError::unprocessable(
-            "Geo 数据校验失败：未识别到 GeoSite.dat / Country.mmdb / geoip.dat",
+            "Geo 数据校验失败：未识别到 GeoSite.dat / geoip.metadb / ASN.mmdb / Country.mmdb / geoip.dat",
         ));
     }
 
