@@ -322,6 +322,56 @@ function LegendItem({ className, label }: { className: string; label: string }) 
   )
 }
 
+const PARTICLE_FADE_KEY_TIMES = '0;0.12;0.26;0.74;0.88;1'
+
+function FlowParticle({
+  d,
+  radius,
+  duration,
+  begin,
+  reverse = false,
+  className,
+}: {
+  d: string
+  radius: number
+  duration: string
+  begin: string
+  reverse?: boolean
+  className: string
+}) {
+  return (
+    <circle r={0} opacity={0} className={className}>
+      <animateMotion
+        path={d}
+        dur={duration}
+        begin={begin}
+        repeatCount="indefinite"
+        keyPoints={reverse ? '1;0' : undefined}
+        keyTimes={reverse ? '0;1' : undefined}
+        calcMode={reverse ? 'linear' : undefined}
+      />
+      <animate
+        attributeName="r"
+        values={`0;0;${radius};${radius};0;0`}
+        keyTimes={PARTICLE_FADE_KEY_TIMES}
+        dur={duration}
+        begin={begin}
+        repeatCount="indefinite"
+        calcMode="linear"
+      />
+      <animate
+        attributeName="opacity"
+        values="0;0;1;1;0;0"
+        keyTimes={PARTICLE_FADE_KEY_TIMES}
+        dur={duration}
+        begin={begin}
+        repeatCount="indefinite"
+        calcMode="linear"
+      />
+    </circle>
+  )
+}
+
 export function ConnectionsTopology({
   data,
   rateState,
@@ -614,37 +664,31 @@ export function ConnectionsTopology({
                     .filter((edge) => edge.flowing)
                     .map((edge) => (
                       <g key={`particles:${edge.id}`} className="pointer-events-none">
-                      {[0, 1].map((index) => (
-                        <circle key={`forward:${index}`} r={2.5} className="fill-foreground">
-                          <animateMotion
-                            path={edge.d}
-                            dur={edge.kind === 'reject' ? '2.2s' : '2.1s'}
+                        {[0, 1].map((index) => (
+                          <FlowParticle
+                            key={`forward:${index}`}
+                            d={edge.d}
+                            radius={2.5}
+                            duration={edge.kind === 'reject' ? '2.2s' : '2.1s'}
                             begin={`${index * 0.65}s`}
-                            repeatCount="indefinite"
+                            className="fill-foreground"
                           />
-                        </circle>
-                      ))}
-                      {edge.kind !== 'reject'
-                        ? [0, 1].map((index) => (
-                            <circle
-                              key={`response:${index}`}
-                              r={2.1}
-                              className="fill-chart-1"
-                            >
-                              <animateMotion
-                                path={edge.d}
-                                dur="2.8s"
+                        ))}
+                        {edge.kind !== 'reject'
+                          ? [0, 1].map((index) => (
+                              <FlowParticle
+                                key={`response:${index}`}
+                                d={edge.d}
+                                radius={2.1}
+                                duration="2.8s"
                                 begin={`${index * 0.8 + 0.35}s`}
-                                repeatCount="indefinite"
-                                keyPoints="1;0"
-                                keyTimes="0;1"
-                                calcMode="linear"
+                                reverse
+                                className="fill-chart-1"
                               />
-                            </circle>
-                          ))
-                        : null}
-                    </g>
-                  ))
+                            ))
+                          : null}
+                      </g>
+                    ))
                 : null}
             </svg>
 
