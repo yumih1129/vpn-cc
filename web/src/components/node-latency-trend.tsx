@@ -357,10 +357,10 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
               <span className="h-0.5 w-4 rounded-full bg-[#10b981]" /> 延迟
             </span>
             <span className="flex items-center gap-1">
-              <span className="h-0.5 w-4 rounded-full bg-[#ef4444]" /> 丢包
+              <span className="h-0.5 w-4 rounded-full bg-[#f59e0b]" /> 抖动
             </span>
             <span className="flex items-center gap-1">
-              <span className="h-0.5 w-4 rounded-full bg-[#f59e0b]" /> 抖动
+              <span className="h-0.5 w-4 rounded-full bg-[#ef4444]" /> 丢包
             </span>
             <span className="flex items-center gap-1">
               <span className="text-[#ef4444]">×</span> 失败

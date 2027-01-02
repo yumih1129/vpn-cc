@@ -317,9 +317,14 @@ fn latency_trend(frame: &mut Frame, area: Rect, app: &App) {
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height < 5 || inner.width == 0 {
+    if inner.height < 5 || inner.width <= 2 {
         return;
     }
+    let inner = Rect {
+        x: inner.x + 1,
+        width: inner.width - 2,
+        ..inner
+    };
     let chunks = Layout::vertical([
         Constraint::Length(2),
         Constraint::Length(1),
@@ -500,7 +505,7 @@ fn render_history_chart_header(frame: &mut Frame, area: Rect, theme: Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let legend_width = display_width("— 延迟  — 丢包  — 抖动  × 失败").min(area.width as usize) as u16;
+    let legend_width = display_width("— 延迟  — 抖动  — 丢包  × 失败").min(area.width as usize) as u16;
     let columns = Layout::horizontal([
         Constraint::Min(0),
         Constraint::Length(legend_width),
@@ -518,9 +523,9 @@ fn render_history_chart_header(frame: &mut Frame, area: Rect, theme: Theme) {
         Paragraph::new(Line::from(vec![
             Span::styled("— 延迟", Style::default().fg(TREND_DELAY_COLOR)),
             Span::raw("  "),
-            Span::styled("— 丢包", Style::default().fg(TREND_LOSS_COLOR)),
-            Span::raw("  "),
             Span::styled("— 抖动", Style::default().fg(TREND_JITTER_COLOR)),
+            Span::raw("  "),
+            Span::styled("— 丢包", Style::default().fg(TREND_LOSS_COLOR)),
             Span::raw("  "),
             Span::styled("× 失败", Style::default().fg(TREND_FAILURE_COLOR)),
         ])),
@@ -680,6 +685,34 @@ fn render_history_chart(
         .y_bounds([0.0, y_max])
         .marker(Marker::Braille)
         .paint(|ctx| {
+            ctx.draw(&Points {
+                coords: loss_points.as_slice(),
+                color: loss_color,
+            });
+            for pair in loss_points.windows(2) {
+                ctx.draw(&CanvasLine {
+                    x1: pair[0].0,
+                    y1: pair[0].1,
+                    x2: pair[1].0,
+                    y2: pair[1].1,
+                    color: loss_color,
+                });
+            }
+            ctx.layer();
+            ctx.draw(&Points {
+                coords: jitter_points.as_slice(),
+                color: jitter_color,
+            });
+            for pair in jitter_points.windows(2) {
+                ctx.draw(&CanvasLine {
+                    x1: pair[0].0,
+                    y1: pair[0].1,
+                    x2: pair[1].0,
+                    y2: pair[1].1,
+                    color: jitter_color,
+                });
+            }
+            ctx.layer();
             for segment in &delay_segments {
                 ctx.draw(&Points {
                     coords: segment.as_slice(),
@@ -695,34 +728,7 @@ fn render_history_chart(
                     });
                 }
             }
-            ctx.draw(&Points {
-                coords: jitter_points.as_slice(),
-                color: jitter_color,
-            });
-            for pair in jitter_points.windows(2) {
-                ctx.draw(&CanvasLine {
-                    x1: pair[0].0,
-                    y1: pair[0].1,
-                    x2: pair[1].0,
-                    y2: pair[1].1,
-                    color: jitter_color,
-                });
-            }
-            ctx.draw(&Points {
-                coords: loss_points.as_slice(),
-                color: loss_color,
-            });
-            for pair in loss_points.windows(2) {
-                ctx.draw(&CanvasLine {
-                    x1: pair[0].0,
-                    y1: pair[0].1,
-                    x2: pair[1].0,
-                    y2: pair[1].1,
-                    color: loss_color,
-                });
-            }
         });
-    frame.render_widget(canvas, canvas_area);
     if canvas_area.width > 0 && canvas_area.height > 0 && !failures.is_empty() {
         let span = (now.saturating_sub(start)).max(1) as f64;
         let max_x = canvas_area.width.saturating_sub(1) as f64;
@@ -738,6 +744,7 @@ fn render_history_chart(
             );
         }
     }
+    frame.render_widget(canvas, canvas_area);
     let start_label = format_history_axis(start, range);
     let end_label = format_history_axis(now, range);
     let end_label = if end_label == start_label {

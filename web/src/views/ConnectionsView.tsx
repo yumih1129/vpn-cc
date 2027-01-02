@@ -150,7 +150,6 @@ export function ConnectionsView({
   const history =
     connections.connectionHistory === true ||
     (status.core.running && status.kind === 'xray' && !connections.bytesKnown)
-  const connectionLabel = history ? '访问日志记录' : '活动连接'
   const globalMode = status.core.proxyMode === 'global'
   const coreActionDisabled =
     coreBusy !== null ||
@@ -276,7 +275,7 @@ export function ConnectionsView({
             >
               <Cable className="size-4" />
             </ItemMedia>
-            <ItemTitle className="text-sm font-normal text-muted-foreground">{connectionLabel}</ItemTitle>
+            <ItemTitle className="text-sm font-normal text-muted-foreground">活动连接</ItemTitle>
           </ItemContent>
           <ItemActions>
             <span className="font-mono text-base font-semibold tabular-nums text-amber-600 dark:text-amber-400">
@@ -332,7 +331,7 @@ export function ConnectionsView({
           <CardHeader className="shrink-0 items-center pb-2">
             <CardTitle className="flex items-center gap-2 text-base">
               <Activity className="h-4 w-4 text-muted-foreground" />
-              {history ? '访问日志历史' : '连接监控'}
+              连接列表
             </CardTitle>
             <CardAction className="self-center">
               <TabsList
