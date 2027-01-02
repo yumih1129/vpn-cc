@@ -759,20 +759,20 @@ pub fn install_hint_for(runtime_dir: &Path, _kind: CoreKind) -> Option<String> {
     let missing_base = missing_upload_names(&status, &BASE_FILES);
     if !missing_base.is_empty() {
         return Some(format!(
-            "Geo 数据不可用（缺少：{}）；请在 Geo 数据行点击下载或上传按钮补齐后重启核心可恢复",
+            "Geo 数据不可用（缺少：{}），请在 Geo 数据行点击下载或上传按钮补齐后重启核心",
             missing_base.join("、")
         ));
     }
     let missing_enhance = missing_enhance_names(&status);
     if !missing_enhance.is_empty() {
         return Some(format!(
-            "mihomo 可选增强未补齐（缺少：{}）；当前使用基础 country.mmdb 方式，可在 Geo 数据行上传补齐",
+            "mihomo 可选增强未补齐（缺少：{}），当前使用基础 country.mmdb 方式，可在 Geo 数据行上传补齐",
             missing_enhance.join("、")
         ));
     }
     if enhance_inactive(&status) {
         return Some(
-            "mihomo 可选增强文件已存在但未启用；重新上传 geoip.metadb 或 GeoLite2-ASN.mmdb 后切换为增强方式"
+            "mihomo 可选增强文件已存在但未启用，重新上传 geoip.metadb 或 GeoLite2-ASN.mmdb 后切换为增强方式"
                 .to_string(),
         );
     }
@@ -784,20 +784,20 @@ pub fn install_hint_for_cli(runtime_dir: &Path, _kind: CoreKind) -> Option<Strin
     let missing_base = missing_upload_names(&status, &BASE_FILES);
     if !missing_base.is_empty() {
         return Some(format!(
-            "Geo 数据不可用（缺少：{}）；执行 vpn-cc geo install 后重启核心可恢复",
+            "Geo 数据不可用（缺少：{}），执行 vpn-cc geo install 后重启核心",
             missing_base.join("、")
         ));
     }
     let missing_enhance = missing_enhance_names(&status);
     if !missing_enhance.is_empty() {
         return Some(format!(
-            "mihomo 可选增强未补齐（缺少：{}）；执行 vpn-cc geo install 可补齐",
+            "mihomo 可选增强未补齐（缺少：{}），执行 vpn-cc geo install 可补齐",
             missing_enhance.join("、")
         ));
     }
     if enhance_inactive(&status) {
         return Some(
-            "mihomo 可选增强文件已存在但未启用；重新上传 geoip.metadb 或 GeoLite2-ASN.mmdb 后切换为增强方式"
+            "mihomo 可选增强文件已存在但未启用，重新上传 geoip.metadb 或 GeoLite2-ASN.mmdb 后切换为增强方式"
                 .to_string(),
         );
     }
@@ -1265,7 +1265,7 @@ async fn load_geo_release(client: &reqwest::Client, files: &[&str]) -> AppResult
             Ok(raw) => {
                 let Some(digest) = valid_digest(&raw) else {
                     return Err(AppError::bad_request(format!(
-                        "环境变量 {env_key} 必须是 64 位十六进制 SHA-256 摘要"
+                        "环境变量 {env_key} 须为 64 位十六进制 SHA-256 摘要"
                     )));
                 };
                 digests.insert((*file).to_string(), digest);
@@ -1277,7 +1277,7 @@ async fn load_geo_release(client: &reqwest::Client, files: &[&str]) -> AppResult
         let env_key = geo_digest_env_key(file);
         let digest = fetch_geo_digest(client, file).await.map_err(|error| {
             AppError::bad_gateway(format!(
-                "{}；可配置 {env_key} 固定可信摘要",
+                "{}，可配置 {env_key} 固定可信摘要",
                 error.message
             ))
         })?;
@@ -1351,7 +1351,7 @@ async fn stage_geo_file(
     let temp = temp_path(runtime_dir, file);
     let target = file_path(runtime_dir, file);
     let manual = format!(
-        "也可手动下载 {} 放入 {} 并重命名为 {file} 后重试；可通过 VPN_CC_GEO_SHA256_<FILE> 固定官方摘要",
+        "也可手动下载 {} 放入 {} 并重命名为 {file} 后重试，或通过 VPN_CC_GEO_SHA256_<FILE> 固定官方摘要",
         remote_file_name(file),
         runtime_dir.display()
     );
@@ -1642,7 +1642,7 @@ pub fn spawn_prepare(runtime_dir: &Path, core: Arc<MihomoCore>) {
             Ok(true) => {
                 let files = prepare_files_for(kind).join(" / ");
                 core.add_log(
-                    &format!("Geo 数据已就绪（{files}）；重启核心后 GEOSITE / GEOIP 规则生效"),
+                    &format!("Geo 数据已就绪（{files}），重启核心后 GEOSITE / GEOIP 规则生效"),
                     "info",
                 );
             }
@@ -1846,7 +1846,7 @@ pub async fn install(
             && ready_matches_release(runtime_dir, file, &release)
         {
             println!(
-                "[geo] Geo 数据已就绪：{}；如需重装请使用 --force",
+                "[geo] Geo 数据已就绪：{}，如需重装请使用 --force",
                 file_path(runtime_dir, file).display()
             );
             continue;
@@ -2657,7 +2657,7 @@ async fn import_local_inner(
         format!("Geo 数据上传完成：{}", installed.join("、"))
     } else {
         format!(
-            "Geo 数据上传完成：已替换 {}；{} 与当前文件完全一致，未替换",
+            "Geo 数据上传完成：已替换 {}，{} 与当前文件完全一致，未替换",
             installed.join("、"),
             unchanged.join("、")
         )
@@ -2665,7 +2665,7 @@ async fn import_local_inner(
     let message = if warnings.is_empty() {
         base_message
     } else {
-        format!("{base_message}；警告：{}", warnings.join("；"))
+        format!("{base_message}，警告：{}", warnings.join("，"))
     };
     Ok(GeoImportResult {
         installed,

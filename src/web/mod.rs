@@ -201,7 +201,7 @@ impl WebExitCoordinator {
         })
         .await;
         result.map_err(|_| {
-            AppError::conflict("等待进行中的写操作结束超时，无法退出 Web 服务；请稍后重试")
+            AppError::conflict("等待进行中的写操作结束超时，无法退出 Web 服务，请稍后重试")
         })
     }
 
@@ -534,7 +534,7 @@ async fn api_web_exit(State(state): State<WebState>) -> Result<Response, ApiErro
     let message = core
         .get("message")
         .and_then(|item| item.as_str())
-        .unwrap_or("隧道网络配置已还原，核心已停止，请确认退出");
+        .unwrap_or("隧道网络配置已还原，核心已停止，Web 服务正在退出");
     let mut response = Json(json!({
         "ok": true,
         "message": message,
@@ -869,9 +869,9 @@ async fn api_storage_set(
     let outcome = crate::storage::set_storage_field(field, &payload.value, false)
         .map_err(ApiError)?;
     let message = if outcome.restart_required {
-        format!("已保存{}，重启 vpn-cc 后完全生效", outcome.field_label)
+        format!("{}已保存，重启 vpn-cc 后生效", outcome.field_label)
     } else {
-        format!("已保存{}", outcome.field_label)
+        format!("{}已保存", outcome.field_label)
     };
     Ok(Json(json!({
         "ok": true,
@@ -956,7 +956,7 @@ async fn api_core_upload(
 ) -> Result<Json<Value>, ApiError> {
     let multipart = multipart.map_err(|_| {
         ApiError(AppError::bad_request(
-            "上传请求格式错误：必须为 multipart/form-data",
+            "上传请求格式错误：须为 multipart/form-data",
         ))
     })?;
     let temp = UploadTempDir::create().map_err(ApiError)?;
@@ -970,7 +970,7 @@ async fn api_geo_upload(
 ) -> Result<Json<Value>, ApiError> {
     let multipart = multipart.map_err(|_| {
         ApiError(AppError::bad_request(
-            "上传请求格式错误：必须为 multipart/form-data",
+            "上传请求格式错误：须为 multipart/form-data",
         ))
     })?;
     let temp = UploadTempDir::create().map_err(ApiError)?;
@@ -1212,7 +1212,7 @@ pub async fn run_web_server(
         .map_err(|error| {
             if error.kind() == std::io::ErrorKind::AddrInUse {
                 AppError::conflict(format!(
-                    "Web 端口 {port} 已被占用；可关闭占用程序或使用 --web-port 指定其他端口；如由管理员/root 启动 vpn-cc，请使用相同权限执行 vpn-cc web stop"
+                    "Web 端口 {port} 已被占用，可关闭占用程序或使用 --web-port 指定其他端口，或以启动 vpn-cc 的相同权限执行 vpn-cc web stop"
                 ))
             } else {
                 AppError::internal(format!("Web 端口 {port} 启动失败：{error}"))
@@ -1383,7 +1383,7 @@ pub async fn run_web_server(
                                 let message = result
                                     .get("message")
                                     .and_then(|item| item.as_str())
-                                    .unwrap_or("隧道网络配置已还原，核心已停止");
+                                    .unwrap_or("隧道网络配置已还原，核心已停止，Web 服务正在退出");
                                 let _ = crate::store::atomic_write_json(
                                     &paths::web_stop_result_path(),
                                     &json!({

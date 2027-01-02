@@ -166,11 +166,11 @@ pub fn refresh_traffic_note(
     existing: Option<&SubscriptionTraffic>,
 ) -> String {
     if let Some(traffic) = updated {
-        format!("；{}", format_traffic_summary(Some(traffic)))
+        format!("，{}", format_traffic_summary(Some(traffic)))
     } else if existing.is_some() {
-        "；服务端未下发流量信息，已保留上次数据".to_string()
+        "，服务端未下发流量信息，已保留上次数据".to_string()
     } else {
-        "；服务端未下发流量信息".to_string()
+        "，服务端未下发流量信息".to_string()
     }
 }
 

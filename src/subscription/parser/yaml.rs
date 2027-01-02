@@ -279,7 +279,7 @@ pub(crate) fn normalize_common(mut proxy: Proxy) -> AppResult<Proxy> {
                 .is_some_and(|value| value <= u32::MAX as u64);
         if !valid {
             return Err(AppError::bad_request(
-                "节点 alterId 必须是非负整数且不超过 u32 上限",
+                "节点 alterId 须为非负整数且不超过 u32 上限",
             ));
         }
         if let Some(value) = proxy.options.get_mut("alterId") {
@@ -322,30 +322,30 @@ fn normalize_ws_options(proxy: &mut Proxy) -> AppResult<()> {
     let mut opts = match proxy.options.get("ws-opts") {
         None => serde_json::Map::new(),
         Some(serde_json::Value::Object(opts)) => opts.clone(),
-        Some(_) => return Err(AppError::bad_request("节点 ws-opts 必须是对象")),
+        Some(_) => return Err(AppError::bad_request("节点 ws-opts 须为对象")),
     };
     if let Some(value) = opts.get("path") {
         if value.as_str().is_none() {
-            return Err(AppError::bad_request("节点 ws-opts.path 必须是字符串"));
+            return Err(AppError::bad_request("节点 ws-opts.path 须为字符串"));
         }
     }
     let mut headers = match opts.get("headers") {
         None => serde_json::Map::new(),
         Some(serde_json::Value::Object(headers)) => headers.clone(),
-        Some(_) => return Err(AppError::bad_request("节点 ws-opts.headers 必须是对象")),
+        Some(_) => return Err(AppError::bad_request("节点 ws-opts.headers 须为对象")),
     };
     validate_ws_headers(&headers)?;
     if let Some(value) = proxy.options.get("ws-path") {
         let path = value
             .as_str()
-            .ok_or_else(|| AppError::bad_request("节点 ws-path 必须是字符串"))?;
+            .ok_or_else(|| AppError::bad_request("节点 ws-path 须为字符串"))?;
         opts.entry("path".to_string())
             .or_insert_with(|| json_text(path));
     }
     if let Some(value) = proxy.options.get("ws-headers") {
         let aliases = value
             .as_object()
-            .ok_or_else(|| AppError::bad_request("节点 ws-headers 必须是对象"))?;
+            .ok_or_else(|| AppError::bad_request("节点 ws-headers 须为对象"))?;
         validate_ws_headers(aliases)?;
         for (key, value) in aliases {
             if key.eq_ignore_ascii_case("host")
@@ -370,7 +370,7 @@ fn normalize_ws_options(proxy: &mut Proxy) -> AppResult<()> {
         let host = headers
             .remove(key)
             .and_then(|value| value.as_str().map(str::to_string))
-            .ok_or_else(|| AppError::bad_request("节点 WebSocket Host 必须是字符串"))?;
+            .ok_or_else(|| AppError::bad_request("节点 WebSocket Host 须为字符串"))?;
         headers.insert("Host".to_string(), json_text(host));
     }
     if !headers.is_empty() {
@@ -401,7 +401,7 @@ fn validate_transport_text(
     };
     let text = value
         .as_str()
-        .ok_or_else(|| AppError::bad_request(format!("节点 {label}.{key} 必须是字符串")))?;
+        .ok_or_else(|| AppError::bad_request(format!("节点 {label}.{key} 须为字符串")))?;
     if text.chars().count() > 4096 || text.chars().any(char::is_control) {
         return Err(AppError::bad_request(format!(
             "节点 {label}.{key} 包含非法字符"
@@ -435,7 +435,7 @@ fn validate_transport_hosts(
     };
     if !valid {
         return Err(AppError::bad_request(format!(
-            "节点 {label}.host 必须是主机名字符串或字符串数组"
+            "节点 {label}.host 须为主机名字符串或字符串数组"
         )));
     }
     Ok(())
@@ -445,25 +445,25 @@ fn normalize_transport_options(proxy: &Proxy) -> AppResult<()> {
     if let Some(value) = proxy.options.get("h2-opts") {
         let opts = value
             .as_object()
-            .ok_or_else(|| AppError::bad_request("节点 h2-opts 必须是对象"))?;
+            .ok_or_else(|| AppError::bad_request("节点 h2-opts 须为对象"))?;
         validate_transport_text(opts, "path", "h2-opts")?;
         validate_transport_hosts(opts, "h2-opts")?;
     }
     if let Some(value) = proxy.options.get("grpc-opts") {
         let opts = value
             .as_object()
-            .ok_or_else(|| AppError::bad_request("节点 grpc-opts 必须是对象"))?;
+            .ok_or_else(|| AppError::bad_request("节点 grpc-opts 须为对象"))?;
         validate_transport_text(opts, "grpc-service-name", "grpc-opts")?;
     }
     if let Some(value) = proxy.options.get("http-upgrade-opts") {
         let opts = value
             .as_object()
-            .ok_or_else(|| AppError::bad_request("节点 http-upgrade-opts 必须是对象"))?;
+            .ok_or_else(|| AppError::bad_request("节点 http-upgrade-opts 须为对象"))?;
         validate_transport_text(opts, "path", "http-upgrade-opts")?;
         validate_transport_hosts(opts, "http-upgrade-opts")?;
         if let Some(headers) = opts.get("headers") {
             let headers = headers.as_object().ok_or_else(|| {
-                AppError::bad_request("节点 http-upgrade-opts.headers 必须是对象")
+                AppError::bad_request("节点 http-upgrade-opts.headers 须为对象")
             })?;
             validate_ws_headers(headers)?;
         }
@@ -478,7 +478,7 @@ fn validate_ws_headers(headers: &serde_json::Map<String, serde_json::Value>) -> 
     for (key, value) in headers {
         let value = value
             .as_str()
-            .ok_or_else(|| AppError::bad_request("节点 WebSocket headers 值必须是字符串"))?;
+            .ok_or_else(|| AppError::bad_request("节点 WebSocket headers 值须为字符串"))?;
         if key.is_empty()
             || key.chars().count() > 128
             || value.is_empty()
@@ -515,14 +515,14 @@ fn normalize_fingerprint(proxy: &mut Proxy) -> AppResult<()> {
     if let Some(value) = proxy.options.get("client-fingerprint") {
         if !value.as_str().is_some_and(|text| !text.is_empty()) {
             return Err(AppError::bad_request(
-                "节点 client-fingerprint 必须是非空字符串",
+                "节点 client-fingerprint 须为非空字符串",
             ));
         }
     } else if let Some(value) = proxy.options.get("fingerprint") {
         let fingerprint = value
             .as_str()
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| AppError::bad_request("节点 fingerprint 必须是非空字符串"))?;
+            .ok_or_else(|| AppError::bad_request("节点 fingerprint 须为非空字符串"))?;
         proxy
             .options
             .insert("client-fingerprint".to_string(), json_text(fingerprint));
@@ -541,10 +541,10 @@ fn normalize_alpn(proxy: &mut Proxy) -> AppResult<()> {
             .iter()
             .map(|item| {
                 item.as_str()
-                    .ok_or_else(|| AppError::bad_request("节点 alpn 数组必须包含字符串"))
+                    .ok_or_else(|| AppError::bad_request("节点 alpn 数组须包含字符串"))
             })
             .collect::<AppResult<_>>()?,
-        _ => return Err(AppError::bad_request("节点 alpn 必须是字符串或字符串数组")),
+        _ => return Err(AppError::bad_request("节点 alpn 须为字符串或字符串数组")),
     };
     if values.is_empty()
         || values.len() > 16
@@ -566,13 +566,13 @@ fn normalize_insecure_options(proxy: &mut Proxy) -> AppResult<()> {
         None => false,
         Some(value) => value
             .as_bool()
-            .ok_or_else(|| AppError::bad_request("节点 skip-cert-verify 必须是布尔值"))?,
+            .ok_or_else(|| AppError::bad_request("节点 skip-cert-verify 须为布尔值"))?,
     };
     for key in ["allowInsecure", "insecure", "allow_insecure"] {
         if let Some(value) = proxy.options.get(key) {
             let value = value
                 .as_bool()
-                .ok_or_else(|| AppError::bad_request(format!("节点 {key} 必须是布尔值")))?;
+                .ok_or_else(|| AppError::bad_request(format!("节点 {key} 须为布尔值")))?;
             insecure |= value;
         }
         proxy.options.remove(key);
@@ -590,7 +590,7 @@ fn normalize_packet_encoding(proxy: &mut Proxy) -> AppResult<()> {
     if let Some(value) = proxy.options.get("packet-encoding") {
         let value = value
             .as_str()
-            .ok_or_else(|| AppError::bad_request("节点 packet-encoding 必须是字符串"))?;
+            .ok_or_else(|| AppError::bad_request("节点 packet-encoding 须为字符串"))?;
         if !matches!(value, "packetaddr" | "xudp") {
             return Err(AppError::bad_request("不支持的 packet-encoding 值"));
         }
@@ -670,7 +670,7 @@ fn validate_uuid_option(proxy: &mut Proxy, label: &str) -> AppResult<()> {
 fn validate_proxy_fields(proxy: &mut Proxy) -> AppResult<()> {
     if let Some(value) = proxy.options.get("network") {
         let Some(text) = value.as_str() else {
-            return Err(AppError::bad_request("节点 network 必须是字符串"));
+            return Err(AppError::bad_request("节点 network 须为字符串"));
         };
         let network = text.trim().to_ascii_lowercase();
         if !matches!(

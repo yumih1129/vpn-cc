@@ -69,7 +69,7 @@ fn platform_name() -> AppResult<&'static str> {
         "macos" => Ok("darwin"),
         "linux" => Ok("linux"),
         _ => Err(AppError::internal(
-            "当前平台无法自动安装；请从官方发布页下载核心并放入核心目录",
+            "当前平台无法自动安装，请从官方发布页下载核心并放入核心目录",
         )),
     }
 }
@@ -79,7 +79,7 @@ fn arch_name() -> AppResult<&'static str> {
         "x86_64" => Ok("amd64"),
         "aarch64" => Ok("arm64"),
         _ => Err(AppError::internal(
-            "当前架构无法自动安装；请从官方发布页下载核心并放入核心目录",
+            "当前架构无法自动安装，请从官方发布页下载核心并放入核心目录",
         )),
     }
 }
@@ -166,7 +166,7 @@ fn asset_file_name(
                 ("linux", "arm64") => "linux-arm64-v8a",
                 _ => {
                     return Err(AppError::internal(format!(
-                        "当前平台（{platform}/{arch}）没有可用的 Xray 安装包；请从官方发布页下载核心并放入核心目录"
+                        "当前平台（{platform}/{arch}）没有可用的 Xray 安装包，请从官方发布页下载核心并放入核心目录"
                     )));
                 }
             };
@@ -535,7 +535,7 @@ pub(crate) async fn usable_line(
     report(format!("[{label}] 线路不可用：{}", failures.join("｜")));
     report(format!("[{label}] 线路探测失败：{total} 条线路均不可用"));
     report(format!(
-        "[{label}] 提示：检查网络后重试；或设置 {MIRROR_ENV}=<镜像前缀> 指定线路（{MIRROR_ENV}=direct 表示直连）"
+        "[{label}] 提示：检查网络后重试，或设置 {MIRROR_ENV}=<镜像前缀> 指定线路（{MIRROR_ENV}=direct 表示直连）"
     ));
     report(format!("[{label}] {manual_hint}"));
     Err(AppError::bad_gateway(format!(
@@ -744,7 +744,7 @@ pub fn check_updates_message(
     let failure = (!failure_parts.is_empty()).then(|| failure_parts.join("；"));
     match (updates.is_empty(), failure) {
         (false, None) => format!("发现新版本：{}", updates.join("、")),
-        (false, Some(failure)) => format!("发现新版本：{}；{failure}", updates.join("、")),
+        (false, Some(failure)) => format!("发现新版本：{}，{failure}", updates.join("、")),
         (true, Some(failure)) => failure,
         (true, None) => "未发现可用更新".to_string(),
     }

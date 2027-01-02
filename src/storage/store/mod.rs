@@ -556,7 +556,7 @@ impl Store {
                 _ => {
                     self.settings = Settings::default();
                     self.warning = Some(
-                        "本地设置文件已变化，未隔离本次读到的损坏内容；已停止自动覆盖以保护新设置，请刷新后重试".to_string(),
+                        "本地设置文件已变化，未隔离本次读到的损坏内容，已中止自动覆盖以保护新设置，请刷新后重试".to_string(),
                     );
                     self.existed_on_disk
                         .store(current.is_ok(), std::sync::atomic::Ordering::SeqCst);
@@ -575,7 +575,7 @@ impl Store {
             self.backup_protected
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             self.warning = Some(format!(
-                "损坏设置已隔离，但清理原文件时发现文件已变化；已停止自动覆盖以保护新设置，请手动检查 {}",
+                "损坏设置已隔离，但清理原文件时发现文件已变化，已中止自动覆盖以保护新设置，请手动检查 {}",
                 self.file_path.display()
             ));
             self.existed_on_disk
@@ -607,7 +607,7 @@ impl Store {
                     backup_path.display()
                 );
                 if let Some(future_warning) = future_warning {
-                    warning.push_str(&format!("；{future_warning}"));
+                    warning.push_str(&format!("，{future_warning}"));
                 }
                 warning
             }
@@ -760,7 +760,7 @@ impl Store {
                     let mut warning =
                         format!("本地设置文件缺失，已从备份恢复：{}", backup_path.display());
                     if let Some(future_warning) = future_warning {
-                        warning.push_str(&format!("；{future_warning}"));
+                        warning.push_str(&format!("，{future_warning}"));
                     }
                     self.warning = Some(warning);
                     if let Ok(mut digest) = self.saved_digest.lock() {
@@ -960,7 +960,7 @@ impl Store {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(AppError::conflict(
-                "本地设置文件损坏且无法隔离，已禁止自动覆盖；请手动备份或修复后重启 vpn-cc",
+                "本地设置文件损坏且无法隔离，已禁止自动覆盖，请手动备份或修复后重启 vpn-cc",
             ));
         }
         if self
@@ -968,7 +968,7 @@ impl Store {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(AppError::conflict(
-                "设置文件版本高于当前程序支持的版本，已按只读模式打开；请升级 vpn-cc 后再修改设置",
+                "设置文件版本高于当前程序支持的版本，已按只读模式打开，请升级 vpn-cc 后再修改设置",
             ));
         }
         if let Some(parent) = self.file_path.parent() {

@@ -58,7 +58,7 @@ pub(super) fn active_install_blocked(
         return None;
     };
     (active_kind == kind && (state != CoreState::Stopped || busy))
-        .then(|| "请先停止当前核心，再安装、更新或重装该核心".to_string())
+        .then(|| "请先停止当前核心后再安装、更新或重装".to_string())
 }
 
 pub(super) fn background_result(
@@ -107,7 +107,7 @@ pub fn background_bootstrap(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> 
         let level = ToastLevel::Info;
         if let Some(pid) = core.historical_pid() {
             messages.push(format!(
-                "检测到已在运行的核心（PID {pid}）；按 s 可停止，或执行 vpn-cc stop"
+                "检测到核心正在运行（PID {pid}），按 s 可停止，或执行 vpn-cc stop"
             ));
         } else {
             let ready = {
@@ -118,7 +118,7 @@ pub fn background_bootstrap(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> 
             let can_start =
                 core.status().state == CoreState::Stopped && core.resolve_core_path().is_ok();
             if ready && can_start {
-                messages.push("核心未自动启动：按 s 启动核心".to_string());
+                messages.push("核心未自动启动，按 s 启动核心".to_string());
             }
         }
         background_result(level, messages.join("；"), true)
@@ -291,7 +291,7 @@ pub fn background_geo(
             Err(error) => background_result(
                 ToastLevel::Error,
                 format!(
-                    "Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据",
+                    "Geo 数据下载失败：{}，请稍后重试或上传本地 Geo 数据",
                     error.message
                 ),
                 false,
@@ -332,14 +332,14 @@ pub(super) fn background_switch_core_kind(
             format!("已切换核心类型：{}", kind.label())
         } else {
             format!(
-                "已切换核心类型：{}；核心文件{} {}，请安装核心",
+                "已切换核心类型：{}，核心文件{} {}，请安装核心",
                 kind.label(),
                 file_status.label(),
                 expected.display()
             )
         };
         if let Some(error) = &outcome.node_switch_error {
-            message.push_str(&format!("；{error}"));
+            message.push_str(&format!("，{error}"));
         }
         let failover_alert = if outcome.started {
             let store = core.store();
@@ -350,7 +350,7 @@ pub(super) fn background_switch_core_kind(
             None
         };
         if let Some(alert) = &failover_alert {
-            message.push_str(&format!("；{alert}"));
+            message.push_str(&format!("，{alert}"));
         }
         let mut result = if outcome.node_switch_error.is_some() || failover_alert.is_some() {
             background_result(ToastLevel::Error, message, true)
@@ -386,7 +386,7 @@ pub(super) fn background_start(
                 if geo_missing {
                     match crate::core::geo::ensure_downloaded(&runtime_dir, core.clone()).await {
                         Ok(_) => {
-                            message.push_str("；Geo 数据已就绪");
+                            message.push_str("，Geo 数据已就绪");
                             if let Some(note) =
                                 restart_after_geo_download(&core, &action_lock).await
                             {
@@ -394,13 +394,13 @@ pub(super) fn background_start(
                             }
                         }
                         Err(error) => message.push_str(&format!(
-                            "；Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据",
+                            "，Geo 数据下载失败：{}，请稍后重试或上传本地 Geo 数据",
                             error.message
                         )),
                     }
                 }
                 if let Some(hint) = rule_mode_geo_hint(&core) {
-                    message.push('；');
+                    message.push('，');
                     message.push_str(&hint);
                 }
                 let level = if message.contains("下载失败") || message.contains("重启核心失败")
@@ -539,7 +539,7 @@ pub(super) fn background_set_health_check_url(
             Err(error) => background_result_saved(
                 ToastLevel::Warning,
                 format!(
-                    "探测地址已保存；核心配置重载失败，请重启核心后生效：{}",
+                    "探测地址已保存，但核心配置重载失败，请重启核心后生效：{}",
                     error.message
                 ),
                 true,
@@ -596,7 +596,7 @@ pub(super) fn background_set_mode(
             Ok(mode) => {
                 let message = match rule_mode_geo_hint(&core) {
                     Some(hint) if mode == ProxyMode::Rule => {
-                        format!("代理模式已切换为 {}；{hint}", mode.label())
+                        format!("代理模式已切换为 {}，{hint}", mode.label())
                     }
                     _ => format!("代理模式已切换为 {}", mode.label()),
                 };
@@ -810,7 +810,7 @@ pub(crate) fn background_refresh_all_subscriptions(
         if urls.is_empty() {
             return background_result(
                 ToastLevel::Error,
-                "订阅列表为空；请先添加订阅".to_string(),
+                "订阅列表为空，请先添加订阅".to_string(),
                 false,
             );
         }
@@ -859,7 +859,7 @@ pub(crate) fn background_refresh_all_subscriptions(
         let message = if failed == 0 {
             format!("全部刷新完成：成功 {succeeded} 条")
         } else if succeeded == 0 {
-            format!("全部刷新失败：{failed} 条均刷新失败")
+            format!("全部刷新失败：共 {failed} 条")
         } else {
             format!("全部刷新完成：成功 {succeeded} 条，失败 {failed} 条")
         };
@@ -956,7 +956,7 @@ pub(super) fn background_delete_subscription(
             match removed {
                 Ok(_) => {
                     let previous = result.message.clone();
-                    result.message = format!("已删除订阅并切换到：{next}；{previous}");
+                    result.message = format!("已删除订阅并切换到：{next}，{previous}");
                     result.refresh = true;
                     result
                 }
@@ -976,10 +976,10 @@ pub(super) fn background_delete_subscription(
                 }
                 core.restart().await.err()
             };
-            let mut message = format!("已删除订阅：{url}；当前无订阅");
+            let mut message = format!("已删除订阅：{url}，当前无订阅");
             if let Some(error) = restart_error {
                 message.push_str(&format!(
-                    "；已清空订阅配置，但重启核心失败：{}",
+                    "，已清空订阅配置，但重启核心失败：{}",
                     error.message
                 ));
             }
@@ -1179,18 +1179,18 @@ async fn apply_subscription_result(
         ));
     }
     if config_unchanged && (is_current || !action.is_refresh()) {
-        message.push_str("；配置未变化，无需重启核心");
+        message.push_str("，配置未变化，无需重启核心");
     }
     if geo_missing {
         message.push_str(
-            "；Geo 数据不可用，已在后台开始下载（规则模式下载完成后按当前状态尝试重启核心）",
+            "，Geo 数据不可用，已在后台开始下载（规则模式下载完成后将按当前状态尝试重启核心）",
         );
     }
     let (_, mut result) = match restart_error {
         Some(error) => {
             let mut failed = background_result_saved(
                 ToastLevel::Error,
-                format!("{message}；订阅已保存，但重启核心失败：{}", error.message),
+                format!("{message}，订阅已保存，但重启核心失败：{}", error.message),
                 true,
             );
             failed.subscription_refresh_failed = action.is_refresh();
@@ -1203,7 +1203,7 @@ async fn apply_subscription_result(
     };
     if let Some(geo_result) = geo_result {
         if !geo_result.message.is_empty() {
-            result.message.push('；');
+            result.message.push('，');
             result.message.push_str(&geo_result.message);
         }
         if geo_result.level == ToastLevel::Error {

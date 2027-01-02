@@ -461,7 +461,7 @@ export function SubscriptionView({
   const refreshAllSubscriptions = () => {
     if (busy !== null) return
     if (subscriptions.length === 0) {
-      toast.error('订阅列表为空；请先添加订阅')
+      toast.error('订阅列表为空，请先添加订阅')
       return
     }
     void run('sub-refresh-all', () => api.refreshAllSubscriptions())
@@ -1541,7 +1541,7 @@ export function SubscriptionView({
         open={confirmReset}
         onOpenChange={setConfirmReset}
         title="重置分流规则？"
-        description="当前规则将被替换为默认规则（存在订阅规则时恢复订阅原始规则），此操作不可撤销。"
+        description="当前规则将被替换为默认规则（存在订阅规则时恢复订阅原始规则），此操作不可撤销"
         confirmLabel="重置规则"
         destructive
         busy={busy === 'rules-reset'}
@@ -1556,7 +1556,7 @@ export function SubscriptionView({
           if (!open) setConfirmDelete(null)
         }}
         title="删除当前订阅？"
-        description="删除后将自动切换到列表中剩余第一条订阅并拉取；若没有其它订阅，将清空当前节点与订阅配置。"
+        description="删除后将自动切换到列表中的下一条订阅并拉取，若无其他订阅，将清空当前节点与订阅配置"
         confirmLabel="删除订阅"
         destructive
         busy={confirmDelete !== null && busy === `sub-remove:${confirmDelete}`}

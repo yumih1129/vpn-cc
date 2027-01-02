@@ -528,11 +528,11 @@ async fn apply_current_subscription_result(
                 Ok(false) => {}
                 Err(error) => {
                     geo_core.add_log(
-                        &format!("Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据", error.message),
+                        &format!("Geo 数据下载失败：{}，请稍后重试或上传本地 Geo 数据", error.message),
                         "warn",
                     );
                     eprintln!(
-                        "[vpn-cc] Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据",
+                        "[vpn-cc] Geo 数据下载失败：{}，请稍后重试或上传本地 Geo 数据",
                         error.message
                     );
                 }
@@ -594,7 +594,7 @@ pub async fn refresh_all_subscriptions(
         )
     };
     if urls.is_empty() {
-        return Err(AppError::conflict("订阅列表为空；请先添加订阅"));
+        return Err(AppError::conflict("订阅列表为空，请先添加订阅"));
     }
     let mut succeeded = 0usize;
     let mut failed = 0usize;

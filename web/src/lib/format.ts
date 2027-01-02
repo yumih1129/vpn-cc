@@ -46,5 +46,5 @@ export function formatClock(value?: string | null) {
 export function errorMessage(error: unknown) {
   if (error instanceof Error) return error.message
   if (typeof error === 'string') return error
-  return '操作失败'
+  return '操作失败，请稍后重试'
 }

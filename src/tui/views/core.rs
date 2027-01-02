@@ -571,7 +571,7 @@ fn mode_line(app: &App, selected: bool, width: usize) -> Vec<Span<'static>> {
     let mut spans: Vec<Span> = vec![
         Span::styled(caret, Style::default().fg(theme.accent)),
         Span::styled(
-            "CDN模式：",
+            "CDN 模式：",
             if selected {
                 Style::default()
                     .fg(theme.accent)

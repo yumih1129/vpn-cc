@@ -190,7 +190,7 @@ pub fn normalize_storage_subdir(field: StorageField, raw: &str) -> AppResult<Str
     }
     if value.starts_with('~') || value == "." || value == "./" {
         return Err(AppError::bad_request(format!(
-            "{}必须是相对可执行文件目录的路径",
+            "{}须为相对可执行文件目录的路径",
             field.label()
         )));
     }
@@ -202,7 +202,7 @@ pub fn normalize_storage_subdir(field: StorageField, raw: &str) -> AppResult<Str
         )
     }) {
         return Err(AppError::bad_request(format!(
-            "{}必须是相对可执行文件目录的路径",
+            "{}须为相对可执行文件目录的路径",
             field.label()
         )));
     }

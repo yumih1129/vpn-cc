@@ -61,12 +61,12 @@ fn parse_ws_headers(raw: &str) -> AppResult<serde_json::Map<String, serde_json::
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
         let object = value
             .as_object()
-            .ok_or_else(|| AppError::bad_request("WebSocket headers 必须是对象"))?;
+            .ok_or_else(|| AppError::bad_request("WebSocket headers 须为对象"))?;
         if object
             .values()
             .any(|value| !value.is_string() || value.as_str().is_some_and(|text| text.is_empty()))
         {
-            return Err(AppError::bad_request("WebSocket headers 值必须是字符串"));
+            return Err(AppError::bad_request("WebSocket headers 值须为字符串"));
         }
         return Ok(object.clone());
     }
@@ -469,7 +469,7 @@ fn parse_vmess(line: &str) -> AppResult<Proxy> {
         .map(|text| {
             text.trim()
                 .parse::<u32>()
-                .map_err(|_| AppError::bad_request("VMess alterId 必须是非负整数且不超过 u32 上限"))
+                .map_err(|_| AppError::bad_request("VMess alterId 须为非负整数且不超过 u32 上限"))
         })
         .transpose()?
         .unwrap_or(0);

@@ -132,7 +132,7 @@ impl WebLock {
                         }
                         if !lock_owner_is_definitely_stale(&owner) {
                             return Err(AppError::conflict(format!(
-                                "Web 锁文件 PID {} 仍在运行，但无法确认进程身份；已拒绝创建第二实例，请手动检查锁文件后处理",
+                                "Web 锁文件 PID {} 仍在运行，但无法确认进程身份，已拒绝创建第二实例，请手动检查锁文件",
                                 owner.pid
                             )));
                         }
@@ -395,7 +395,7 @@ fn ensure_web_port_available(port: u16) -> AppResult<()> {
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(AppError::conflict(
-            format!("Web 端口 {port} 已被占用；可关闭占用程序或使用 --web-port 指定其他端口；如由管理员/root 启动 vpn-cc，请使用相同权限执行 vpn-cc web stop"),
+            format!("Web 端口 {port} 已被占用，可关闭占用程序或使用 --web-port 指定其他端口，或以启动 vpn-cc 的相同权限执行 vpn-cc web stop"),
         )),
         Err(error) => Err(AppError::internal(format!(
             "Web 端口 {port} 启动失败：{error}"
@@ -446,7 +446,7 @@ pub async fn launch(
     if let Some(info) = live_info() {
         if info.port != port {
             return Err(AppError::conflict(format!(
-                "已有 Web 服务运行在端口 {}（请求端口 {port}）；继续使用现有端口，或先执行 vpn-cc web stop",
+                "已有 Web 服务运行在端口 {}（请求端口 {port}），继续使用现有端口，或先执行 vpn-cc web stop",
                 info.port
             )));
         }
@@ -509,7 +509,7 @@ pub async fn launch(
                     });
                 }
                 return Err(AppError::conflict(format!(
-                    "已有 Web 服务运行在端口 {}（请求端口 {port}）；如需重启，请先执行 vpn-cc web stop",
+                    "已有 Web 服务运行在端口 {}（请求端口 {port}），如需重启，请先执行 vpn-cc web stop",
                     info.port
                 )));
             }
@@ -713,7 +713,7 @@ fn lock_is_old(path: &Path) -> bool {
 
 fn active_lock_conflict(pid: u32) -> AppError {
     AppError::conflict(format!(
-        "已有 Web 服务在运行（PID {pid}）；如需重启，请先执行 vpn-cc web stop"
+        "已有 Web 服务在运行（PID {pid}），如需重启，请先执行 vpn-cc web stop"
     ))
 }
 
@@ -724,7 +724,7 @@ fn missing_lock_conflict(info_path: Option<&Path>, lock_path: &Path) -> Option<A
     let info = read_info(info_path?)?;
     if info_identity_matches(&info) {
         return Some(AppError::conflict(format!(
-            "Web 信息指向仍在运行的进程（PID {}，端口 {}），但锁文件缺失；已拒绝创建第二实例，请手动确认进程和锁文件后处理",
+            "Web 信息指向仍在运行的进程（PID {}，端口 {}），但锁文件缺失，已拒绝创建第二实例，请手动确认进程和锁文件",
             info.pid, info.port
         )));
     }
@@ -793,7 +793,7 @@ fn unverified_stop_conflict(info: Option<&WebInfo>, lock_path: &Path) -> AppErro
         .map(|info| format!("PID {}、端口 {}", info.pid, info.port))
         .unwrap_or_else(|| "未知 PID、端口".to_string());
     AppError::conflict(format!(
-        "无法确认 Web 服务身份（{target}，锁文件 {}）；已拒绝强制终止，请手动确认进程、锁文件和端口后处理",
+        "无法确认 Web 服务身份（{target}，锁文件 {}），已拒绝强制终止，请手动确认进程、锁文件和端口",
         lock_path.display()
     ))
 }

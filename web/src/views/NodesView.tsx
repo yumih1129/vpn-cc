@@ -350,7 +350,7 @@ export function NodesView({
             data.config.failover.switchError ??
             data.config.failover.migrationError ??
             data.config.failover.notice ??
-            '节点故障切换异常'}
+            '节点故障切换异常，请检查节点与运行日志'}
         </div>
       )}
       <Card className="min-h-0 flex-1 flex-col gap-0 [--card-spacing:--spacing(4)]">

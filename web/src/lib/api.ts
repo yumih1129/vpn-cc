@@ -66,7 +66,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   try {
     response = await fetch(`${API_BASE}${path}`, { ...requestOptions, headers })
   } catch {
-    throw new ApiError('无法连接本地服务，请确认 vpn-cc web 正在运行', 0)
+    throw new ApiError('无法连接本地服务，请确认 vpn-cc web 已启动', 0)
   }
   let data: any = null
   try {

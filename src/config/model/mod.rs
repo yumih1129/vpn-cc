@@ -510,7 +510,7 @@ pub fn public_proxy(proxy: &Proxy, selected_node: &str) -> PublicNode {
 pub fn validate_port(value: u32, label: &str) -> AppResult<u16> {
     if !(1..=65535).contains(&value) {
         return Err(AppError::bad_request(format!(
-            "{label}必须是 1–65535 之间的整数"
+            "{label}须为 1–65535 之间的整数"
         )));
     }
     Ok(value as u16)

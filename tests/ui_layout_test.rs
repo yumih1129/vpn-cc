@@ -361,10 +361,10 @@ fn renders_formal_confirm_dialog() {
     let text = buffer_text(&terminal);
     let compact_text = compact(&text);
     for expected in [
-        "停止核心",
-        "确认停止本地代理服务？",
-        "系统代理将还原为接管前的设置，正在进行的连接会中断。",
-        "确认停止[Y/Enter]",
+        "停止核心服务",
+        "确认停止核心服务？",
+        "停止后将还原系统代理设置并中断当前活动连接",
+        "停止[Y/Enter]",
         "取消[N/Esc]",
     ] {
         assert!(
@@ -380,8 +380,8 @@ fn renders_formal_confirm_dialog() {
     for expected in [
         "重置默认规则",
         "确认重置为内置默认规则？",
-        "当前自定义的分流规则将被丢弃，且无法还原。",
-        "确认重置[Y/Enter]",
+        "当前自定义的分流规则将被丢弃，此操作不可撤销",
+        "重置[Y/Enter]",
     ] {
         assert!(
             compact_text.contains(expected),
@@ -413,9 +413,9 @@ fn stop_dialog_mentions_daemon_host() {
     let compact_text = compact(&text);
     for expected in [
         "停止后台服务",
-        "确认停止后台托管的代理服务？",
+        "确认停止后台服务？",
         "vpn-ccstart--daemon重启",
-        "确认停止[Y/Enter]",
+        "停止[Y/Enter]",
         "取消[N/Esc]",
     ] {
         assert!(

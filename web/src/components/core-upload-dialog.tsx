@@ -44,7 +44,7 @@ const CORE_SUPPORT: Record<string, string> = {
 }
 
 const GEO_SUPPORT =
-  '基础：country.mmdb / geoip.dat / geosite.dat；mihomo 可选增强：geoip.metadb + GeoLite2-ASN.mmdb；支持单独或分批上传；支持 zip / gz / tgz / tar.gz 或文件夹'
+  '基础文件：country.mmdb / geoip.dat / geosite.dat；mihomo 可选：geoip.metadb + GeoLite2-ASN.mmdb；支持单文件或分批上传，支持 zip / gz / tgz / tar.gz 或文件夹'
 
 function relativeName(file: File) {
   const path = (file as File & { webkitRelativePath?: string }).webkitRelativePath
@@ -231,9 +231,9 @@ export function CoreUploadDialog({
               <Upload className="h-5 w-5" />
             </div>
             <div className="space-y-1">
-              <div className="text-sm font-medium">拖拽文件或文件夹到此处</div>
+              <div className="text-sm font-medium">将文件或文件夹拖拽至此处</div>
               <div className="text-xs text-muted-foreground">
-                或通过按钮选择，最多 {MAX_UPLOAD_FILES} 个文件
+                或点击下方按钮选择，最多 {MAX_UPLOAD_FILES} 个文件
               </div>
             </div>
             {support && (
@@ -279,7 +279,7 @@ export function CoreUploadDialog({
           {items.length > 0 && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between px-0.5 text-xs text-muted-foreground">
-                <span>已选 {items.length} 个文件</span>
+                <span>已选择 {items.length} 个文件</span>
                 <button
                   type="button"
                   className="text-primary hover:underline disabled:opacity-50"

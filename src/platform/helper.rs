@@ -475,7 +475,7 @@ done
                 }
                 if !stderr.trim().is_empty() {
                     if !message.is_empty() {
-                        message.push_str("；");
+                        message.push_str("\n");
                     }
                     message.push_str(stderr.trim());
                 }

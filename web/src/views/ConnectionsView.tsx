@@ -101,7 +101,7 @@ function RuleCell({
           }
         />
         <TooltipContent side="bottom" align="center">
-          当前为全局代理模式，不进行规则匹配，流量固定走当前出口。
+          当前为全局代理模式，不进行规则匹配，流量固定走当前出口
         </TooltipContent>
       </Tooltip>
     )

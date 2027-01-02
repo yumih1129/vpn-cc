@@ -602,7 +602,7 @@ async fn fetch_response(
     let response = loop {
         if proxy_port.is_some() && !proxy_fallback_allowed(&parsed) {
             return Err(AppError::bad_request(
-                "代理回退重定向目标必须为公网 IP 字面量",
+                "代理回退重定向目标须为公网 IP 字面量",
             ));
         }
         let addrs = resolve_public_host(&parsed, fake_ip_ranges).await?;
@@ -730,7 +730,7 @@ fn combine_fallback_error(direct_error: &AppError, proxy_error: &AppError) -> Ap
         format!("直连与经本地代理重试均失败：{}", proxy_error.message)
     } else {
         format!(
-            "{}；经本地代理重试失败：{}",
+            "{}，经本地代理重试失败：{}",
             direct_error.message, proxy_error.message
         )
     };
@@ -754,7 +754,7 @@ fn proxy_fallback_decision(parsed: &url::Url, direct_error: &AppError) -> ProxyF
         ProxyFallbackDecision::Retry
     } else {
         ProxyFallbackDecision::Block(AppError::bad_gateway(format!(
-            "{}；域名订阅无法在代理回退中验证最终解析地址，已禁止自动代理回退",
+            "{}，域名订阅无法在代理回退中验证最终解析地址，已禁止自动代理回退",
             direct_error.message
         )))
     }

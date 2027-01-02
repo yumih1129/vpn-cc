@@ -474,7 +474,7 @@ impl SystemProxyManager {
                 BackupState::Missing => None,
                 BackupState::Corrupt(path) => {
                     return Err(AppError::internal(format!(
-                        "系统代理备份文件已损坏，已隔离为 {}；请先手动检查并恢复系统代理设置，再删除 {} 后启用",
+                        "系统代理备份文件已损坏，已隔离为 {}，请先手动检查并恢复系统代理设置，再删除 {} 后启用",
                         path.display(),
                         self.backup_path.display()
                     )));
@@ -541,7 +541,7 @@ impl SystemProxyManager {
                             if remove_error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(remove_error) => {
                             return Err(AppError::internal(format!(
-                                "无法设置系统代理：{}；原设置已还原，但备份删除失败：{}（备份保留在 {}）",
+                                "无法设置系统代理：{}，原设置已还原，但备份删除失败：{}（备份保留在 {}）",
                                 error.message,
                                 remove_error,
                                 self.backup_path.display()
@@ -554,7 +554,7 @@ impl SystemProxyManager {
                     )))
                 }
                 Err(restore_error) => Err(AppError::internal(format!(
-                    "无法设置系统代理：{}；回滚原设置也失败：{}（备份保留在 {}，可重启 vpn-cc 自动还原）",
+                    "无法设置系统代理：{}，回滚原设置也失败：{}（备份保留在 {}，可重启 vpn-cc 自动还原）",
                     error.message,
                     restore_error.message,
                     self.backup_path.display()
@@ -588,7 +588,7 @@ impl SystemProxyManager {
             BackupState::Corrupt(path) => {
                 self.enabled.store(false, Ordering::SeqCst);
                 return Err(AppError::internal(format!(
-                    "系统代理备份文件已损坏并被隔离为 {}，无法自动还原系统代理；请手动检查系统代理设置",
+                    "系统代理备份文件已损坏并被隔离为 {}，无法自动还原系统代理，请手动检查系统代理设置",
                     path.display()
                 )));
             }
@@ -623,7 +623,7 @@ impl SystemProxyManager {
             BackupState::Missing => return Ok(()),
             BackupState::Corrupt(path) => {
                 return Err(AppError::internal(format!(
-                    "系统代理备份文件已损坏并被隔离为 {}，无法自动还原系统代理；请手动检查系统代理设置",
+                    "系统代理备份文件已损坏并被隔离为 {}，无法自动还原系统代理，请手动检查系统代理设置",
                     path.display()
                 )));
             }
@@ -685,7 +685,7 @@ fn command_error(program: &str, output: &std::process::Output) -> AppError {
         .into_iter()
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
-        .join("；");
+        .join("\n");
     let status = output
         .status
         .code()

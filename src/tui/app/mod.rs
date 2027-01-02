@@ -1742,14 +1742,14 @@ impl App {
                 }
                 self.push_toast(
                     ToastLevel::Error,
-                    "尚未配置订阅地址；请先按 a 添加订阅".to_string(),
+                    "尚未配置订阅地址，请先按 a 添加订阅".to_string(),
                 );
             }
             KeyCode::Char('R') if !has_refresh_modifier(&key) => {
                 if entries.is_empty() {
                     self.push_toast(
                         ToastLevel::Error,
-                        "订阅列表为空；请先按 a 添加订阅".to_string(),
+                        "订阅列表为空，请先按 a 添加订阅".to_string(),
                     );
                 } else {
                     return vec![AppCommand::RefreshAllSubscriptions];
@@ -1803,7 +1803,7 @@ impl App {
                     }
                     self.push_toast(
                         ToastLevel::Error,
-                        "尚未配置订阅地址；请先按 a 添加订阅".to_string(),
+                        "尚未配置订阅地址，请先按 a 添加订阅".to_string(),
                     );
                 }
                 SubscriptionField::Mode => return vec![AppCommand::SetMode(self.other_mode())],
@@ -2257,18 +2257,18 @@ impl App {
                 if target_status.is_ready() {
                     let hint = match self.update_state.get(&target) {
                         Some(UpdateState::Newer { latest, .. }) => {
-                            format!("{} 已就绪，发现新版本 {latest}；按 u 更新", target.label())
+                            format!("{} 已就绪，发现新版本 {latest}，按 u 更新", target.label())
                         }
                         Some(UpdateState::UpToDate(_)) => {
                             format!("{} 已就绪且为最新版本，无需重新下载", target.label())
                         }
                         Some(UpdateState::NoVersion) => {
-                            format!("{} 已就绪（无版本号）；按 u 可重新下载", target.label())
+                            format!("{} 已就绪（无版本号），按 u 可重新下载", target.label())
                         }
                         _ if target == InstallTarget::Geo => {
-                            format!("{} 已就绪（无版本号）；按 u 可重新下载", target.label())
+                            format!("{} 已就绪（无版本号），按 u 可重新下载", target.label())
                         }
-                        _ => format!("{} 已就绪，无需重新下载；按 u 检查新版本", target.label()),
+                        _ => format!("{} 已就绪，无需重新下载，按 u 检查新版本", target.label()),
                     };
                     self.push_toast(ToastLevel::Info, hint);
                     return Vec::new();
@@ -2441,7 +2441,7 @@ impl App {
                             .unwrap_or_default();
                         self.cdn_selected =
                             (saved_index + 1).min(self.cdn_row_count().saturating_sub(1));
-                        self.push_toast(ToastLevel::Success, format!("已保存 CDN 镜像：{label}"));
+                        self.push_toast(ToastLevel::Success, format!("已添加 CDN 镜像：{label}"));
                     }
                     Err(message) => {
                         self.mirror_edit = Some(edit);
@@ -2528,7 +2528,7 @@ impl App {
         if self.status.state == CoreState::Stopped {
             return false;
         }
-        self.push_toast(ToastLevel::Error, format!("请先停止核心，再{action}"));
+        self.push_toast(ToastLevel::Error, format!("请先停止核心后再{action}"));
         true
     }
 
@@ -2582,7 +2582,7 @@ impl App {
                     },
                     Err(_) => self.push_toast(
                         ToastLevel::Error,
-                        "监听端口必须是 1–65535 之间的整数".to_string(),
+                        "监听端口须为 1–65535 之间的整数".to_string(),
                     ),
                 }
             }
@@ -2737,7 +2737,7 @@ impl App {
                 };
                 match result {
                     Ok(()) => {
-                        self.push_toast(ToastLevel::Success, "延迟探测配置已保存".to_string())
+                        self.push_toast(ToastLevel::Success, "节点探测配置已保存".to_string())
                     }
                     Err(message) => self.push_toast(ToastLevel::Error, message),
                 }
@@ -2971,12 +2971,12 @@ impl App {
                         self.invalidate_lan();
                         let message = if enabled {
                             let firewall_note = match self.lan_snapshot.firewall {
-                                crate::lan::FirewallState::Allowed => "；防火墙已放行",
+                                crate::lan::FirewallState::Allowed => "，防火墙已放行",
                                 crate::lan::FirewallState::Blocked => {
-                                    "；防火墙未放行该端口，请检查防火墙设置"
+                                    "，防火墙未放行该端口，请检查防火墙设置"
                                 }
                                 crate::lan::FirewallState::Unknown => {
-                                    "；防火墙状态未知，请确认已放行"
+                                    "，防火墙状态未知，请确认已放行"
                                 }
                             };
                             format!("局域共享已开启，重启核心后生效{firewall_note}")
@@ -3058,7 +3058,7 @@ impl App {
                             self.push_toast(
                             ToastLevel::Info,
                             format!(
-                                "核心目录已设置：{}；核心文件{} {}，请自行下载后放入核心目录，或执行 vpn-cc core install {}",
+                                "核心目录已设置：{}，核心文件{} {}，请自行下载后放入核心目录，或执行 vpn-cc core install {}",
                                 dir.display(),
                                 file_status.label(),
                                 kind.file_name(),
@@ -3084,7 +3084,7 @@ impl App {
                         self.reload_core_stamp();
                         let message = if outcome.restart_required {
                             format!(
-                                "已保存{}：{}（重启 vpn-cc 后完全生效）",
+                                "已保存{}：{}（重启 vpn-cc 后生效）",
                                 outcome.field_label, outcome.config
                             )
                         } else {

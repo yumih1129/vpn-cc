@@ -1567,7 +1567,7 @@ impl ControlService {
         let message = if was_running {
             "配置已从外部更新并重载核心"
         } else {
-            "配置已从外部更新；核心当前未运行"
+            "配置已从外部更新，核心当前未运行"
         };
         self.announce("success", message);
         Ok(json!({ "ok": true, "message": message }))
@@ -1676,7 +1676,7 @@ impl ControlService {
                     service.announce(
                         "warning",
                         &format!(
-                            "Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据",
+                            "Geo 数据下载失败：{}，请稍后重试或上传本地 Geo 数据",
                             error.message
                         ),
                     );
@@ -1695,7 +1695,7 @@ impl ControlService {
             Ok(guard) => guard,
             Err(error) => {
                 return Some(if error.code == 409 {
-                    "Geo 数据已就绪，但核心或配置操作正在进行，未自动重启；稍后请手动重启核心"
+                    "Geo 数据已就绪，但核心或配置操作正在进行，未自动重启，请稍后手动重启核心"
                         .to_string()
                 } else {
                     format!("Geo 数据已就绪，但无法重载设置：{}", error.message)
@@ -1708,7 +1708,7 @@ impl ControlService {
                 None
             }
             Err(error) => Some(format!(
-                "Geo 数据已就绪，但重启核心失败：{}；请稍后手动重启核心",
+                "Geo 数据已就绪，但重启核心失败：{}，请稍后手动重启核心",
                 error.message
             )),
         }
@@ -1760,7 +1760,7 @@ impl ControlService {
         );
         if geo_missing {
             message
-                .push_str("；Geo 数据不可用，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
+                .push_str("，Geo 数据不可用，已在后台开始下载，规则模式下载完成后将尝试自动重启核心");
         }
         self.emit_state();
         self.emit_nodes().await;
@@ -1788,7 +1788,7 @@ impl ControlService {
         if self.verify_web_exit_cleanup().await.is_ok() {
             return Ok(json!({
                 "ok": true,
-                "message": "隧道网络配置已还原，核心已停止",
+                "message": "隧道网络配置已还原，核心已停止，Web 服务正在退出",
             }));
         }
         let result = self.prepare_web_exit_inner().await?;
@@ -1861,7 +1861,7 @@ impl ControlService {
         )
         .await
         .map_err(|_| {
-            AppError::conflict("等待配置或订阅操作结束超时，无法退出 Web 服务；请稍后重试")
+            AppError::conflict("等待配置或订阅操作结束超时，无法退出 Web 服务，请稍后重试")
         })?;
         let mut row_guards = Vec::with_capacity(4);
         for target in [
@@ -1877,7 +1877,7 @@ impl ControlService {
             .await
             .map_err(|_| {
                 AppError::conflict(format!(
-                    "{} 操作仍在进行，无法退出 Web 服务；请稍后重试",
+                    "{} 操作仍在进行，无法退出 Web 服务，请稍后重试",
                     target.label()
                 ))
             })?;
@@ -1916,7 +1916,7 @@ impl ControlService {
         drop(_guard);
         Ok(json!({
             "ok": true,
-            "message": "隧道网络配置已还原，核心已停止",
+            "message": "隧道网络配置已还原，核心已停止，Web 服务正在退出",
             "core": core_value,
         }))
     }
@@ -2170,15 +2170,15 @@ impl ControlService {
             message.push_str(note);
         }
         if config_unchanged {
-            message.push_str("；配置未变化，无需重启核心");
+            message.push_str("，配置未变化，无需重启核心");
         }
         if geo_missing {
             message
-                .push_str("；Geo 数据不可用，已在后台开始下载；规则模式下载完成后会尝试自动重启核心");
+                .push_str("，Geo 数据不可用，已在后台开始下载，规则模式下载完成后将尝试自动重启核心");
         }
         let warning = restart_error.map(|error| {
             let detail = format!("订阅已保存，但重启核心失败：{}", error.message);
-            message.push_str(&format!("；{detail}"));
+            message.push_str(&format!("，{detail}"));
             detail
         });
         let restart_failed = warning.is_some();
@@ -2276,7 +2276,7 @@ impl ControlService {
                 .map(|index| settings.subscriptions[index].url.clone())
                 .ok_or_else(|| {
                     AppError::conflict(format!(
-                        "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+                        "未找到订阅：{}，可执行 vpn-cc subscription list 查看序号",
                         target.trim()
                     ))
                 })?
@@ -2297,7 +2297,7 @@ impl ControlService {
             let index = resolve_subscription_index(&settings.subscriptions, target)
                 .ok_or_else(|| {
                     AppError::conflict(format!(
-                        "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+                        "未找到订阅：{}，可执行 vpn-cc subscription list 查看序号",
                         target.trim()
                     ))
                 })?;
@@ -2343,7 +2343,7 @@ impl ControlService {
             let index = resolve_subscription_index(&settings.subscriptions, target)
                 .ok_or_else(|| {
                     AppError::conflict(format!(
-                        "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+                        "未找到订阅：{}，可执行 vpn-cc subscription list 查看序号",
                         target.trim()
                     ))
                 })?;
@@ -2396,7 +2396,7 @@ impl ControlService {
             let warned = result
                 .get("warning")
                 .is_some_and(|value| !value.is_null());
-            let message = format!("已删除订阅并切换到：{next}；{switch_message}");
+            let message = format!("已删除订阅并切换到：{next}，{switch_message}");
             self.emit_state();
             self.announce(if warned { "warning" } else { "success" }, &message);
             let mut value = result;
@@ -2418,10 +2418,10 @@ impl ControlService {
         }
         let restart_error = self.core.restart().await.err();
         drop(_guard);
-        let mut message = format!("已删除订阅：{url}；当前无订阅");
+        let mut message = format!("已删除订阅：{url}，当前无订阅");
         let warning = restart_error.map(|error| {
             let detail = format!("已清空订阅配置，但重启核心失败：{}", error.message);
-            message.push_str(&format!("；{detail}"));
+            message.push_str(&format!("，{detail}"));
             detail
         });
         self.emit_state();
@@ -2462,7 +2462,7 @@ impl ControlService {
                 let index = resolve_subscription_index(&settings.subscriptions, target)
                     .ok_or_else(|| {
                         AppError::conflict(format!(
-                            "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+                            "未找到订阅：{}，可执行 vpn-cc subscription list 查看序号",
                             target
                         ))
                     })?;
@@ -2475,7 +2475,7 @@ impl ControlService {
                 let url = store.settings().subscription_url.clone();
                 if url.is_empty() {
                     return Err(AppError::conflict(
-                        "尚未配置当前订阅；请先添加并切换订阅",
+                        "尚未配置当前订阅，请先添加并切换订阅",
                     ));
                 }
                 (url, true)
@@ -2608,16 +2608,16 @@ impl ControlService {
             );
             message.push_str(&traffic_note);
             if config_unchanged {
-                message.push_str("；配置未变化，无需重启核心");
+                message.push_str("，配置未变化，无需重启核心");
             }
             if geo_missing {
                 message.push_str(
-                    "；Geo 数据不可用，已在后台开始下载；规则模式下载完成后会尝试自动重启核心",
+                    "，Geo 数据不可用，已在后台开始下载，规则模式下载完成后将尝试自动重启核心",
                 );
             }
             let warning = restart_error.map(|error| {
                 let detail = format!("订阅已保存，但重启核心失败：{}", error.message);
-                message.push_str(&format!("；{detail}"));
+                message.push_str(&format!("，{detail}"));
                 detail
             });
             let restart_failed = warning.is_some();
@@ -2720,7 +2720,7 @@ impl ControlService {
             )
         };
         if urls.is_empty() {
-            return Err(AppError::conflict("订阅列表为空；请先添加订阅"));
+            return Err(AppError::conflict("订阅列表为空，请先添加订阅"));
         }
         let mut succeeded = 0usize;
         let mut results = Vec::new();
@@ -2810,7 +2810,7 @@ impl ControlService {
         let mut message = if failed == 0 {
             format!("全部刷新完成：成功 {succeeded} 条")
         } else if succeeded == 0 {
-            format!("全部刷新失败：{failed} 条均刷新失败")
+            format!("全部刷新失败：共 {failed} 条")
         } else {
             format!("全部刷新完成：成功 {succeeded} 条，失败 {failed} 条")
         };
@@ -2850,7 +2850,7 @@ impl ControlService {
         if mode == ProxyMode::Rule {
             if let Some(hint) = geo::install_hint_for(&paths::runtime_dir(), self.core.core_kind())
             {
-                message.push_str(&format!("；{hint}"));
+                message.push_str(&format!("，{hint}"));
             }
         }
         self.emit_state();
@@ -2969,14 +2969,14 @@ impl ControlService {
             format!("已切换核心类型：{}", kind.label())
         } else {
             format!(
-                "已切换核心类型：{}；核心文件{} {}，请安装核心",
+                "已切换核心类型：{}，核心文件{} {}，请安装核心",
                 kind.label(),
                 file_status.label(),
                 expected.display()
             )
         };
         if let Some(error) = &outcome.node_switch_error {
-            message.push_str(&format!("；{error}"));
+            message.push_str(&format!("，{error}"));
         }
         if outcome.node_switch_error.is_some() {
             self.announce("warning", &message);
@@ -3010,7 +3010,7 @@ impl ControlService {
 
     fn apply_core_dir(&self, raw: &str) -> AppResult<Value> {
         if self.core.status().state != crate::core::CoreState::Stopped {
-            return Err(AppError::conflict("请先停止核心，再修改核心目录"));
+            return Err(AppError::conflict("请先停止核心后再修改核心目录"));
         }
         let _install_lock = self.ensure_core_config_change_allowed()?;
         crate::storage::set_storage_field_unchecked(paths::StorageField::Core, raw)?;
@@ -3024,7 +3024,7 @@ impl ControlService {
             format!("核心目录已设置：{}", dir.display())
         } else {
             format!(
-                "核心目录已设置：{}；核心文件{} {}",
+                "核心目录已设置：{}，核心文件{} {}",
                 dir.display(),
                 file_status.label(),
                 expected.display()
@@ -3075,7 +3075,7 @@ impl ControlService {
         }
         if let Some(raw) = patch.core_dir.as_deref() {
             if self.core.status().state != crate::core::CoreState::Stopped {
-                return Err(AppError::conflict("请先停止核心，再修改核心目录"));
+                return Err(AppError::conflict("请先停止核心后再修改核心目录"));
             }
             if raw.contains('\n') || raw.contains('\r') {
                 return Err(AppError::bad_request("核心目录不能包含换行符"));
@@ -3223,7 +3223,7 @@ impl ControlService {
     ) -> AppResult<()> {
         crate::config::validate_port(port as u32, "监听端口")?;
         if state != CoreState::Stopped {
-            return Err(AppError::conflict("请先停止核心，再修改监听端口"));
+            return Err(AppError::conflict("请先停止核心后再修改监听端口"));
         }
         if Some(port) == web_port {
             return Err(AppError::conflict(format!(
@@ -3378,7 +3378,7 @@ impl ControlService {
                 "warning",
                 false,
                 format!(
-                    "探测地址已保存；核心配置重载失败，请重启核心后生效：{}",
+                    "探测地址已保存，但核心配置重载失败，请重启核心后生效：{}",
                     error.message
                 ),
             ),
@@ -3404,7 +3404,7 @@ impl ControlService {
             store.set_probe_settings(samples, concurrency, timeout_ms)?;
             (samples, concurrency, timeout_ms)
         };
-        let message = "延迟探测配置已保存";
+        let message = "节点探测配置已保存";
         self.emit_state();
         self.announce("success", message);
         Ok(json!({
@@ -3439,7 +3439,7 @@ impl ControlService {
             mirrors.push(url.trim().to_string());
             store.set_mirrors(&mirrors)?
         };
-        let message = format!("已追加 CDN 镜像，当前共 {} 条", saved.len());
+        let message = format!("已添加 CDN 镜像，当前共 {} 条", saved.len());
         self.emit_state();
         self.announce("success", &message);
         Ok(json!({ "ok": true, "mirrors": saved, "message": message }))
@@ -3452,7 +3452,7 @@ impl ControlService {
             let mut store = lock_store(&self.store);
             let mut mirrors = store.settings().mirrors.clone();
             let Some(index) = Self::resolve_mirror_index(&mirrors, target) else {
-                return Err(AppError::conflict(format!("未找到 CDN 镜像：{target}")));
+                return Err(AppError::conflict(format!("未找到 CDN 镜像：{target}，可执行 vpn-cc mirror list 查看序号")));
             };
             let removed = mirrors.remove(index);
             let saved = store.set_mirrors(&mirrors)?;
@@ -3999,7 +3999,7 @@ impl ControlService {
                 return Err(AppError::conflict("任务已结束，无法取消"));
             }
             if state.exited.load(Ordering::SeqCst) {
-                return Err(AppError::conflict("下载进程已结束，任务正在结案"));
+                return Err(AppError::conflict("下载进程已结束，任务正在结束"));
             }
             state.cancel.store(true, Ordering::SeqCst);
             (
@@ -4246,7 +4246,7 @@ fn download_process_alive(pid: u32, expected_start: Option<&str>) -> bool {
 const DOWNLOAD_JOBS_PENDING_MESSAGE: &str = "仍有下载任务未结束，无法退出 Web 服务";
 const CORE_NOT_STOPPED_MESSAGE: &str = "核心进程尚未停止，无法退出 Web 服务";
 const SYSTEM_PROXY_NOT_RESTORED_MESSAGE: &str =
-    "系统代理尚未确认还原，无法退出 Web 服务；请手动检查系统代理设置";
+    "系统代理尚未确认还原，无法退出 Web 服务，请手动检查系统代理设置";
 
 fn parse_stop_core_result(core: &Value, has_live_core: bool) -> StopCoreCheck {
     let message = core
@@ -4372,7 +4372,7 @@ impl ControlService {
             let status = self.core.status();
             if status.running || status.busy || status.state != CoreState::Stopped {
                 return Err(AppError::conflict(
-                    "当前核心正在使用，请先停止核心后再上传替换",
+                    "当前核心正在使用，请先停止核心后上传替换",
                 ));
             }
         }
@@ -4389,7 +4389,7 @@ impl ControlService {
             versions.insert((kind, path.clone()), Some(outcome.version.clone()));
         }
         let message = format!(
-            "{} 上传替换完成（版本 {}），临时文件已清理；启动核心后生效",
+            "{} 上传替换完成（版本 {}），临时文件已清理，启动核心后生效",
             kind.label(),
             outcome.version
         );
@@ -4415,7 +4415,7 @@ impl ControlService {
         let status = self.core.status();
         if status.running || status.busy || status.state != CoreState::Stopped {
             return Err(AppError::conflict(
-                "Geo 数据正在使用，请先停止核心后再上传替换",
+                "Geo 数据正在使用，请先停止核心后上传替换",
             ));
         }
         if self.running_job_for("geo") {
@@ -4425,7 +4425,7 @@ impl ControlService {
         let outcome = geo::import_local(&runtime_dir, files).await?;
         let mut message = outcome.message.clone();
         if !outcome.installed.is_empty() {
-            message.push_str("；启动核心后生效");
+            message.push_str("，启动核心后生效");
         }
         let level = if !outcome.warnings.is_empty()
             || (!outcome.installed.is_empty() && !outcome.unchanged.is_empty())
@@ -4460,7 +4460,7 @@ impl ControlService {
                 if status.running || status.busy || status.state != crate::core::CoreState::Stopped
                 {
                     return Err(AppError::conflict(
-                        "请先停止当前核心，再安装、更新或重装该核心",
+                        "请先停止当前核心后再安装、更新或重装",
                     ));
                 }
             }

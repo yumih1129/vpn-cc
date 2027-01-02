@@ -691,7 +691,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     if !geo_ready {
         app.push_toast(
             ToastLevel::Info,
-            "Geo 数据不可用：已在后台开始下载".to_string(),
+            "Geo 数据不可用，已在后台开始下载".to_string(),
         );
     }
 
@@ -838,7 +838,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                         control_result(
                                             ToastLevel::Error,
                                             format!(
-                                                "后台请求：核心已停止，但系统代理还原失败：{last_error}"
+                                                "核心已停止，但系统代理还原失败：{last_error}"
                                             ),
                                             true,
                                             false,
@@ -846,7 +846,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                     } else {
                                         control_result(
                                             ToastLevel::Info,
-                                            "后台请求：核心已停止，系统代理已还原".to_string(),
+                                            "核心已停止，系统代理已还原为原设置".to_string(),
                                             true,
                                             false,
                                         )
@@ -864,9 +864,9 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                             } else {
                                                 status.last_error
                                             };
-                                            format!("后台请求：核心已停止，但系统代理还原失败：{detail}")
+                                            format!("核心已停止，但系统代理还原失败：{detail}")
                                         } else {
-                                            format!("后台请求：核心已停止，但停止过程失败：{}", error.message)
+                                            format!("核心已停止，但停止过程失败：{}", error.message)
                                         }
                                     } else {
                                         error.message
@@ -942,7 +942,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                                 Ok(()) => {
                                     let mut result = control_result(
                                         ToastLevel::Info,
-                                        "外部核心切换请求已处理".to_string(),
+                                        "已应用外部核心切换".to_string(),
                                         true,
                                         true,
                                     );

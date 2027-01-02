@@ -499,7 +499,7 @@ export function ConnectionsTopology({
         <div className="text-background/70">暂无进程信息</div>
       )}
       <div className="pt-1 text-background/70">
-        连接数可相加；进程数为全局去重，同一进程可出现在多个分支或目标。
+        连接数可相加，进程数为全局去重，同一进程可出现在多个分支或目标
       </div>
     </>
   )
@@ -731,7 +731,7 @@ export function ConnectionsTopology({
                 <Badge
                   variant="outline"
                   className={NODE_BADGE}
-                  title="全局去重进程数；同一进程可出现在多个分支或目标"
+                  title="全局去重进程数，同一进程可出现在多个分支或目标"
                 >
                   {topology.processCount} 进程
                 </Badge>
@@ -973,7 +973,7 @@ export function ConnectionsTopology({
             ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <span title="连接数可相加；全局、分支、目标的进程数分别按各自范围去重，因此分组进程数之和可能大于全局进程数；拒绝连接不进入目标网络">
+            <span title="连接数可相加。全局、分支、目标的进程数分别按各自范围去重，因此分组进程数之和可能大于全局进程数。拒绝连接不进入目标网络">
               连接可相加 · 进程按分组去重
             </span>
             <span>{topology.history ? '访问日志聚合 · 约 3 秒更新' : '实时连接 · 1 秒更新'}</span>

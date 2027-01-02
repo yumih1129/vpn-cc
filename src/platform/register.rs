@@ -247,7 +247,7 @@ mod imp {
         }
         if let Some(entry) = entries.first() {
             return Err(AppError::conflict(format!(
-                "PATH 中已存在同名命令：{}（{}）；请先处理后重试",
+                "PATH 中已存在同名命令：{}（{}），请先处理后重试",
                 entry.location.display(),
                 entry.target.display()
             )));
@@ -275,7 +275,7 @@ mod imp {
             }
         }
         Err(AppError::conflict(format!(
-            "PATH 中无可写目录；请执行 sudo ln -sf \"{}\" /usr/local/bin/{BIN_NAME}，或将 ~/.local/bin 加入 PATH 后重试",
+            "PATH 中无可写目录，请执行 sudo ln -sf \"{}\" /usr/local/bin/{BIN_NAME}，或将 ~/.local/bin 加入 PATH 后重试",
             exe.display()
         )))
     }
@@ -458,7 +458,7 @@ mod imp {
         };
         if !same_path_value(&value, updated) {
             return Err(AppError::conflict(
-                "PATH 已被其他进程修改，未自动回滚以避免删除并发写入的条目；请手动检查用户 PATH",
+                "PATH 已被其他进程修改，未自动回滚以避免删除并发写入的条目，请手动检查用户 PATH",
             ));
         }
         let (_, removed) = path_without_dir(&value, directory);
@@ -527,7 +527,7 @@ mod imp {
                 method: "path",
                 location: dir,
                 target: exe.display().to_string(),
-                hint: "提示：目录已在用户 PATH 中；未写入所有权记录".to_string(),
+                hint: "提示：目录已在用户 PATH 中，未写入所有权记录".to_string(),
             });
         }
         let updated = if value.trim().is_empty() {
@@ -541,7 +541,7 @@ mod imp {
             return Err(match rollback {
                 Ok(()) => error,
                 Err(rollback) => AppError::internal(format!(
-                    "{}；同时撤销 PATH 修改失败：{}",
+                    "{}，同时撤销 PATH 修改失败：{}",
                     error.message, rollback.message
                 )),
             });
@@ -551,20 +551,20 @@ mod imp {
             method: "path",
             location: dir,
             target: exe.display().to_string(),
-            hint: "提示：已追加至用户 PATH；重新打开终端后生效".to_string(),
+            hint: "提示：已追加至用户 PATH，重新打开终端后生效".to_string(),
         })
     }
 
     pub fn remove(exe: &Path) -> AppResult<RemoveOutcome> {
         let Some(record) = read_ownership()? else {
             return Err(AppError::conflict(
-                "未找到 PATH 所有权记录；为保护原有 PATH，已拒绝修改。请手动确认后处理",
+                "未找到 PATH 所有权记录，为保护原有 PATH，已拒绝修改，请手动确认后处理",
             ));
         };
         let owned = owned_entries(&record, exe);
         if owned.is_empty() {
             return Err(AppError::conflict(
-                "未找到当前可执行文件的 PATH 所有权记录；为保护原有 PATH，已拒绝修改",
+                "未找到当前可执行文件的 PATH 所有权记录，为保护原有 PATH，已拒绝修改",
             ));
         }
         let Some((kind, value)) = query_user_path()? else {

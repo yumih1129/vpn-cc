@@ -199,7 +199,7 @@ async fn ensure_geo_after_start(
         .await
         .map_err(|error| {
             AppError::bad_gateway(format!(
-                "Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
+                "Geo 数据下载失败：{}，可执行 vpn-cc geo install 重试",
                 error.message
             ))
         })?;
@@ -207,7 +207,7 @@ async fn ensure_geo_after_start(
     if rule && core.status().state == CoreState::Running {
         core.restart().await.map_err(|error| {
             AppError::bad_gateway(format!(
-                "Geo 数据已就绪，但重启核心失败：{}；请重启核心使 GEOSITE / GEOIP 规则生效",
+                "Geo 数据已就绪，但重启核心失败：{}，请重启核心使 GEOSITE / GEOIP 规则生效",
                 error.message
             ))
         })?;
@@ -405,7 +405,7 @@ fn resolve_subscription_url(
     let settings = guard.settings();
     let Some(index) = resolve_subscription_index(&settings.subscriptions, target) else {
         return Err(AppError::conflict(format!(
-            "未找到订阅：{}；可执行 vpn-cc subscription list 查看序号",
+            "未找到订阅：{}，可执行 vpn-cc subscription list 查看序号",
             target.trim()
         )));
     };
@@ -586,12 +586,12 @@ async fn serve_daemon(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppRes
                     Err(shutdown_error) => format!("重试清理失败：{}", shutdown_error.message),
                 };
                 return Err(AppError::internal(format!(
-                    "写入守护进程信息失败：{}；核心停止失败：{}；{}",
+                    "写入守护进程信息失败：{}，核心停止失败：{}，{}",
                     error.message, stop_error.message, cleanup
                 )));
             }
             return Err(AppError::internal(format!(
-                "写入守护进程信息失败：{}；核心已停止并还原系统代理",
+                "写入守护进程信息失败：{}，核心已停止并还原系统代理",
                 error.message
             )));
         }
@@ -827,18 +827,18 @@ fn report_web_start(
         return Ok(());
     }
     if already_running {
-        println!("Web 控制台已在后台运行（PID {}）", info.pid);
+        println!("Web 服务已在后台运行（PID {}）", info.pid);
     } else {
-        println!("Web 控制台已在后台启动（PID {}）", info.pid);
+        println!("Web 服务已在后台启动（PID {}）", info.pid);
     }
     println!("访问地址：{open_url}");
     println!("日志文件：{}", info.log_path);
     if no_open {
         println!("已禁用自动打开浏览器，请手动访问上述地址");
     } else if opened {
-        println!("已尝试打开系统默认浏览器");
+        println!("已请求打开系统默认浏览器");
     } else {
-        println!("未能自动打开浏览器，请手动访问上述地址");
+        println!("无法自动打开浏览器，请手动访问上述地址");
     }
     println!("停止服务：vpn-cc web stop");
     Ok(())
@@ -897,7 +897,7 @@ async fn start_web_command(
     if let Some(info) = crate::web::launch::live_info() {
         if web_port.is_some_and(|requested| requested != info.port) {
             return Err(AppError::conflict(format!(
-                "已有 Web 服务运行在端口 {}（请求端口 {}）；继续使用现有端口，或先执行 vpn-cc web stop",
+                "已有 Web 服务运行在端口 {}（请求端口 {}），继续使用现有端口，或先执行 vpn-cc web stop",
                 info.port,
                 web_port.unwrap_or(info.port)
             )));
@@ -1026,7 +1026,7 @@ async fn start_background(
             }));
         } else {
             println!(
-                "核心已在其他 vpn-cc 进程中运行（PID {}）；如需后台运行，请先执行 vpn-cc stop",
+                "核心已在其他 vpn-cc 进程中运行（PID {}），如需后台运行，请先执行 vpn-cc stop",
                 status
                     .pid
                     .map(|pid| pid.to_string())
@@ -1359,7 +1359,7 @@ async fn probe_config_command(
     }
     if changed {
         if let Some(warning) = url_warning {
-            println!("节点探测配置已保存；{warning}");
+            println!("节点探测配置已保存，{warning}");
         } else if url_reloaded {
             println!("节点探测配置已保存，核心配置已重载");
         } else {
@@ -2161,7 +2161,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 if json {
                     print_json(&json!({ "ok": true, "mirrors": saved }));
                 } else {
-                    println!("已追加 CDN 镜像，当前共 {} 条：", saved.len());
+                    println!("已添加 CDN 镜像，当前共 {} 条：", saved.len());
                     for (index, mirror) in saved.iter().enumerate() {
                         println!("  {}. {}", index + 1, mirror);
                     }
@@ -2175,7 +2175,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 };
                 let Some(index) = resolve_mirror_index(&mirrors, &target) else {
                     return Err(AppError::conflict(format!(
-                        "未找到 CDN 镜像：{target}；可执行 vpn-cc mirror list 查看序号"
+                        "未找到 CDN 镜像：{target}，可执行 vpn-cc mirror list 查看序号"
                     )));
                 };
                 let removed = mirrors.remove(index);
@@ -2423,7 +2423,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         "subscriptions": [],
                     }));
                 } else {
-                    println!("已删除订阅：{url}；当前无订阅");
+                    println!("已删除订阅：{url}，当前无订阅");
                     for warning in &warnings {
                         println!("警告：{warning}");
                     }
@@ -2473,7 +2473,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         };
                         if url.is_empty() {
                             return Err(AppError::conflict(
-                                "未配置当前订阅，请先执行 vpn-cc subscription add <url>",
+                                "尚未配置当前订阅，请先添加并切换订阅",
                             ));
                         }
                         (url, true)
@@ -2520,7 +2520,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     }));
                 } else {
                     println!(
-                        "订阅已刷新：{url}（{} 个节点，跳过 {} 个；未切换当前订阅）",
+                        "订阅已刷新：{url}（{} 个节点，跳过 {} 个，未切换当前订阅）",
                         result.proxies.len(),
                         result.skipped.len()
                     );
@@ -2535,13 +2535,13 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         Some(target) => resolve_subscription_index(&settings.subscriptions, target)
                             .ok_or_else(|| {
                                 AppError::conflict(format!(
-                                    "未找到订阅：{target}；可执行 vpn-cc subscription list 查看序号"
+                                    "未找到订阅：{target}，可执行 vpn-cc subscription list 查看序号"
                                 ))
                             })?,
                         None => {
                             if settings.subscription_url.trim().is_empty() {
                                 return Err(AppError::conflict(
-                                    "未配置当前订阅，请先执行 vpn-cc subscription add <url>",
+                                    "尚未配置当前订阅，请先添加并切换订阅",
                                 ));
                             }
                             settings
@@ -2929,7 +2929,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 if json {
                     print_json(&json!({ "ok": true, "count": saved.len(), "rules": saved }));
                 } else {
-                    println!("分流规则已更新，共 {} 条", saved.len());
+                    println!("分流规则已保存，共 {} 条", saved.len());
                 }
                 Ok(())
             }
@@ -2953,7 +2953,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         && (status.busy || status.state != CoreState::Stopped)
                     {
                         return Err(AppError::conflict(
-                            "请先停止当前核心，再安装、更新或重装该核心",
+                            "请先停止当前核心后再安装、更新或重装",
                         ));
                     }
                 }
@@ -3023,7 +3023,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     println!("{}", path.display());
                     if !file_status.is_ready() {
                         eprintln!(
-                            "提示：核心文件{}；可执行 vpn-cc core install {}",
+                            "提示：核心文件{}，可执行 vpn-cc core install {}",
                             file_status.label(),
                             kind.label()
                         );
@@ -3100,7 +3100,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     println!("已切换核心类型：{}", parsed.label());
                     if !file_status.is_ready() {
                         println!(
-                            "核心文件{} {}；请自行下载后放入 {}，或执行 vpn-cc core install {}",
+                            "核心文件{} {}，请自行下载后放入 {}，或执行 vpn-cc core install {}",
                             file_status.label(),
                             expected.display(),
                             paths::core_dir().display(),
@@ -3135,7 +3135,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 }
                 Some(raw) => {
                     if core.status().state != CoreState::Stopped {
-                        return Err(AppError::conflict("请先停止核心，再修改核心目录"));
+                        return Err(AppError::conflict("请先停止核心后再修改核心目录"));
                     }
                     let _install_lock = acquire_all_core_install_guard("修改核心目录")?;
                     crate::storage::set_storage_field_unchecked(
@@ -3158,7 +3158,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         println!("核心目录已设置：{}", dir.display());
                         if !file_status.is_ready() {
                             println!(
-                                "核心文件{} {}；请自行下载后放入核心目录，或执行 vpn-cc core install {}",
+                                "核心文件{} {}，请自行下载后放入核心目录，或执行 vpn-cc core install {}",
                                 file_status.label(),
                                 expected.display(),
                                 kind.label()
@@ -3185,10 +3185,10 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                             .collect::<Vec<_>>(),
                     }));
                 } else if installed.is_empty() {
-                    println!("[geo] Geo 数据已就绪，无需下载；如需重装请使用 --force");
+                    println!("[geo] Geo 数据已就绪，无需下载，如需重装请使用 --force");
                 } else {
                     println!(
-                        "[geo] 下载完成：{} 个文件；重启核心后 GEOSITE / GEOIP 规则生效",
+                        "[geo] 下载完成：{} 个文件，重启核心后 GEOSITE / GEOIP 规则生效",
                         installed.len()
                     );
                 }

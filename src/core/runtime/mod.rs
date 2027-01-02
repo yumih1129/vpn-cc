@@ -823,7 +823,7 @@ impl MihomoCore {
     fn ensure_system_proxy_restored(&self) -> AppResult<()> {
         if self.system_proxy.status().enabled {
             return Err(AppError::internal(
-                "系统代理尚未确认还原，无法退出 Web 服务；请手动检查系统代理设置",
+                "系统代理尚未确认还原，无法退出 Web 服务，请手动检查系统代理设置",
             ));
         }
         Ok(())
@@ -1478,7 +1478,7 @@ impl MihomoCore {
     fn write_session(&self, session: &Session) -> AppResult<()> {
         crate::store::atomic_write_json(&self.session_path, session).map_err(|error| {
             AppError::internal(format!(
-                "写入核心会话文件失败：{}；为避免失去多实例保护，已取消本次启动",
+                "写入核心会话文件失败：{}，为避免失去多实例保护，已取消本次启动",
                 error.message
             ))
         })
@@ -1531,7 +1531,7 @@ impl MihomoCore {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(AppError::internal(format!(
-                "删除核心会话文件失败：{}；文件可能仍包含控制密钥，请手动检查 {}",
+                "删除核心会话文件失败：{}，文件可能仍包含控制密钥，请手动检查 {}",
                 error,
                 self.session_path.display()
             ))),
@@ -1899,7 +1899,7 @@ impl MihomoCore {
             (owned.0, self.controller_port)
         };
         if secret.is_empty() {
-            return Err(AppError::conflict("请先启动本地代理"));
+            return Err(AppError::conflict("请先启动本地代理服务"));
         }
         Ok(Controller::with_client_gate(
             controller_port,
@@ -1915,14 +1915,14 @@ impl MihomoCore {
             return Ok(());
         }
         if self.core_kind() == CoreKind::Xray {
-            return Err(AppError::conflict("请先启动本地代理"));
+            return Err(AppError::conflict("请先启动本地代理服务"));
         }
         let controller = self.controller()?;
         controller
             .get("/version", Duration::from_millis(800))
             .await
             .map(|_| ())
-            .map_err(|_| AppError::conflict("请先启动本地代理"))
+            .map_err(|_| AppError::conflict("请先启动本地代理服务"))
     }
 
     fn ensure_node(&self, name: &str) -> AppResult<()> {
@@ -1946,7 +1946,7 @@ impl MihomoCore {
             return Err(AppError::conflict("vpn-cc 正在退出，无法启动核心"));
         }
         if !self.is_running() && lock_store(&self.store).settings().proxies.is_empty() {
-            return Err(AppError::conflict("请先导入订阅，再启动代理"));
+            return Err(AppError::conflict("请先导入订阅后再启动代理"));
         }
         if self.needs_tun_helper_start() {
             crate::helper::start_tun_daemon()?;
@@ -2028,7 +2028,7 @@ impl MihomoCore {
                     if let Err(cleanup_error) = self.stop_child().await {
                         cleanup_failed = true;
                         error = AppError::internal(format!(
-                            "{}；启动失败后的核心清理失败：{}",
+                            "{}，启动失败后的核心清理失败：{}",
                             error.message, cleanup_error.message
                         ));
                     }
@@ -2084,7 +2084,7 @@ impl MihomoCore {
         if let Some(session) = self.live_session() {
             if self.owner_alive(&session) {
                 return Err(AppError::conflict(format!(
-                    "另一个 vpn-cc 进程（PID {}）正在运行核心；请先停止该进程或执行 vpn-cc stop",
+                    "另一个 vpn-cc 进程（PID {}）正在运行核心，请先停止该进程或执行 vpn-cc stop",
                     session.owner_pid
                 )));
             }
@@ -2108,7 +2108,7 @@ impl MihomoCore {
         let kind = settings.core_type;
         let proxies = settings.proxies.clone();
         if proxies.is_empty() {
-            return Err(AppError::conflict("请先导入订阅，再启动代理"));
+            return Err(AppError::conflict("请先导入订阅后再启动代理"));
         }
         let default_node = settings.selected_node.clone();
         let backup_node = settings.backup_node.clone();
@@ -2214,7 +2214,7 @@ impl MihomoCore {
         };
         if kind == CoreKind::Xray && crate::config::xray::has_no_resolve_rules(&rules) {
             self.add_log(
-                "Xray 不支持逐规则 no-resolve；本次按 IPIfNonMatch 全局解析语义运行，含 no-resolve 的 IP 规则可能额外触发 DNS",
+                "Xray 不支持逐规则 no-resolve，本次按 IPIfNonMatch 全局解析语义运行，含 no-resolve 的 IP 规则可能额外触发 DNS",
                 "warn",
             );
         }
@@ -2286,7 +2286,7 @@ impl MihomoCore {
                         let geoip_skipped = rules.iter().filter(|rule| is_geoip_rule(rule)).count();
                         self.add_log(
                             &format!(
-                                "xray Geo 资源准备失败：{}；本次启动临时忽略 {geosite_skipped} 条 GEOSITE 与 {geoip_skipped} 条 GEOIP 规则",
+                                "xray Geo 资源准备失败：{}，本次启动临时忽略 {geosite_skipped} 条 GEOSITE 与 {geoip_skipped} 条 GEOIP 规则",
                                 error.message
                             ),
                             "warn",
@@ -2311,12 +2311,12 @@ impl MihomoCore {
                 });
                 if !geosite_source && !geoip_source {
                     self.add_log(
-                        "xray Geo 数据不可用，已在后台下载；本次启动暂时忽略 GEOSITE / GEOIP 规则",
+                        "xray Geo 数据不可用，已在后台下载，本次启动暂时忽略 GEOSITE / GEOIP 规则",
                         "warn",
                     );
                 } else if !(geosite_source && geoip_source) {
                     self.add_log(
-                        "xray Geo 数据部分就绪，已在后台补齐未就绪文件；本次先启用已就绪规则",
+                        "xray Geo 数据部分就绪，已在后台补齐未就绪文件，本次先启用已就绪规则",
                         "warn",
                     );
                 }
@@ -2362,7 +2362,7 @@ impl MihomoCore {
             && (dns.domestic.len() > 1 || dns.foreign.len() > 1)
         {
             self.add_log(
-                "sing-box 1.12 不支持同一 DNS 上游组配置多个服务器；本次启动仅使用每组首个上游，请升级至 1.14+ 以保留全部上游",
+                "sing-box 1.12 不支持同一 DNS 上游组配置多个服务器，本次启动仅使用每组首个上游，请升级至 1.14+ 以保留全部上游",
                 "warn",
             );
             singbox_dns.domestic.truncate(1);
@@ -2612,7 +2612,7 @@ impl MihomoCore {
                 },
                 Err(error) => self.add_log(
                     &format!(
-                        "系统代理未接管（不影响代理运行）：{}；可手动把 HTTP/SOCKS 代理指向 127.0.0.1:{mixed_port}",
+                        "系统代理未接管（不影响代理运行）：{}，可手动将 HTTP/SOCKS 代理指向 127.0.0.1:{mixed_port}",
                         error.message
                     ),
                     "warn",
@@ -2857,7 +2857,7 @@ impl MihomoCore {
                     inner.last_error = "核心连续异常退出，已停止自动重启".to_string();
                     drop(inner);
                     this.add_log(
-                        "核心连续异常退出，已停止自动重启；请检查日志后手动启动",
+                        "核心连续异常退出，已停止自动重启，请检查日志后手动启动",
                         "error",
                     );
                     this.emit_status();
@@ -2951,7 +2951,7 @@ impl MihomoCore {
 
     fn legacy_core_manual_error(&self, pid: u32) -> AppError {
         AppError::conflict(format!(
-            "检测到旧版核心会话（PID {pid}）缺少可验证的进程启动标识，且无法通过会话文件时间与核心路径确认身份；已停止自动停止或清理以避免误杀。请确认 PID {pid} 为本机 vpn-cc 核心后手动结束该进程，并删除会话文件 {} 后重试",
+            "检测到旧版核心会话（PID {pid}）缺少可验证的进程启动标识，且无法通过会话文件时间与核心路径确认身份，已停止自动清理以避免误停，请确认 PID {pid} 为本机 vpn-cc 核心后手动结束该进程，并删除会话文件 {} 后重试",
             self.session_path.display()
         ))
     }
@@ -3062,7 +3062,7 @@ impl MihomoCore {
             return Some(self.legacy_core_manual_error(owner.pid));
         }
         Some(AppError::conflict(
-            "检测到未跟踪或已更换实例的核心进程，已停止清理以避免误杀",
+            "检测到未跟踪或已更换实例的核心进程，已停止清理以避免误停",
         ))
     }
 
@@ -3333,7 +3333,7 @@ impl MihomoCore {
         }
         if let Some(error) = proxy_error {
             self.add_log(
-                "本地代理已停止，但系统代理未能自动还原，请手动检查系统代理设置",
+                "本地代理已停止，但系统代理未能确认已还原，请手动检查系统代理设置",
                 "warn",
             );
             self.emit_status();
@@ -3414,7 +3414,7 @@ impl MihomoCore {
                     Err(error) if error.code == 409 => {
                         store.reload().map_err(|reload_error| {
                             AppError::internal(format!(
-                                "TUN 模式配置还原冲突：{}；重新读取设置失败：{}",
+                                "TUN 模式配置还原冲突：{}，重新读取设置失败：{}",
                                 error.message, reload_error.message
                             ))
                         })?;
@@ -3525,7 +3525,7 @@ impl MihomoCore {
     ) -> AppResult<()> {
         if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
             return Err(AppError::conflict(format!(
-                "无法确认托管界面进程（PID {owner}）实例身份，已拒绝自动停止；请在该界面中手动停止或直接关闭界面后重试"
+                "无法确认托管界面进程（PID {owner}）实例身份，已拒绝自动停止，请在该界面中手动停止或直接关闭界面后重试"
             )));
         }
         let tracked = self.tracked_core_processes();
@@ -3636,7 +3636,7 @@ impl MihomoCore {
         let (message, level) = if proxy_failed {
             (
                 format!(
-                    "本地代理已停止（由托管界面 PID {owner} 执行），但系统代理未能自动还原，请手动检查系统代理设置"
+                    "本地代理已停止（由托管界面 PID {owner} 执行），但系统代理未能确认已还原，请手动检查系统代理设置"
                 ),
                 "warn",
             )
@@ -3653,11 +3653,11 @@ impl MihomoCore {
         if let Some(error) = session_error {
             return Err(if proxy_failed {
                 AppError::internal(format!(
-                    "本地代理已停止，但系统代理未能确认还原；{}",
+                    "本地代理已停止，但系统代理未能确认已还原：{}",
                     error.message
                 ))
             } else if let Some(release_error) = release_error.as_ref() {
-                AppError::internal(format!("{}；{}", release_error.message, error.message))
+                AppError::internal(format!("{}，{}", release_error.message, error.message))
             } else {
                 error
             });
@@ -3665,11 +3665,11 @@ impl MihomoCore {
         if proxy_failed {
             let message = match release_error.as_ref() {
                 Some(release_error) => format!(
-                    "本地代理已停止，但系统代理未能确认还原；{}；请手动检查系统代理设置",
+                    "本地代理已停止，但系统代理未能确认已还原：{}，请手动检查系统代理设置",
                     release_error.message
                 ),
                 None => {
-                    "本地代理已停止，但系统代理未能确认还原，请手动检查系统代理设置".to_string()
+                    "本地代理已停止，但系统代理未能确认已还原，请手动检查系统代理设置".to_string()
                 }
             };
             return Err(AppError::internal(message));
@@ -3705,7 +3705,7 @@ impl MihomoCore {
     ) -> AppResult<()> {
         if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
             return Err(AppError::conflict(format!(
-                "无法确认托管进程（PID {owner}）实例身份，已拒绝自动停止；请手动结束该进程后重试"
+                "无法确认托管进程（PID {owner}）实例身份，已拒绝自动停止，请手动结束该进程后重试"
             )));
         }
         let tracked = self.tracked_core_processes();
@@ -3824,7 +3824,7 @@ impl MihomoCore {
         self.clear_delay_test_schedule();
         if let Err(error) = release {
             let message = match session_error {
-                Some(session_error) => format!("{}；{}", error.message, session_error.message),
+                Some(session_error) => format!("{}，{}", error.message, session_error.message),
                 None => error.message,
             };
             self.add_log(&message, "error");
@@ -3833,7 +3833,7 @@ impl MihomoCore {
         }
         let (message, level) = if proxy_failed {
             (
-                "本地代理已停止，但系统代理未能自动还原，请手动检查系统代理设置",
+                "本地代理已停止，但系统代理未能确认已还原，请手动检查系统代理设置",
                 "warn",
             )
         } else if graceful {
@@ -3846,7 +3846,7 @@ impl MihomoCore {
         if let Some(error) = session_error {
             return Err(if proxy_failed {
                 AppError::internal(format!(
-                    "本地代理已停止，但系统代理未能确认还原；{}",
+                    "本地代理已停止，但系统代理未能确认已还原：{}",
                     error.message
                 ))
             } else {
@@ -3855,7 +3855,7 @@ impl MihomoCore {
         }
         if proxy_failed {
             return Err(AppError::internal(
-                "本地代理已停止，但系统代理未能确认还原，请手动检查系统代理设置",
+                "本地代理已停止，但系统代理未能确认已还原，请手动检查系统代理设置",
             ));
         }
         Ok(())
@@ -4065,7 +4065,7 @@ impl MihomoCore {
                 if let Err(error) = lock_store(&self.store).set_capture_mode(CaptureMode::SystemProxy)
                 {
                     return Err(AppError::conflict(format!(
-                        "{}；回退系统代理失败：{}",
+                        "{}，回退系统代理失败：{}",
                         first_error.message, error.message
                     )));
                 }
@@ -4081,7 +4081,7 @@ impl MihomoCore {
                         Ok(true)
                     }
                     Err(second_error) => Err(AppError::conflict(format!(
-                        "{}；回退系统代理后启动仍失败：{}",
+                        "{}，回退系统代理后启动仍失败：{}",
                         first_error.message, second_error.message
                     ))),
                 }
@@ -4228,11 +4228,11 @@ impl MihomoCore {
             };
             return Err(match rollback_start {
                 Ok(()) => AppError::conflict(format!(
-                    "切换核心类型失败：{}；已恢复启动原核心",
+                    "切换核心类型失败：{}，已恢复启动原核心",
                     error.message
                 )),
                 Err(rollback_error) => AppError::internal(format!(
-                    "切换核心类型失败：{}；原核心恢复启动失败：{}",
+                    "切换核心类型失败：{}，原核心恢复启动失败：{}",
                     error.message, rollback_error.message
                 )),
             });
@@ -4297,7 +4297,7 @@ impl MihomoCore {
                             ""
                         };
                         AppError::conflict(format!(
-                            "新核心 {} 启动失败：{}；已回滚到 {} 并恢复启动原核心{}",
+                            "新核心 {} 启动失败：{}，已回滚到 {} 并恢复启动原核心{}",
                             kind.label(),
                             start_error.message,
                             previous_kind.label(),
@@ -4305,7 +4305,7 @@ impl MihomoCore {
                         ))
                     }
                     Err(rollback_error) => AppError::internal(format!(
-                        "新核心 {} 启动失败：{}；回滚到 {} 失败：{}；当前核心已停止",
+                        "新核心 {} 启动失败：{}，回滚到 {} 失败：{}，当前核心已停止",
                         kind.label(),
                         start_error.message,
                         previous_kind.label(),
@@ -4359,7 +4359,7 @@ impl MihomoCore {
     ) -> AppResult<()> {
         if !Self::owner_process_verified(owner, owner_process_start.as_deref()) {
             return Err(AppError::conflict(format!(
-                "无法确认托管进程（PID {owner}）实例身份，已拒绝自动重载；请手动执行 vpn-cc stop 后重新启动"
+                "无法确认托管进程（PID {owner}）实例身份，已拒绝自动重载，请手动执行 vpn-cc stop 后重新启动"
             )));
         }
         let before = self.read_session().map(|session| session.pid);
@@ -4384,7 +4384,7 @@ impl MihomoCore {
         }
         crate::daemon::clear_request_if_matches(&request, &written_request);
         Err(AppError::conflict(format!(
-            "后台托管进程在 {} 秒内未完成重载；可执行 vpn-cc stop 后重新启动",
+            "后台托管进程在 {} 秒内未完成重载，可执行 vpn-cc stop 后重新启动",
             crate::daemon::RELOAD_TIMEOUT.as_secs()
         )))
     }
@@ -4406,7 +4406,7 @@ impl MihomoCore {
             let result = self.stop_locked(true).await;
             if result.is_ok() && self.system_proxy.status().enabled {
                 return Err(AppError::internal(
-                    "本地代理已停止，但系统代理未能确认还原，请手动检查系统代理设置",
+                    "本地代理已停止，但系统代理未能确认已还原，请手动检查系统代理设置",
                 ));
             }
             return result;
@@ -4570,7 +4570,7 @@ impl MihomoCore {
             let mut store = lock_store(&self.store);
             store.set_rules(raw)?
         };
-        self.add_log(&format!("分流规则已更新，共 {} 条", rules.len()), "info");
+        self.add_log(&format!("分流规则已保存，共 {} 条", rules.len()), "info");
         if let Err(error) = self.restart().await {
             return Err(AppError::conflict(format!(
                 "规则已保存，但核心重启失败：{}",
@@ -4882,7 +4882,7 @@ impl MihomoCore {
                         error.message
                     ))),
                     Err(restore_error) => Err(AppError::conflict(format!(
-                        "运行时节点切换失败：{}；恢复原节点选择也失败：{}",
+                        "运行时节点切换失败：{}，恢复原节点选择也失败：{}",
                         error.message, restore_error.message
                     ))),
                 };
@@ -5248,7 +5248,7 @@ impl MihomoCore {
             );
             return Err(error);
         }
-        self.add_log("探测地址已更新，核心配置已重载", "info");
+        self.add_log("探测地址已保存，核心配置已重载", "info");
         Ok(true)
     }
 
@@ -7379,7 +7379,7 @@ async fn assert_port_free(
             Err(error) => {
                 if error.kind() == std::io::ErrorKind::PermissionDenied {
                     return Err(AppError::conflict(format!(
-                        "本机端口 {port} 已被占用或无权限监听；请关闭占用程序或更换端口后重试"
+                        "本机端口 {port} 已被占用或无权限监听，请关闭占用程序或更换端口后重试"
                     )));
                 }
                 let listening =
@@ -7388,7 +7388,7 @@ async fn assert_port_free(
                         .unwrap_or_default();
                 if listening.contains(&port) {
                     return Err(AppError::conflict(format!(
-                        "本机端口 {port} 已被占用；请关闭占用程序后重试"
+                        "本机端口 {port} 已被占用，请关闭占用程序后重试"
                     )));
                 }
                 if !lan_share
@@ -7402,7 +7402,7 @@ async fn assert_port_free(
                     )
                 {
                     return Err(AppError::conflict(format!(
-                        "本机端口 {port} 已被占用；请关闭占用程序后重试"
+                        "本机端口 {port} 已被占用，请关闭占用程序后重试"
                     )));
                 }
                 if Instant::now() >= deadline {

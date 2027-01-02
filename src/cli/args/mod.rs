@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
     version,
     author,
     about = "多核心本地代理控制台（mihomo / xray / sing-box）",
-    after_help = "无子命令时默认后台启动 Web 控制台（等价于 `vpn-cc web`）；使用 `vpn-cc tui` 打开终端界面。"
+    after_help = "无子命令时默认后台启动 Web 控制台（等价于 `vpn-cc web`），使用 `vpn-cc tui` 打开终端界面"
 )]
 pub struct Cli {
     #[command(subcommand)]

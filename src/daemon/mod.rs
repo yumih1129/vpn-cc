@@ -878,7 +878,7 @@ impl DaemonLock {
                         Some(owner) => {
                             if daemon_lock_owner_live(path, &owner) {
                                 return Err(AppError::conflict(format!(
-                                    "已有后台守护进程运行（PID {}）；如需重启，请先执行 vpn-cc stop",
+                                    "已有后台守护进程运行（PID {}），如需重启，请先执行 vpn-cc stop",
                                     owner.pid
                                 )));
                             }

@@ -244,10 +244,10 @@ export function CoreView({
   const uploadBlockReasonFor = (kind: UploadTarget['kind'], key: string) => {
     const inUse = status.core.running || status.core.busy || status.core.state !== 'stopped'
     if (kind === 'geo') {
-      return inUse ? 'Geo 数据正在使用，请先停止核心后再上传替换' : null
+      return inUse ? 'Geo 数据正在使用，请先停止核心后上传替换' : null
     }
     if (key === status.kind && inUse) {
-      return `当前核心 ${status.kindLabel} 正在使用，请先停止核心后再上传替换`
+      return `当前核心 ${status.kindLabel} 正在使用，请先停止核心后上传替换`
     }
     return null
   }
@@ -316,21 +316,21 @@ export function CoreView({
     const saved = field ? result.storage?.[field.infoKey] ?? value : value
     setStorageDrafts((current) => ({ ...current, [key]: saved }))
     storageEditingRef.current[key] = false
-    toast.success(result.message ?? '已保存存储路径')
+    toast.success(result.message ?? '存储路径已保存')
   }
   const savePort = async () => {
     const value = Number(port)
     if (!Number.isInteger(value) || value < 1 || value > 65535) {
-      void run('port', () => Promise.reject(new Error('监听端口必须是 1–65535 之间的整数')))
+      void run('port', () => Promise.reject(new Error('监听端口须为 1–65535 之间的整数')))
       return
     }
     if (value === 9090) {
-      void run('port', () => Promise.reject(new Error('监听端口不能与核心控制端口 9090 相同')))
+      void run('port', () => Promise.reject(new Error(`监听端口 ${value} 与核心控制端口相同，请使用其他端口`)))
       return
     }
     if (status.web && value === status.web.port) {
       void run('port', () =>
-        Promise.reject(new Error(`监听端口不能与 Web 端口 ${status.web?.port} 相同`)),
+        Promise.reject(new Error(`监听端口 ${value} 与 Web 端口 ${status.web?.port} 相同，请使用其他端口`)),
       )
       return
     }
@@ -691,7 +691,7 @@ export function CoreView({
           } else if (core.status === 'ready') {
             toast.info(
               core.updateAvailable
-                ? `${core.label} 已就绪，发现新版本 ${core.latestVersion}；按 u 更新`
+                ? `${core.label} 已就绪，发现新版本 ${core.latestVersion}，按 u 更新`
                 : `${core.label} 已就绪，按 u 检查`,
             )
           }
@@ -842,7 +842,7 @@ export function CoreView({
           </div>
           {coreRunning && (
             <p className="text-xs text-muted-foreground">
-              核心运行中，切换核心类型会先停止当前核心，再启动新核心；修改核心目录与监听端口前请先停止核心。
+              核心运行中，切换核心类型将先停止当前核心再启动新核心；修改核心目录或监听端口前请先停止核心
             </p>
           )}
         </CardContent>
@@ -1545,7 +1545,7 @@ export function CoreView({
           if (!open) setConfirmMirror(null)
         }}
         title="删除镜像线路？"
-        description="删除后将从下载线路列表中移除该自定义镜像，此操作不可撤销。"
+        description="删除后将从下载线路列表中移除该自定义镜像，此操作不可撤销"
         confirmLabel="删除镜像"
         destructive
         busy={confirmMirror !== null && isBusy(`mirror-remove-${confirmMirror.index}`)}

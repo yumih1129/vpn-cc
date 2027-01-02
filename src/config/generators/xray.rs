@@ -100,7 +100,7 @@ fn ws_opts(proxy: &Proxy) -> AppResult<(String, Map<String, Value>)> {
     let opts = match proxy.options.get("ws-opts") {
         None => &empty_opts,
         Some(Value::Object(opts)) => opts,
-        Some(_) => return Err(AppError::bad_request("节点 ws-opts 必须是对象")),
+        Some(_) => return Err(AppError::bad_request("节点 ws-opts 须为对象")),
     };
     let path = opts
         .get("path")
@@ -112,7 +112,7 @@ fn ws_opts(proxy: &Proxy) -> AppResult<(String, Map<String, Value>)> {
     let mut headers = match opts.get("headers") {
         None => Map::new(),
         Some(Value::Object(headers)) => headers.clone(),
-        Some(_) => return Err(AppError::bad_request("节点 ws-opts.headers 必须是对象")),
+        Some(_) => return Err(AppError::bad_request("节点 ws-opts.headers 须为对象")),
     };
     for (key, value) in &headers {
         if value
@@ -708,7 +708,7 @@ pub fn create_xray_config(
         };
         if has_no_resolve_rules(&source) {
             return Err(AppError::bad_request(
-                "Xray 不支持逐规则 no-resolve；请先移除该选项后再生成配置",
+                "Xray 不支持逐规则 no-resolve，请先移除该选项后再生成配置",
             ));
         }
         validate_rules_for_core(CoreKind::Xray, &source)?;

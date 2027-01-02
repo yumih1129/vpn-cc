@@ -177,7 +177,7 @@ export default function App() {
       hasConnectedRef.current = true
     } else if (hasConnectedRef.current) {
       toast.warning('实时连接已断开', {
-        description: '正在自动重连本地 Web 服务，页面状态可能稍有延迟。',
+        description: '正在自动重连本地 Web 服务，页面状态可能短暂延迟',
       })
     }
     wasConnectedRef.current = connected
@@ -470,7 +470,7 @@ export default function App() {
     async function bootstrap() {
       try {
         if (!import.meta.env.DEV && !getToken()) {
-          setFatal('缺少访问令牌，请通过 vpn-cc web 或 vpn-cc web status 获取带令牌的访问地址。')
+          setFatal('缺少访问令牌，请通过 vpn-cc web 或 vpn-cc web status 获取完整访问地址')
           return
         }
         const snapshot = await api.snapshot()
@@ -585,7 +585,7 @@ export default function App() {
       if (result?.coreStopped === false) {
         toast.error(result.message ?? '核心停止失败：核心进程仍在运行')
       } else if (result?.ok === false || result?.proxyRestored === false) {
-        toast.warning(result.message ?? '核心已停止，但系统代理未还原，请手动检查系统代理设置')
+        toast.warning(result.message ?? '核心已停止，但系统代理未能确认已还原，请手动检查系统代理设置')
       } else if (!connectedRef.current && result?.message) {
         toast.success(result.message)
       }
@@ -675,7 +675,7 @@ export default function App() {
       setCommandCopied(true)
       toast.success('已复制启动命令')
     } catch {
-      toast.error('复制失败，请手动选择命令')
+      toast.error('复制失败，请手动复制命令')
     }
   }
 
@@ -836,7 +836,7 @@ export default function App() {
               <pre className="rounded-lg border border-border/70 bg-secondary/50 px-3 py-2 font-mono text-foreground">
                 vpn-cc web status
               </pre>
-              <p>使用输出的完整访问地址（包含 token）重新打开本页面。</p>
+              <p>使用完整访问地址（含 token）重新打开本页面</p>
             </div>
             <Button onClick={() => window.location.reload()}>重试</Button>
           </CardContent>
@@ -852,13 +852,13 @@ export default function App() {
       ? {
           title: '停止后台服务',
           description:
-            '确认停止后台托管的代理服务？停止后将结束后台守护进程、还原系统代理设置并中断当前活动连接。',
-          confirmLabel: '确认停止',
+            '停止后将结束后台守护进程、还原系统代理设置并中断当前活动连接',
+          confirmLabel: '停止',
         }
       : {
           title: '停止核心服务',
-          description: '确认停止本地代理服务？停止后将还原系统代理设置并中断当前活动连接。',
-          confirmLabel: '确认停止',
+          description: '停止后将还原系统代理设置并中断当前活动连接',
+          confirmLabel: '停止',
         }
 
   return (
@@ -1052,8 +1052,8 @@ export default function App() {
         open={confirmExit}
         onOpenChange={setConfirmExit}
         title="退出 Web 控制台"
-        description="确认退出 Web 控制台？退出后将停止正在运行的核心服务并关闭 Web 进程。"
-        confirmLabel="确认退出"
+        description="退出后将停止运行中的核心服务并关闭 Web 进程"
+        confirmLabel="退出"
         destructive
         busy={exiting}
         className="sm:w-[560px] sm:max-w-none"
@@ -1065,8 +1065,8 @@ export default function App() {
         onOpenChange={(open) => {
           if (!open) setPendingView(null)
         }}
-        title="放弃未保存修改？"
-        description="当前视图仍有未保存的修改，切换后将丢失这些修改。"
+        title="放弃未保存的修改？"
+        description="当前视图存在未保存的修改，切换后将丢失这些修改"
         confirmLabel="放弃并切换"
         destructive
         className="sm:w-[560px] sm:max-w-none"
@@ -1125,7 +1125,7 @@ function subscribeEvents(
       })
       if (generation !== connectionGeneration) return
       if (response.status === 401) {
-        let message = '访问令牌无效或已过期，请通过 vpn-cc web 命令重新打开控制台'
+        let message = '访问令牌无效或已过期，请执行 vpn-cc web 重新打开控制台'
         try {
           const data = await response.json()
           if (data?.error?.message) message = data.error.message

@@ -430,7 +430,7 @@ pub fn normalize_rule(raw: &str, tags: Option<&NodeTags>) -> AppResult<Option<St
         return Err(AppError::bad_request(format!("不支持的规则类型：{kind}")));
     }
     if kind == "MATCH" && parts.len() != 2 {
-        return Err(AppError::bad_request("MATCH 规则必须且只能包含一个出口"));
+        return Err(AppError::bad_request("MATCH 规则须且仅能包含一个出口"));
     }
     if kind != "MATCH" && !matches!(kind.as_str(), "AND" | "OR" | "NOT") && parts.len() < 3 {
         return Err(AppError::bad_request(format!(
@@ -756,7 +756,7 @@ fn normalize_rules_with_tags_limit(
         .any(|(index, rule)| index != last && is_match_rule(rule))
     {
         return Err(AppError::bad_request(
-            "MATCH 兜底规则只能出现一次且必须位于最后一条",
+            "MATCH 兜底规则只能出现一次且须位于最后一条",
         ));
     }
     if let Some(max) = limit {
