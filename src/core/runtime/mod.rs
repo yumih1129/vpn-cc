@@ -117,6 +117,9 @@ static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 const LOG_MESSAGE_LIMIT: usize = 600;
 const READY_TIMEOUT_SECONDS: u64 = 30;
 const MAX_CONNECTIONS: usize = 150;
+const XRAY_RESOLVE_MAX_ATTEMPTS: u8 = 8;
+const XRAY_SNIFF_SESSION_TTL: Duration = Duration::from_secs(30);
+const XRAY_SNIFF_SESSION_LIMIT: usize = 1024;
 pub const UNKNOWN_PROCESS: &str = "未知进程";
 const LEGACY_START_CLOCK_SLACK: Duration = Duration::from_secs(5);
 const LEGACY_START_SESSION_MAX_AGE: Duration = Duration::from_secs(120);
@@ -202,9 +205,11 @@ struct CoreInner {
     failover_pending_active: Option<String>,
     live_monitor_key: Option<String>,
     proxy_seen: HashMap<String, (u64, u64)>,
+    proxy_process_cache: HashMap<String, String>,
     proxy_upload_total: u64,
     proxy_download_total: u64,
     xray_conns: VecDeque<XrayConn>,
+    xray_sniff_sessions: HashMap<String, XraySniffSession>,
     xray_seq: u64,
     xray_snapshot_at: Instant,
     xray_upload_total: u64,
@@ -499,6 +504,16 @@ struct XrayConn {
     at: Instant,
     row: ConnectionRow,
     source_port: Option<u16>,
+    resolve_attempts: u8,
+}
+
+struct XraySniffSession {
+    at: Instant,
+    network: String,
+    source_port: Option<u16>,
+    host: String,
+    port: String,
+    domain: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -543,9 +558,11 @@ impl Default for CoreInner {
             failover_pending_active: None,
             live_monitor_key: None,
             proxy_seen: HashMap::new(),
+            proxy_process_cache: HashMap::new(),
             proxy_upload_total: 0,
             proxy_download_total: 0,
             xray_conns: VecDeque::new(),
+            xray_sniff_sessions: HashMap::new(),
             xray_seq: 0,
             xray_snapshot_at: Instant::now(),
             xray_upload_total: 0,
@@ -1081,6 +1098,13 @@ impl MihomoCore {
                 }
             }
             self.record_xray_access(&parsed.message, &parsed.timestamp);
+        } else if let Some(session) = parsed.session.as_deref() {
+            if self.core_kind() == CoreKind::Xray {
+                self.record_xray_session_event(session, &parsed.message);
+                if parsed.level == "info" {
+                    return None;
+                }
+            }
         }
         Some(LogEntry {
             timestamp: parsed.timestamp,
@@ -1132,6 +1156,77 @@ impl MihomoCore {
         local_host && access.port.trim() == self.controller_port.to_string()
     }
 
+    fn record_xray_session_event(&self, session: &str, message: &str) {
+        if let Some(processing) = logparse::parse_xray_tun_processing(message) {
+            let now = Instant::now();
+            let mut inner = self.lock();
+            inner
+                .xray_sniff_sessions
+                .retain(|_, item| now.duration_since(item.at) <= XRAY_SNIFF_SESSION_TTL);
+            if inner.xray_sniff_sessions.len() >= XRAY_SNIFF_SESSION_LIMIT {
+                let oldest = inner
+                    .xray_sniff_sessions
+                    .iter()
+                    .min_by_key(|(_, item)| item.at)
+                    .map(|(id, _)| id.clone());
+                if let Some(id) = oldest {
+                    inner.xray_sniff_sessions.remove(&id);
+                }
+            }
+            inner.xray_sniff_sessions.insert(
+                session.to_string(),
+                XraySniffSession {
+                    at: now,
+                    network: processing.network,
+                    source_port: processing.source_port,
+                    host: processing.host,
+                    port: processing.port,
+                    domain: None,
+                },
+            );
+            return;
+        }
+        let Some(domain) = logparse::parse_xray_sniffed_domain(message) else {
+            return;
+        };
+        let changed = {
+            let now = Instant::now();
+            let mut inner = self.lock();
+            inner
+                .xray_sniff_sessions
+                .retain(|_, item| now.duration_since(item.at) <= XRAY_SNIFF_SESSION_TTL);
+            if let Some(item) = inner.xray_sniff_sessions.get_mut(session) {
+                item.domain = Some(domain.clone());
+            }
+            let target = inner.xray_sniff_sessions.get(session).map(|item| {
+                (
+                    item.source_port,
+                    item.network.clone(),
+                    item.host.clone(),
+                    item.port.clone(),
+                )
+            });
+            let mut changed = false;
+            if let Some((Some(source_port), network, host, port)) = target {
+                if let Some(conn) = inner.xray_conns.iter_mut().find(|conn| {
+                    conn.source_port == Some(source_port)
+                        && conn.row.network.eq_ignore_ascii_case(&network)
+                        && conn.row.host == host
+                        && conn.row.port == port
+                }) {
+                    if conn.row.host != domain {
+                        conn.row.host = domain;
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        };
+        if changed {
+            self.write_xray_snapshot_from_state();
+        }
+    }
+
     fn record_xray_access(&self, message: &str, timestamp: &str) {
         if self.core_kind() != CoreKind::Xray {
             return;
@@ -1163,12 +1258,35 @@ impl MihomoCore {
             return;
         };
         normalize_connection_row(&mut row, tags.as_ref());
+        let now = Instant::now();
+        inner
+            .xray_sniff_sessions
+            .retain(|_, item| now.duration_since(item.at) <= XRAY_SNIFF_SESSION_TTL);
+        if let Some(port) = source_port {
+            let host = row.host.clone();
+            let network = row.network.clone();
+            let destination_port = row.port.clone();
+            let session_id = inner.xray_sniff_sessions.iter().find_map(|(id, item)| {
+                (item.source_port == Some(port)
+                    && item.host == host
+                    && item.port == destination_port
+                    && item.network.eq_ignore_ascii_case(&network))
+                .then(|| id.clone())
+            });
+            if let Some(id) = session_id {
+                if let Some(item) = inner.xray_sniff_sessions.remove(&id) {
+                    if let Some(domain) = item.domain {
+                        row.host = domain;
+                    }
+                }
+            }
+        }
         inner.xray_conns.push_front(XrayConn {
-            at: Instant::now(),
+            at: now,
             row,
             source_port,
+            resolve_attempts: 0,
         });
-        let now = Instant::now();
         while inner.xray_conns.len() > MAX_CONNECTIONS
             || inner
                 .xray_conns
@@ -2481,6 +2599,7 @@ impl MihomoCore {
             inner.kill_tx = Some(kill_tx);
             inner.core_job = assign_process_job(&child);
             inner.xray_conns.clear();
+            inner.xray_sniff_sessions.clear();
             inner.xray_upload_total = 0;
             inner.xray_download_total = 0;
             inner.secret = secret.clone();
@@ -2538,6 +2657,7 @@ impl MihomoCore {
             }
             inner.state = CoreState::Running;
             inner.proxy_seen.clear();
+            inner.proxy_process_cache.clear();
             inner.proxy_upload_total = 0;
             inner.proxy_download_total = 0;
             inner.running_kind = Some(kind);
@@ -6778,6 +6898,79 @@ impl MihomoCore {
         connections
     }
 
+    async fn resolve_xray_processes(&self) -> bool {
+        let ttl = self.xray_conn_ttl();
+        let now = Instant::now();
+        let pending: Vec<(String, u16)> = {
+            let mut inner = self.lock();
+            let mut pending = Vec::new();
+            for conn in inner.xray_conns.iter_mut() {
+                if now.duration_since(conn.at) > ttl {
+                    continue;
+                }
+                if conn.row.process == UNKNOWN_PROCESS
+                    && conn.resolve_attempts < XRAY_RESOLVE_MAX_ATTEMPTS
+                {
+                    if let Some(port) = conn.source_port {
+                        conn.resolve_attempts = conn.resolve_attempts.saturating_add(1);
+                        pending.push((conn.row.id.clone(), port));
+                    }
+                }
+            }
+            pending
+        };
+        if pending.is_empty() {
+            return false;
+        }
+        let ports: Vec<u16> = pending.iter().map(|(_, port)| *port).collect();
+        let resolved = tokio::task::spawn_blocking(move || proc::resolve(&ports))
+            .await
+            .unwrap_or_default();
+        if resolved.is_empty() {
+            return false;
+        }
+        let mut inner = self.lock();
+        let mut changed = false;
+        for (id, port) in pending {
+            let Some(name) = resolved.get(&port) else {
+                continue;
+            };
+            if let Some(conn) = inner
+                .xray_conns
+                .iter_mut()
+                .find(|conn| conn.row.id == id)
+            {
+                if conn.row.process == UNKNOWN_PROCESS {
+                    conn.row.process = name.clone();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn write_xray_snapshot_from_state(&self) {
+        let ttl = self.xray_conn_ttl();
+        let now = Instant::now();
+        let snapshot = {
+            let mut inner = self.lock();
+            inner.xray_snapshot_at = now;
+            Connections {
+                connections: inner
+                    .xray_conns
+                    .iter()
+                    .filter(|conn| now.duration_since(conn.at) <= ttl)
+                    .map(|conn| conn.row.clone())
+                    .collect(),
+                upload_total: inner.xray_upload_total,
+                download_total: inner.xray_download_total,
+                bytes_known: false,
+                connection_history: true,
+            }
+        };
+        self.write_xray_snapshot(&snapshot);
+    }
+
     async fn xray_connections(&self) -> Connections {
         let tags = self.runtime_node_tags().ok();
         if self.lock().pid.is_none() {
@@ -6787,9 +6980,10 @@ impl MihomoCore {
             }
             return snapshot;
         }
+        self.resolve_xray_processes().await;
         let ttl = self.xray_conn_ttl();
         let now = Instant::now();
-        let (mut rows, pending, upload_total, download_total) = {
+        let (mut rows, upload_total, download_total) = {
             let inner = self.lock();
             let rows: Vec<ConnectionRow> = inner
                 .xray_conns
@@ -6797,39 +6991,8 @@ impl MihomoCore {
                 .filter(|conn| now.duration_since(conn.at) <= ttl)
                 .map(|conn| conn.row.clone())
                 .collect();
-            let pending: Vec<(usize, u16)> = inner
-                .xray_conns
-                .iter()
-                .filter(|conn| now.duration_since(conn.at) <= ttl)
-                .enumerate()
-                .filter_map(|(index, conn)| {
-                    if conn.row.process == UNKNOWN_PROCESS {
-                        conn.source_port.map(|port| (index, port))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            (
-                rows,
-                pending,
-                inner.xray_upload_total,
-                inner.xray_download_total,
-            )
+            (rows, inner.xray_upload_total, inner.xray_download_total)
         };
-        if !pending.is_empty() {
-            let ports: Vec<u16> = pending.iter().map(|(_, port)| *port).collect();
-            let resolved = tokio::task::spawn_blocking(move || proc::resolve(&ports))
-                .await
-                .unwrap_or_default();
-            for (index, port) in pending {
-                if let Some(name) = resolved.get(&port) {
-                    if let Some(row) = rows.get_mut(index) {
-                        row.process = name.clone();
-                    }
-                }
-            }
-        }
         for row in &mut rows {
             normalize_connection_row(row, tags.as_ref());
         }
@@ -6955,6 +7118,19 @@ impl MihomoCore {
         }
     }
 
+    fn connection_process_key(row: &ConnectionRow, source_port: Option<u16>) -> String {
+        if !row.id.is_empty() {
+            return row.id.clone();
+        }
+        format!(
+            "{}:{}:{}:{}",
+            row.host,
+            row.port,
+            row.start,
+            source_port.unwrap_or(0)
+        )
+    }
+
     pub async fn get_connections(&self) -> Connections {
         if !self.is_running() {
             return Connections::default();
@@ -6968,25 +7144,49 @@ impl MihomoCore {
         let Ok(data) = controller.get("/connections", Duration::from_secs(6)).await else {
             return Connections::default();
         };
-        let mut rows: Vec<ConnectionRow> = Vec::new();
-        let mut pending: Vec<(usize, u16)> = Vec::new();
+        let mut parsed_rows: Vec<(ConnectionRow, Option<u16>)> = Vec::new();
         if let Some(items) = data.get("connections").and_then(|value| value.as_array()) {
             for item in items {
-                let (row, source_port) = connection_row(item);
-                if let Some(port) = source_port {
-                    pending.push((rows.len(), port));
+                parsed_rows.push(connection_row(item));
+            }
+        }
+        let mut rows: Vec<ConnectionRow> = Vec::with_capacity(parsed_rows.len());
+        let mut pending: Vec<(usize, String, u16)> = Vec::new();
+        {
+            let mut inner = self.lock();
+            let mut seen_keys: HashSet<String> = HashSet::with_capacity(parsed_rows.len());
+            for (mut row, source_port) in parsed_rows {
+                let key = Self::connection_process_key(&row, source_port);
+                seen_keys.insert(key.clone());
+                if row.process == UNKNOWN_PROCESS {
+                    if let Some(name) = inner.proxy_process_cache.get(&key) {
+                        row.process = name.clone();
+                    } else if let Some(port) = source_port {
+                        pending.push((rows.len(), key, port));
+                    }
+                } else {
+                    inner.proxy_process_cache.insert(key, row.process.clone());
                 }
                 rows.push(row);
             }
+            inner
+                .proxy_process_cache
+                .retain(|key, _| seen_keys.contains(key));
         }
         if !pending.is_empty() {
-            let ports: Vec<u16> = pending.iter().map(|(_, port)| *port).collect();
+            let ports: Vec<u16> = pending.iter().map(|(_, _, port)| *port).collect();
             let resolved = tokio::task::spawn_blocking(move || proc::resolve(&ports))
                 .await
                 .unwrap_or_default();
-            for (index, port) in pending {
-                if let Some(name) = resolved.get(&port) {
-                    rows[index].process = name.clone();
+            if !resolved.is_empty() {
+                let mut inner = self.lock();
+                for (index, key, port) in pending {
+                    if let Some(name) = resolved.get(&port) {
+                        if let Some(row) = rows.get_mut(index) {
+                            row.process = name.clone();
+                        }
+                        inner.proxy_process_cache.insert(key, name.clone());
+                    }
                 }
             }
         }
@@ -7022,6 +7222,31 @@ impl MihomoCore {
             .unwrap_or_default();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let core = self.clone();
+        if own_runtime {
+            let resolver_core = core.clone();
+            let mut resolver_cancel = cancel_rx.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    if *resolver_cancel.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            if resolver_core.resolve_xray_processes().await {
+                                resolver_core.write_xray_snapshot_from_state();
+                            }
+                        }
+                        changed = resolver_cancel.changed() => {
+                            if changed.is_err() || *resolver_cancel.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let task = tokio::spawn(async move {
             let mut previous: Option<(u64, u64, Instant)> = None;
             loop {
@@ -8646,6 +8871,41 @@ echo 'sing-box version 9.9.9'\n",
             "chains": ["DIRECT"]
         }));
         assert_eq!(missing.rule, None);
+    }
+
+    #[test]
+    fn extracts_connection_process_names() {
+        let (mihomo, _) = connection_row(&serde_json::json!({
+            "id": "mihomo-process",
+            "metadata": { "process": "  chrome  " }
+        }));
+        assert_eq!(mihomo.process, "chrome");
+
+        let (with_owner_suffix, _) = connection_row(&serde_json::json!({
+            "id": "singbox-process-1",
+            "metadata": {
+                "processPath": "/Applications/Google Chrome Helper (Renderer) (1000)",
+                "sourcePort": "52051"
+            }
+        }));
+        assert_eq!(
+            with_owner_suffix.process,
+            "Google Chrome Helper (Renderer)"
+        );
+
+        let (uid_only, source_port) = connection_row(&serde_json::json!({
+            "id": "singbox-process-2",
+            "metadata": { "processPath": "1000", "sourcePort": 52052 }
+        }));
+        assert_eq!(uid_only.process, UNKNOWN_PROCESS);
+        assert_eq!(source_port, Some(52052));
+
+        let (empty, source_port) = connection_row(&serde_json::json!({
+            "id": "singbox-process-3",
+            "metadata": { "processPath": "  ", "sourcePort": "52053" }
+        }));
+        assert_eq!(empty.process, UNKNOWN_PROCESS);
+        assert_eq!(source_port, Some(52053));
     }
 
     #[test]

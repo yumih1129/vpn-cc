@@ -1262,7 +1262,6 @@ pub fn create_singbox_config_with_runtime_dir(
         &mut rule_sets,
         &mut rule_set_tags,
     )?;
-    let find_process = rules.iter().any(|rule| rule.get("process_name").is_some());
     let mut inbounds = vec![json!({
         "type": "mixed",
         "tag": "mixed-in",
@@ -1294,7 +1293,7 @@ pub fn create_singbox_config_with_runtime_dir(
             "rules": rules,
             "rule_set": rule_sets,
             "final": final_tag,
-            "find_process": find_process,
+            "find_process": true,
             "default_domain_resolver": { "server": "dns-local" }
         }
     });

@@ -244,6 +244,40 @@ pub(crate) fn xray_access_row(
     })
 }
 
+fn strip_process_owner_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(open) = trimmed.rfind(" (") else {
+        return trimmed;
+    };
+    if !trimmed.ends_with(')') {
+        return trimmed;
+    }
+    let suffix = &trimmed[open + 2..trimmed.len() - 1];
+    if suffix.is_empty() {
+        return trimmed;
+    }
+    let numeric = suffix.chars().all(|ch| ch.is_ascii_digit());
+    let user = suffix == "root"
+        || ["USER", "LOGNAME", "USERNAME"]
+            .iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .any(|value| !value.is_empty() && value == suffix);
+    if numeric || user {
+        trimmed[..open].trim_end()
+    } else {
+        trimmed
+    }
+}
+
+fn process_name_from_path(raw: &str) -> Option<String> {
+    let cleaned = strip_process_owner_suffix(raw);
+    let name = cleaned.rsplit(['/', '\\']).next()?.trim();
+    if name.is_empty() || name.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 pub(crate) fn connection_row(item: &serde_json::Value) -> (ConnectionRow, Option<u16>) {
     let metadata = item.get("metadata");
     let text = |key: &str| {
@@ -268,22 +302,16 @@ pub(crate) fn connection_row(item: &serde_json::Value) -> (ConnectionRow, Option
         })
         .unwrap_or_default();
     let (process, unresolved) = {
-        let process = text("process").unwrap_or_default();
-        if !process.is_empty() {
+        let process = text("process")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let Some(process) = process {
             (process, false)
         } else {
             let process_path = text("processPath").unwrap_or_default();
-            if process_path.is_empty() {
-                (UNKNOWN_PROCESS.to_string(), true)
-            } else {
-                (
-                    process_path
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(&process_path)
-                        .to_string(),
-                    false,
-                )
+            match process_name_from_path(&process_path) {
+                Some(name) => (name, false),
+                None => (UNKNOWN_PROCESS.to_string(), true),
             }
         }
     };

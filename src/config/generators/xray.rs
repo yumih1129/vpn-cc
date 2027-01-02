@@ -778,6 +778,7 @@ pub fn create_xray_config(
         inbounds.push(json!({
             "tag": "tun-in",
             "protocol": "tun",
+            "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] },
             "settings": {
                 "name": options.tun_interface.as_str(),
                 "mtu": 1500,
@@ -789,8 +790,9 @@ pub fn create_xray_config(
             }
         }));
     }
+    let loglevel = if options.tun { "info" } else { "warning" };
     let mut root = json!({
-        "log": { "loglevel": "warning" },
+        "log": { "loglevel": loglevel },
         "api": { "tag": api_tag, "services": ["StatsService"] },
         "stats": {},
         "policy": {

@@ -336,6 +336,14 @@ mod platform {
     }
 
     fn process_name(pid: u32) -> Option<String> {
+        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+            if let Some(name) = exe.file_name().and_then(|value| value.to_str()) {
+                let name = name.strip_suffix(" (deleted)").unwrap_or(name).trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
         let content = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
         let name = content.trim();
         if name.is_empty() {
@@ -434,7 +442,7 @@ mod platform {
     pub(super) fn resolve(ports: &[u16]) -> HashMap<u16, String> {
         let mut result = HashMap::new();
         let mut matched = Vec::new();
-        for protocol in ["tcp", "udp"] {
+        for protocol in ["tcp", "udp", "tcpv6", "udpv6"] {
             let Ok(output) = Command::new("netstat")
                 .args(["-ano", "-p", protocol])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -563,6 +571,12 @@ mod tests {
         assert_eq!(
             parse_netstat(netstat, &[57428, 5353]),
             vec![(57428, 27427), (5353, 1234)]
+        );
+        let netstat_v6 =
+            "  TCP    [::1]:57428        [::1]:7890             ESTABLISHED     27427\n";
+        assert_eq!(
+            parse_netstat(netstat_v6, &[57428]),
+            vec![(57428, 27427)]
         );
         assert_eq!(
             parse_windows_netstat_listening(netstat, &[9090, 7890]),

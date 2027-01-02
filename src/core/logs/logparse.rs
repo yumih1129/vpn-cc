@@ -5,6 +5,7 @@ pub struct ParsedLog {
     pub level: String,
     pub message: String,
     pub chain: Option<&'static str>,
+    pub session: Option<String>,
 }
 
 pub fn parse_line(line: &str, stream_level: &str) -> ParsedLog {
@@ -27,6 +28,7 @@ pub fn parse_line(line: &str, stream_level: &str) -> ParsedLog {
         level: stream_level.to_string(),
         message: trimmed.to_string(),
         chain: None,
+        session: None,
     }
 }
 
@@ -69,6 +71,7 @@ fn parse_json_log(line: &str, stream_level: &str) -> Option<ParsedLog> {
         level,
         message,
         chain,
+        session: None,
     })
 }
 
@@ -198,6 +201,38 @@ pub fn parse_xray_access(message: &str) -> Option<XrayAccess> {
         source_port,
         outbound: outbound.trim().to_string(),
     })
+}
+
+pub(crate) struct XrayTunProcessing {
+    pub network: String,
+    pub source_port: Option<u16>,
+    pub host: String,
+    pub port: String,
+}
+
+pub(crate) fn parse_xray_tun_processing(message: &str) -> Option<XrayTunProcessing> {
+    let rest = message.strip_prefix("proxy/tun: processing from ")?;
+    let (source, destination) = rest.split_once(" to ")?;
+    let (network, _, source_port) = parse_access_target(source.trim())?;
+    let (_, host, port) = parse_access_target(destination.trim())?;
+    let source_port = source_port.parse::<u16>().ok().filter(|port| *port != 0);
+    Some(XrayTunProcessing {
+        network,
+        source_port,
+        host,
+        port,
+    })
+}
+
+pub(crate) fn parse_xray_sniffed_domain(message: &str) -> Option<String> {
+    let domain = message
+        .strip_prefix("app/dispatcher: sniffed domain: ")?
+        .trim();
+    if domain.is_empty() {
+        None
+    } else {
+        Some(domain.to_string())
+    }
 }
 
 fn parse_access_target(target: &str) -> Option<(String, String, String)> {
@@ -376,6 +411,7 @@ fn parse_logfmt(line: &str, stream_level: &str) -> Option<ParsedLog> {
             .unwrap_or_else(|| stream_level.to_string()),
         message,
         chain,
+        session: None,
     })
 }
 
@@ -433,9 +469,11 @@ fn parse_xray(line: &str, stream_level: &str) -> Option<ParsedLog> {
             }
         }
     }
+    let mut session = None;
     if let Some(after) = rest.strip_prefix('[') {
         if let Some(close) = after.find(']') {
             if !after[..close].is_empty() && after[..close].bytes().all(|b| b.is_ascii_digit()) {
+                session = Some(after[..close].to_string());
                 rest = after[close + 1..].trim_start();
             }
         }
@@ -449,6 +487,7 @@ fn parse_xray(line: &str, stream_level: &str) -> Option<ParsedLog> {
         level,
         message: message.to_string(),
         chain: detect_xray_chain(message),
+        session,
     })
 }
 
@@ -537,6 +576,7 @@ fn parse_singbox(line: &str, stream_level: &str) -> Option<ParsedLog> {
         level,
         message: message.to_string(),
         chain: detect_singbox_chain(message),
+        session: None,
     })
 }
 
@@ -589,6 +629,31 @@ mod tests {
         let parsed = parse_line(error, "info");
         assert_eq!(parsed.level, "warn");
         assert_eq!(parsed.message, "failed to dial outbound");
+    }
+
+    #[test]
+    fn parses_xray_tun_session_and_sniffed_domain() {
+        let line = "2026/09/17 22:03:42.461468 [Info] [2107740610] proxy/tun: processing from tcp:172.19.0.1:52051 to tcp:188.40.167.81:443";
+        let parsed = parse_line(line, "info");
+        assert_eq!(parsed.session.as_deref(), Some("2107740610"));
+        assert_eq!(
+            parsed.message,
+            "proxy/tun: processing from tcp:172.19.0.1:52051 to tcp:188.40.167.81:443"
+        );
+        let processing = parse_xray_tun_processing(&parsed.message).expect("解析 TUN 连接");
+        assert_eq!(processing.network, "tcp");
+        assert_eq!(processing.source_port, Some(52051));
+        assert_eq!(processing.host, "188.40.167.81");
+        assert_eq!(processing.port, "443");
+        let sniffed = parse_line(
+            "2026/09/17 22:03:42.463101 [Info] [2107740610] app/dispatcher: sniffed domain: example.com",
+            "info",
+        );
+        assert_eq!(sniffed.session.as_deref(), Some("2107740610"));
+        assert_eq!(
+            parse_xray_sniffed_domain(&sniffed.message).as_deref(),
+            Some("example.com")
+        );
     }
 
     #[test]

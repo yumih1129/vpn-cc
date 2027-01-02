@@ -2006,6 +2006,7 @@ fn singbox_dhcp_interface_and_no_resolve_ip_rules_are_supported() {
         foreign: vec!["1.1.1.1".to_string()],
     };
     let config = create_singbox_config(&[singbox_proxy("A")], &sb).expect("DHCP DNS");
+    assert_eq!(config["route"]["find_process"], true);
     assert_eq!(config["dns"]["servers"][1]["type"], "dhcp");
     assert_eq!(config["dns"]["servers"][1]["interface"], "eth0");
     assert_eq!(config["dns"]["servers"][2]["type"], "local");
@@ -2353,6 +2354,7 @@ fn capture_mode_tun_generates_core_tun_configuration() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut xr_opts = xray_options(ProxyMode::Global, Vec::new());
     let plain = create_xray_config(&dir, &[sample_proxy("A")], &xr_opts).expect("xray");
+    assert_eq!(plain["log"]["loglevel"], "warning");
     assert!(!plain["inbounds"]
         .as_array()
         .expect("inbounds")
@@ -2361,6 +2363,7 @@ fn capture_mode_tun_generates_core_tun_configuration() {
     xr_opts.tun = true;
     xr_opts.tun_interface = "utun11".to_string();
     let tun = create_xray_config(&dir, &[sample_proxy("A")], &xr_opts).expect("xray tun");
+    assert_eq!(tun["log"]["loglevel"], "info");
     let xray_tun = tun["inbounds"]
         .as_array()
         .expect("inbounds")
@@ -2368,6 +2371,8 @@ fn capture_mode_tun_generates_core_tun_configuration() {
         .find(|item| item["protocol"] == "tun")
         .expect("xray tun inbound");
     assert_eq!(xray_tun["settings"]["name"], "utun11");
+    assert_eq!(xray_tun["sniffing"]["enabled"], true);
+    assert_eq!(xray_tun["sniffing"]["destOverride"][1], "tls");
 }
 
 #[test]
