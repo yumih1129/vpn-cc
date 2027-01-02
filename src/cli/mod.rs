@@ -437,7 +437,7 @@ async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> A
     let mut reload_pending = false;
     let mut reload_is_switch = false;
     let subscription_scheduler = Arc::new(Mutex::new(SubscriptionRefreshScheduler::new()));
-    let mut delay_scheduler = DelayTestScheduler::new();
+    let delay_scheduler = Arc::new(Mutex::new(DelayTestScheduler::new()));
     let mut last_store_sync = tokio::time::Instant::now();
     loop {
         tokio::select! {
@@ -500,19 +500,44 @@ async fn wait_foreground(core: &Arc<MihomoCore>, store: &Arc<Mutex<Store>>) -> A
                     reload_cli_store_from_disk(store, "[vpn-cc]");
                 }
                 let active = !reload_pending && core.is_running() && core.owns_core_process();
+                let page_active = crate::runtime::probe_presence::is_active();
                 let minutes = {
                     let guard = lock_store(store);
                     guard.settings().refresh_minutes.max(1)
                 };
-                if delay_scheduler.due(store, active, minutes) {
-                    delay_scheduler.mark_started(store, minutes);
+                let decision = {
+                    let mut scheduler = delay_scheduler
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    scheduler.due(store, active, page_active, minutes)
+                };
+                if decision != scheduler::DelayTestDue::None {
+                    {
+                        let mut scheduler = delay_scheduler
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        scheduler.mark_started(store, minutes);
+                    }
                     let core = core.clone();
+                    let store = store.clone();
+                    let delay_scheduler = delay_scheduler.clone();
                     let interval_secs = i64::from(minutes) * 60;
+                    let trigger = match decision {
+                        scheduler::DelayTestDue::Startup => "startup",
+                        scheduler::DelayTestDue::Scheduled => "schedule",
+                        scheduler::DelayTestDue::None => "schedule",
+                    };
                     tokio::spawn(async move {
                         let _ = core
-                            .test_due_all_triggered(interval_secs, "schedule")
+                            .test_due_all_triggered(interval_secs, trigger)
                             .await;
                         let _ = core.list_nodes().await;
+                        if core.is_running() && core.owns_core_process() {
+                            let mut scheduler = delay_scheduler
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            scheduler.mark_finished(&store, minutes);
+                        }
                     });
                 }
                 let due = {
@@ -598,7 +623,7 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
     let mut reload_pending = false;
     let mut reload_is_switch = false;
     let subscription_scheduler = Arc::new(Mutex::new(SubscriptionRefreshScheduler::new()));
-    let mut delay_scheduler = DelayTestScheduler::new();
+    let delay_scheduler = Arc::new(Mutex::new(DelayTestScheduler::new()));
     let mut last_store_sync = tokio::time::Instant::now();
     daemon::sync_core_pid(&paths::daemon_path(), core.status().pid);
     loop {
@@ -723,19 +748,44 @@ async fn serve_control(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>, owner: u
                     reload_cli_store_from_disk(&store, "[daemon]");
                 }
                 let active = !reload_pending && core.is_running() && core.owns_core_process();
+                let page_active = crate::runtime::probe_presence::is_active();
                 let minutes = {
                     let guard = lock_store(&store);
                     guard.settings().refresh_minutes.max(1)
                 };
-                if delay_scheduler.due(&store, active, minutes) {
-                    delay_scheduler.mark_started(&store, minutes);
+                let decision = {
+                    let mut scheduler = delay_scheduler
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    scheduler.due(&store, active, page_active, minutes)
+                };
+                if decision != scheduler::DelayTestDue::None {
+                    {
+                        let mut scheduler = delay_scheduler
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        scheduler.mark_started(&store, minutes);
+                    }
                     let core = core.clone();
+                    let store = store.clone();
+                    let delay_scheduler = delay_scheduler.clone();
                     let interval_secs = i64::from(minutes) * 60;
+                    let trigger = match decision {
+                        scheduler::DelayTestDue::Startup => "startup",
+                        scheduler::DelayTestDue::Scheduled => "schedule",
+                        scheduler::DelayTestDue::None => "schedule",
+                    };
                     tokio::spawn(async move {
                         let _ = core
-                            .test_due_all_triggered(interval_secs, "schedule")
+                            .test_due_all_triggered(interval_secs, trigger)
                             .await;
                         let _ = core.list_nodes().await;
+                        if core.is_running() && core.owns_core_process() {
+                            let mut scheduler = delay_scheduler
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            scheduler.mark_finished(&store, minutes);
+                        }
                     });
                 }
                 let due = {

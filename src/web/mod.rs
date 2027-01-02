@@ -440,7 +440,6 @@ async fn api_events(
     let service = state.service.clone();
     let mut receiver = service.subscribe();
     let (initial, queued) = snapshot_for_stream(&service, &mut receiver).await;
-    service.probe_nodes_after_load();
     let interval = tokio::time::interval(Duration::from_secs(15));
     let shutdown = state.shutdown.clone();
     let state = (Some(initial), queued, receiver, interval, shutdown, service, false);

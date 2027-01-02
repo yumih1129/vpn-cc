@@ -347,13 +347,59 @@ pub(crate) fn append_delay_history_observations(
         maintenance.last_cleanup_at = newest_at;
         write_delay_history_maintenance(runtime_dir, &maintenance)?;
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
+    append_delay_history_payload(&path, &payload)
+}
+
+fn open_delay_history_append(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+            let _ = crate::config::mihomo::restrict_dir(parent);
+        }
+    }
+    crate::paths::apply_helper_owner(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    let _ = crate::config::mihomo::restrict_file(path);
+    Ok(file)
+}
+
+fn append_delay_history_payload(path: &Path, payload: &str) -> AppResult<()> {
     use std::io::Write as _;
-    file.write_all(payload.as_bytes())?;
-    file.flush()?;
+    match open_delay_history_append(path) {
+        Ok(mut file) => {
+            file.write_all(payload.as_bytes())?;
+            file.flush()?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            let existing = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(read_error)
+                    if matches!(
+                        read_error.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    String::new()
+                }
+                Err(read_error) => return Err(read_error.into()),
+            };
+            let mut merged = existing;
+            if !merged.is_empty() && !merged.ends_with('\n') {
+                merged.push('\n');
+            }
+            merged.push_str(payload);
+            crate::store::atomic_write_text(path, &merged, true)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }
 
@@ -666,5 +712,103 @@ pub(crate) fn prune_delay_entries(
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_history_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-delay-history-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        dir
+    }
+
+    fn test_result() -> TestResult {
+        TestResult {
+            name: "A".to_string(),
+            delay: Some(120),
+            alive: true,
+            loss_rate: Some(0.0),
+            jitter: Some(0),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delay_history_file_is_private_and_keeps_all_points() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_history_dir("private");
+        let current = HashMap::from([("A".to_string(), "fp-a".to_string())]);
+        let results = vec![test_result()];
+        let now = chrono::Local::now().timestamp();
+        for offset in [60, 30, 0] {
+            append_delay_history(&dir, &current, &results, now - offset, "page")
+                .expect("追加历史");
+        }
+        let path = delay_history_path(&dir);
+        let mode = std::fs::metadata(&path)
+            .expect("读取历史元数据")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let points = read_delay_history_points(&dir, "A", "fp-a", DelayRange::Hours3);
+        assert_eq!(points.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delay_history_append_recovers_from_permission_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_history_dir("recover");
+        let now = chrono::Local::now().timestamp();
+        let path = delay_history_path(&dir);
+        let existing = StoredDelayHistoryPoint {
+            name: "A".to_string(),
+            at: now - 60,
+            delay: Some(120),
+            alive: true,
+            trigger: Some("schedule".to_string()),
+            fingerprint: Some("fp-a".to_string()),
+            loss_rate: Some(0.0),
+            jitter: Some(0),
+        };
+        let incoming = StoredDelayHistoryPoint {
+            name: "A".to_string(),
+            at: now,
+            delay: Some(120),
+            alive: true,
+            trigger: Some("page".to_string()),
+            fingerprint: Some("fp-a".to_string()),
+            loss_rate: Some(0.0),
+            jitter: Some(0),
+        };
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&existing).expect("序列化历史")),
+        )
+        .expect("写入历史");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+            .expect("设置只读权限");
+        let payload = format!("{}\n", serde_json::to_string(&incoming).expect("序列化历史"));
+        append_delay_history_payload(&path, &payload).expect("权限拒绝后回退追加");
+        let points = read_delay_history_points(&dir, "A", "fp-a", DelayRange::Hours3);
+        assert_eq!(points.len(), 2);
+        let mode = std::fs::metadata(&path)
+            .expect("读取历史元数据")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

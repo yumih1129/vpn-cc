@@ -308,10 +308,20 @@ impl SubscriptionRefreshScheduler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DelayTestDue {
+    None,
+    Startup,
+    Scheduled,
+}
+
 pub struct DelayTestScheduler {
     last_minutes: Option<u32>,
     due: Option<tokio::time::Instant>,
     was_running: bool,
+    running_probe: bool,
+    startup_pending: bool,
+    page_active: bool,
 }
 
 impl Default for DelayTestScheduler {
@@ -320,6 +330,9 @@ impl Default for DelayTestScheduler {
             last_minutes: None,
             due: None,
             was_running: false,
+            running_probe: false,
+            startup_pending: false,
+            page_active: false,
         }
     }
 }
@@ -334,7 +347,10 @@ pub fn write_delay_schedule(store: &Arc<Mutex<Store>>, next_at: Option<String>) 
     }
 }
 
-fn restored_due_instant(store: &Arc<Mutex<Store>>, now: tokio::time::Instant) -> tokio::time::Instant {
+fn restored_future_due(
+    store: &Arc<Mutex<Store>>,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
     let saved = {
         let guard = lock_store(store);
         guard.delay_next_test_at()
@@ -345,10 +361,9 @@ fn restored_due_instant(store: &Arc<Mutex<Store>>, now: tokio::time::Instant) ->
         .map(|deadline| deadline.with_timezone(&Utc) - Utc::now());
     match remaining {
         Some(delta) if delta.num_milliseconds() > 0 => {
-            now + Duration::from_millis(delta.num_milliseconds() as u64)
+            Some(now + Duration::from_millis(delta.num_milliseconds() as u64))
         }
-        Some(_) => now,
-        None => now,
+        _ => None,
     }
 }
 
@@ -361,36 +376,100 @@ impl DelayTestScheduler {
         &mut self,
         store: &Arc<Mutex<Store>>,
         running: bool,
+        page_active: bool,
         minutes: u32,
-    ) -> bool {
+    ) -> DelayTestDue {
         let minutes = minutes.max(1);
+        let period = Duration::from_secs(u64::from(minutes) * 60);
         let now = tokio::time::Instant::now();
         if !running {
             self.was_running = false;
+            self.running_probe = false;
+            self.startup_pending = false;
+            self.page_active = false;
             self.due = None;
             self.last_minutes = Some(minutes);
-            return false;
+            return DelayTestDue::None;
         }
         if !self.was_running {
             self.was_running = true;
             self.last_minutes = Some(minutes);
-            self.due = Some(restored_due_instant(store, now));
-        } else if self.last_minutes.is_some_and(|last| last != minutes) {
-            self.due = Some(now + Duration::from_secs(u64::from(minutes) * 60));
+            self.running_probe = false;
+            self.startup_pending = false;
+            self.page_active = page_active;
+            match restored_future_due(store, now) {
+                Some(at) => self.due = Some(at),
+                None => {
+                    self.due = Some(now);
+                    self.startup_pending = true;
+                }
+            }
+        } else {
+            if self.last_minutes.is_some_and(|last| last != minutes) {
+                self.last_minutes = Some(minutes);
+                if !self.running_probe {
+                    if self.startup_pending {
+                        self.due = Some(now);
+                    } else {
+                        self.due = Some(now + period);
+                        write_delay_schedule(
+                            store,
+                            Some(crate::store::iso_after_secs(i64::from(minutes) * 60)),
+                        );
+                    }
+                }
+            }
+            let was_page_active = self.page_active;
+            self.page_active = page_active;
+            if was_page_active
+                && !page_active
+                && !self.running_probe
+                && !self.startup_pending
+                && self.due.is_some_and(|at| now >= at)
+            {
+                self.due = Some(now + period);
+                write_delay_schedule(
+                    store,
+                    Some(crate::store::iso_after_secs(i64::from(minutes) * 60)),
+                );
+            }
+        }
+        if self.running_probe {
+            return DelayTestDue::None;
+        }
+        if !self.due.is_some_and(|at| now >= at) {
+            return DelayTestDue::None;
+        }
+        if self.startup_pending {
+            return DelayTestDue::Startup;
+        }
+        if self.page_active {
+            self.due = Some(now + period);
             write_delay_schedule(
                 store,
                 Some(crate::store::iso_after_secs(i64::from(minutes) * 60)),
             );
+            return DelayTestDue::None;
         }
-        self.last_minutes = Some(minutes);
-        running && self.due.is_some_and(|at| now >= at)
+        DelayTestDue::Scheduled
     }
 
-    pub fn mark_started(&mut self, store: &Arc<Mutex<Store>>, minutes: u32) {
-        let minutes = minutes.max(1);
-        self.due = Some(
-            tokio::time::Instant::now() + Duration::from_secs(u64::from(minutes) * 60),
-        );
+    pub fn mark_started(&mut self, _store: &Arc<Mutex<Store>>, minutes: u32) {
+        self.last_minutes = Some(minutes.max(1));
+        self.running_probe = true;
+        self.startup_pending = false;
+        self.due = None;
+    }
+
+    pub fn mark_finished(&mut self, store: &Arc<Mutex<Store>>, minutes: u32) {
+        if !self.was_running || !self.running_probe {
+            return;
+        }
+        let minutes = self.last_minutes.unwrap_or(minutes).max(1);
+        self.running_probe = false;
+        self.startup_pending = false;
+        let period = Duration::from_secs(u64::from(minutes) * 60);
+        self.due = Some(tokio::time::Instant::now() + period);
         write_delay_schedule(
             store,
             Some(crate::store::iso_after_secs(i64::from(minutes) * 60)),
@@ -607,6 +686,7 @@ pub fn spawn_subscription_refresh(
 mod tests {
     use super::*;
     use crate::store::Store;
+    use std::path::PathBuf;
 
     #[test]
     fn due_defers_until_begin_and_failure_retries_shortly() {
@@ -945,4 +1025,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn delay_scheduler_store(label: &str) -> (PathBuf, Arc<Mutex<Store>>) {
+        let dir = std::env::temp_dir().join(format!(
+            "vpn-cc-delay-scheduler-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let store = Arc::new(Mutex::new(Store::load(None, Some(dir.as_path())).expect("加载设置")));
+        (dir, store)
+    }
+
+    #[test]
+    fn delay_scheduler_runs_startup_once_and_starts_period_after_finish() {
+        let (dir, store) = delay_scheduler_store("startup");
+        let mut scheduler = DelayTestScheduler::new();
+        assert_eq!(
+            scheduler.due(&store, true, false, 1),
+            DelayTestDue::Startup,
+            "首次运行应执行启动探测"
+        );
+        scheduler.mark_started(&store, 1);
+        assert_eq!(
+            scheduler.due(&store, true, false, 1),
+            DelayTestDue::None,
+            "启动探测进行中不应再次触发"
+        );
+        assert!(
+            lock_store(&store).delay_next_test_at().is_none(),
+            "启动探测未结束时不应写入下一周期"
+        );
+        scheduler.mark_finished(&store, 1);
+        let next = lock_store(&store)
+            .delay_next_test_at()
+            .expect("启动探测结束后应写入下一周期");
+        let deadline = chrono::DateTime::parse_from_rfc3339(&next).expect("有效时间");
+        let delay = (deadline.with_timezone(&Utc) - Utc::now()).num_seconds();
+        assert!(
+            delay >= 50 && delay <= 60,
+            "启动探测结束后应重新开始完整周期，实际剩余 {delay} 秒"
+        );
+        assert_eq!(
+            scheduler.due(&store, true, false, 1),
+            DelayTestDue::None,
+            "启动探测结束后不应立刻触发定时任务"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delay_scheduler_preserves_future_schedule_on_activation() {
+        let (dir, store) = delay_scheduler_store("future");
+        let future = crate::store::iso_after_secs(120);
+        write_delay_schedule(&store, Some(future.clone()));
+        let mut scheduler = DelayTestScheduler::new();
+        assert_eq!(scheduler.due(&store, true, false, 1), DelayTestDue::None);
+        assert_eq!(
+            lock_store(&store).delay_next_test_at().as_deref(),
+            Some(future.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delay_scheduler_suppresses_scheduled_while_page_active_and_resumes_smoothly() {
+        let (dir, store) = delay_scheduler_store("page");
+        let mut scheduler = DelayTestScheduler::new();
+        assert_eq!(
+            scheduler.due(&store, true, true, 1),
+            DelayTestDue::Startup,
+            "节点页驻留时仍完成一次启动探测"
+        );
+        scheduler.mark_started(&store, 1);
+        scheduler.mark_finished(&store, 1);
+        scheduler.due = Some(tokio::time::Instant::now());
+        assert_eq!(
+            scheduler.due(&store, true, true, 1),
+            DelayTestDue::None,
+            "节点页驻留期间到期不应执行定时任务"
+        );
+        let next = lock_store(&store)
+            .delay_next_test_at()
+            .expect("页驻留到期应顺延下一周期");
+        let deadline = chrono::DateTime::parse_from_rfc3339(&next).expect("有效时间");
+        let delay = (deadline.with_timezone(&Utc) - Utc::now()).num_seconds();
+        assert!(
+            delay >= 50 && delay <= 60,
+            "页驻留到期应顺延约一个周期，实际剩余 {delay} 秒"
+        );
+        scheduler.due = Some(tokio::time::Instant::now());
+        assert_eq!(
+            scheduler.due(&store, true, false, 1),
+            DelayTestDue::None,
+            "离开节点页时已到期计划不应立即补跑"
+        );
+        scheduler.due = Some(tokio::time::Instant::now());
+        assert_eq!(
+            scheduler.due(&store, true, false, 1),
+            DelayTestDue::Scheduled,
+            "离开节点页后新周期到期应正常执行定时任务"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

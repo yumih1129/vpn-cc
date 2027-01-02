@@ -44,6 +44,7 @@ pub fn ensure_initialized() -> AppResult<InitReport> {
         fs::create_dir_all(dir)?;
         restrict_dir(dir);
     }
+    paths::reclaim_helper_ownership(&paths::runtime_dir());
     crate::core::geo::cleanup_stale_temp_files(&paths::runtime_dir());
     if !initialized {
         let config_file = paths::config_file();

@@ -465,21 +465,39 @@ fn spawn_install(
 
 fn spawn_node_test(
     core: Arc<MihomoCore>,
+    store: Arc<Mutex<Store>>,
     sender: &mpsc::Sender<UiEvent>,
     busy: &Arc<AtomicBool>,
+    delay_scheduler: Arc<Mutex<crate::service::scheduler::DelayTestScheduler>>,
     interval_secs: i64,
+    minutes: u32,
+    trigger: &'static str,
 ) -> bool {
     if busy.swap(true, Ordering::SeqCst) {
         return false;
+    }
+    {
+        let mut scheduler = delay_scheduler
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        scheduler.mark_started(&store, minutes);
     }
     let core = core.clone();
     let sender = sender.clone();
     let busy = busy.clone();
     tokio::spawn(async move {
         let _ = core
-            .test_due_all_triggered(interval_secs, "schedule")
+            .test_due_all_triggered(interval_secs, trigger)
             .await;
         let nodes = core.list_nodes().await;
+        if core.is_running() && core.owns_core_process() {
+            {
+                let mut scheduler = delay_scheduler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                scheduler.mark_finished(&store, minutes);
+            }
+        }
         busy.store(false, Ordering::SeqCst);
         let _ = sender.send(UiEvent::Nodes(nodes)).await;
     });
@@ -770,10 +788,12 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
     fast_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_view = app.view;
     let mut last_running = false;
-    let mut delay_schedule_initialized = false;
-    let mut last_refresh_minutes: Option<u32> = None;
-    let mut node_test_pending = false;
-    let mut node_test_at: Option<tokio::time::Instant> = None;
+    let mut schedule_cleared = false;
+    let delay_scheduler = Arc::new(Mutex::new(
+        crate::service::scheduler::DelayTestScheduler::new(),
+    ));
+    let mut page_presence_touched_at: Option<tokio::time::Instant> = None;
+    let mut page_presence_marked = false;
     let subscription_scheduler = Arc::new(Mutex::new(
         crate::service::scheduler::SubscriptionRefreshScheduler::new(),
     ));
@@ -1015,9 +1035,6 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
                 if entered_nodes {
                     nodes_refresh_pending = true;
                     history_refresh_pending = true;
-                    if node_test_at.is_none() {
-                        node_test_pending = true;
-                    }
                 }
                 if app.status.state == CoreState::Running {
                     match app.view {
@@ -1044,69 +1061,65 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
             let running = app.status.state == CoreState::Running;
             let owns_core = app.core.owns_core_process();
             if running {
-                delay_schedule_initialized = true;
-            } else if !delay_schedule_initialized {
+                schedule_cleared = false;
+            } else if !schedule_cleared {
                 crate::service::scheduler::write_delay_schedule(&app.store, None);
                 let _ = crate::delay_progress::remove(&paths::runtime_dir());
-                delay_schedule_initialized = true;
+                schedule_snapshot.1 = None;
+                schedule_cleared = true;
             }
-            let refresh_minutes = app.refresh_minutes().max(1);
-            let minutes_changed =
-                last_refresh_minutes.is_some_and(|last| last != refresh_minutes);
-            last_refresh_minutes = Some(refresh_minutes);
-            if running && !last_running {
-                node_test_pending = true;
-                node_test_at = None;
-            } else if !running {
-                node_test_pending = false;
-                if last_running {
-                    crate::service::scheduler::write_delay_schedule(&app.store, None);
-                    let _ = crate::delay_progress::remove(&paths::runtime_dir());
-                    schedule_snapshot.1 = None;
-                    dirty = true;
-                }
-                node_test_at = None;
-            } else if minutes_changed {
-                node_test_at = Some(
-                    tokio::time::Instant::now()
-                        + Duration::from_secs(u64::from(refresh_minutes) * 60),
-                );
-                let next = crate::store::iso_after_secs(i64::from(refresh_minutes) * 60);
-                crate::service::scheduler::write_delay_schedule(
-                    &app.store,
-                    Some(next.clone()),
-                );
-                schedule_snapshot.1 = Some(next);
+            if last_running && !running {
+                schedule_snapshot.1 = None;
                 dirty = true;
             }
             last_running = running;
-            if running && owns_core {
-                let due = node_test_pending
-                    || node_test_at.is_some_and(|at| tokio::time::Instant::now() >= at);
-                if due
-                    && spawn_node_test(
-                        app.core.clone(),
-                        &sender,
-                        &node_test_busy,
-                        i64::from(refresh_minutes) * 60,
-                    )
+            let nodes_page_active = app.view == View::Nodes && running;
+            if nodes_page_active {
+                if page_presence_touched_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
                 {
-                    node_test_pending = false;
-                    node_test_at = Some(
-                        tokio::time::Instant::now()
-                            + Duration::from_secs(u64::from(refresh_minutes) * 60),
+                    let node_name = app.current_node().map(|node| node.name);
+                    let _ = crate::runtime::probe_presence::touch(
+                        crate::runtime::probe_presence::PresenceSource::Tui,
+                        node_name.as_deref(),
                     );
-                    let next = crate::store::iso_after_secs(i64::from(refresh_minutes) * 60);
-                    crate::service::scheduler::write_delay_schedule(
-                        &app.store,
-                        Some(next.clone()),
-                    );
-                    schedule_snapshot.1 = Some(next);
+                    page_presence_touched_at = Some(tokio::time::Instant::now());
+                    page_presence_marked = true;
+                }
+            } else if page_presence_marked || page_presence_touched_at.is_some() {
+                crate::runtime::probe_presence::clear(
+                    crate::runtime::probe_presence::PresenceSource::Tui,
+                );
+                page_presence_touched_at = None;
+                page_presence_marked = false;
+            }
+            let refresh_minutes = app.refresh_minutes().max(1);
+            let page_active = crate::runtime::probe_presence::is_active();
+            let delay_active = running && owns_core;
+            let decision = {
+                let mut scheduler = delay_scheduler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                scheduler.due(&app.store, delay_active, page_active, refresh_minutes)
+            };
+            if decision != crate::service::scheduler::DelayTestDue::None {
+                let trigger = match decision {
+                    crate::service::scheduler::DelayTestDue::Startup => "startup",
+                    crate::service::scheduler::DelayTestDue::Scheduled => "schedule",
+                    crate::service::scheduler::DelayTestDue::None => "schedule",
+                };
+                if spawn_node_test(
+                    app.core.clone(),
+                    app.store.clone(),
+                    &sender,
+                    &node_test_busy,
+                    delay_scheduler.clone(),
+                    i64::from(refresh_minutes) * 60,
+                    refresh_minutes,
+                    trigger,
+                ) {
                     dirty = true;
                 }
-            } else if running && !owns_core {
-                node_test_pending = false;
-                node_test_at = None;
             }
             let subscription_active = running && owns_core;
             let subscription_due = {
@@ -1469,6 +1482,7 @@ pub async fn run_tui(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppResu
         }
     }
     .await;
+    crate::runtime::probe_presence::clear(crate::runtime::probe_presence::PresenceSource::Tui);
     cancel_all_installs();
     drop(cursor_guard);
     ratatui::restore();

@@ -26,7 +26,6 @@ use crate::service::dto::*;
 
 const TRAFFIC_HISTORY: usize = 120;
 const MAX_LOGS: usize = 200;
-const NODE_PAGE_PRESENCE_TTL: Duration = Duration::from_secs(12);
 const NODE_PAGE_AUTO_TEST_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -354,12 +353,6 @@ struct EnvState {
     mihomo_path: Option<String>,
 }
 
-#[derive(Clone)]
-struct NodePagePresence {
-    node: String,
-    seen_at: Instant,
-}
-
 pub struct ControlService {
     pub core: Arc<MihomoCore>,
     pub store: Arc<Mutex<Store>>,
@@ -376,7 +369,6 @@ pub struct ControlService {
     last_failover_alert: Mutex<Option<String>>,
     last_delay_progress_sig: Mutex<String>,
     node_test_lock: Arc<tokio::sync::Mutex<()>>,
-    node_page_presence: Mutex<Option<NodePagePresence>>,
     action_lock: Arc<tokio::sync::Mutex<()>>,
     row_locks: [Arc<tokio::sync::Mutex<()>>; 4],
     web_port: Option<u16>,
@@ -435,7 +427,6 @@ impl ControlService {
             last_failover_alert: Mutex::new(None),
             last_delay_progress_sig: Mutex::new(String::new()),
             node_test_lock: Arc::new(tokio::sync::Mutex::new(())),
-            node_page_presence: Mutex::new(None),
             action_lock: Arc::new(tokio::sync::Mutex::new(())),
             row_locks: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
             web_port,
@@ -477,23 +468,17 @@ impl ControlService {
         if name.is_empty() {
             return Err(AppError::bad_request("节点名称不能为空"));
         }
-        let mut presence = self
-            .node_page_presence
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *presence = Some(NodePagePresence {
-            node: name.to_string(),
-            seen_at: Instant::now(),
-        });
+        crate::runtime::probe_presence::touch(
+            crate::runtime::probe_presence::PresenceSource::Web,
+            Some(name),
+        )?;
         Ok(json!({ "ok": true }))
     }
 
     pub fn clear_node_page_presence(&self) {
-        let mut presence = self
-            .node_page_presence
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *presence = None;
+        crate::runtime::probe_presence::clear(
+            crate::runtime::probe_presence::PresenceSource::Web,
+        );
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -1221,31 +1206,6 @@ impl ControlService {
         infos
     }
 
-    pub fn probe_nodes_after_load(self: &Arc<Self>) {
-        let service = self.clone();
-        self.spawn_tracked(async move {
-            if service.is_shutting_down() {
-                return;
-            }
-            let Ok(_guard) = service.node_test_lock.clone().try_lock_owned() else {
-                return;
-            };
-            if !service.core.is_running() || service.is_shutting_down() {
-                return;
-            }
-            let interval_secs = {
-                let guard = lock_store(&service.store);
-                i64::from(guard.settings().refresh_minutes.max(1)) * 60
-            };
-            let _ = service
-                .core
-                .test_due_all_triggered(interval_secs, "page")
-                .await;
-            let nodes = service.core.list_nodes().await;
-            service.send(ServiceEvent::Nodes(nodes));
-        });
-    }
-
     pub fn start_collector(self: &Arc<Self>) {
         if self.collector_running.swap(true, Ordering::SeqCst) {
             return;
@@ -1299,17 +1259,9 @@ impl ControlService {
                 }
                 let running = service.core.is_running();
                 let transitioning = service.core.is_transitioning();
-                let active_page_node = {
-                    let presence = service
-                        .node_page_presence
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    presence.and_then(|presence| {
-                        (presence.seen_at.elapsed() <= NODE_PAGE_PRESENCE_TTL)
-                            .then_some(presence.node)
-                    })
-                };
+                let active_page_node = crate::runtime::probe_presence::active_node(
+                    crate::runtime::probe_presence::PresenceSource::Web,
+                );
                 if node_auto_test_node.as_deref() != active_page_node.as_deref() {
                     node_auto_test_node = active_page_node.clone();
                     node_auto_test_at = active_page_node
@@ -1492,7 +1444,7 @@ impl ControlService {
         self.spawn_tracked(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut delay_scheduler = scheduler::DelayTestScheduler::new();
+            let delay_scheduler = Arc::new(Mutex::new(scheduler::DelayTestScheduler::new()));
             let mut schedule_cleared = false;
             loop {
                 ticker.tick().await;
@@ -1507,24 +1459,52 @@ impl ControlService {
                     schedule_cleared = true;
                 }
                 let active = service.core.is_running() && service.core.owns_core_process();
+                let page_active = crate::runtime::probe_presence::is_active();
                 let minutes = {
                     let store = lock_store(&service.store);
                     store.settings().refresh_minutes.max(1)
                 };
-                if delay_scheduler.due(&service.store, active, minutes) {
+                let decision = {
+                    let mut guard = delay_scheduler
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.due(&service.store, active, page_active, minutes)
+                };
+                if decision != scheduler::DelayTestDue::None {
                     if let Ok(guard) = service.node_test_lock.clone().try_lock_owned() {
-                        delay_scheduler.mark_started(&service.store, minutes);
+                        {
+                            let mut guard = delay_scheduler
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.mark_started(&service.store, minutes);
+                        }
                         service.emit_state();
                         let core = service.core.clone();
                         let runner = service.clone();
+                        let store = service.store.clone();
+                        let delay_scheduler = delay_scheduler.clone();
                         let interval_secs = i64::from(minutes) * 60;
+                        let trigger = match decision {
+                            scheduler::DelayTestDue::Startup => "startup",
+                            scheduler::DelayTestDue::Scheduled => "schedule",
+                            scheduler::DelayTestDue::None => "schedule",
+                        };
                         service.spawn_tracked(async move {
                             let _guard = guard;
                             let _ = core
-                                .test_due_all_triggered(interval_secs, "schedule")
+                                .test_due_all_triggered(interval_secs, trigger)
                                 .await;
                             let nodes = core.list_nodes().await;
                             runner.send(ServiceEvent::Nodes(nodes));
+                            if core.is_running() && core.owns_core_process() {
+                                {
+                                    let mut guard = delay_scheduler
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    guard.mark_finished(&store, minutes);
+                                }
+                                runner.emit_state();
+                            }
                         });
                     }
                 }
