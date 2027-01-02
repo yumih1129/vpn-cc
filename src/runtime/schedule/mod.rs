@@ -446,11 +446,11 @@ async fn apply_current_subscription_result(
                 Ok(false) => {}
                 Err(error) => {
                     geo_core.add_log(
-                        &format!("Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试", error.message),
+                        &format!("Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据", error.message),
                         "warn",
                     );
                     eprintln!(
-                        "[vpn-cc] Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
+                        "[vpn-cc] Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据",
                         error.message
                     );
                 }

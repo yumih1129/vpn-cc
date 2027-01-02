@@ -2075,7 +2075,7 @@ impl MihomoCore {
             if skipped > 0 {
                 self.add_log(
                     &format!(
-                        "GeoSite.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOSITE 规则（执行 vpn-cc geo install 安装）"
+                        "GeoSite.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOSITE 规则（请在 Geo 数据中下载或上传后重启核心）"
                     ),
                     "warn",
                 );
@@ -2086,18 +2086,18 @@ impl MihomoCore {
             if skipped > 0 {
                 self.add_log(
                     &format!(
-                        "geoip.metadb 与 Country.mmdb 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（执行 vpn-cc geo install 安装）"
+                        "geoip.metadb 与 Country.mmdb 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（请在 Geo 数据中下载或上传后重启核心）"
                     ),
                     "warn",
                 );
             }
         }
-        if kind == CoreKind::Mihomo && !geo_status.asn {
+        if kind == CoreKind::Mihomo && !geo_status.mihomo_asn_ready() && !geo_status.asn {
             let skipped = rules.iter().filter(|rule| is_asn_rule(rule)).count();
             if skipped > 0 {
                 self.add_log(
                     &format!(
-                        "ASN.mmdb 未就绪，本次启动临时忽略 {skipped} 条 IP-ASN 规则（执行 vpn-cc geo install 安装）"
+                        "ASN.mmdb 未就绪，本次启动临时忽略 {skipped} 条 IP-ASN 规则（请在 Geo 数据中下载或上传后重启核心）"
                     ),
                     "warn",
                 );
@@ -2108,7 +2108,7 @@ impl MihomoCore {
             if skipped > 0 {
                 self.add_log(
                     &format!(
-                        "geoip.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（执行 vpn-cc geo install 安装）"
+                        "geoip.dat 未就绪，本次启动临时忽略 {skipped} 条 GEOIP 规则（请在 Geo 数据中下载或上传后重启核心）"
                     ),
                     "warn",
                 );
@@ -2227,7 +2227,7 @@ impl MihomoCore {
                     rules,
                     geosite_ready: geo_status.geosite,
                     geoip_ready: geo_status.mihomo_geoip_ready(),
-                    asn_ready: geo_status.asn,
+                    asn_ready: geo_status.mihomo_asn_ready(),
                     dns: dns.clone(),
                     ipv6,
                     sniffer: true,

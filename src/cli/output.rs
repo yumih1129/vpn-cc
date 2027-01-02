@@ -242,7 +242,7 @@ pub(super) fn geo_status_json(
         "status": overall,
         "statusLabel": overall.label(),
         "files": files,
-        "hint": geo::install_hint_for(runtime, kind),
+        "hint": geo::install_hint_for_cli(runtime, kind),
     })
 }
 

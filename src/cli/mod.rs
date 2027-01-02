@@ -1170,7 +1170,7 @@ fn rule_mode_hint(store: &Arc<Mutex<Store>>) -> Option<String> {
         }
         settings.core_type
     };
-    geo::install_hint_for(&paths::runtime_dir(), kind)
+    geo::install_hint_for_cli(&paths::runtime_dir(), kind)
 }
 
 fn resolve_mirror_index(mirrors: &[String], target: &str) -> Option<usize> {
@@ -1684,7 +1684,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
             })
             .join("，");
             println!("Geo 数据：{geo_labels}（{}）", runtime.display());
-            if let Some(hint) = geo::install_hint_for(&runtime, kind) {
+            if let Some(hint) = geo::install_hint_for_cli(&runtime, kind) {
                 println!("提示：{hint}");
             }
             println!(
@@ -1940,7 +1940,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                     core.set_mode(parsed).await?;
                     if parsed == ProxyMode::Rule {
                         if let Some(hint) =
-                            geo::install_hint_for(&paths::runtime_dir(), core.core_kind())
+                            geo::install_hint_for_cli(&paths::runtime_dir(), core.core_kind())
                         {
                             println!("提示：{hint}");
                         }
@@ -3157,7 +3157,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                         size
                     );
                 }
-                if let Some(hint) = geo::install_hint_for(&runtime, core_kind) {
+                if let Some(hint) = geo::install_hint_for_cli(&runtime, core_kind) {
                     println!("提示：{hint}");
                 }
                 Ok(())

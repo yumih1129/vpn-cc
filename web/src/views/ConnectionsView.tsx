@@ -364,8 +364,8 @@ export function ConnectionsView({
                   <col style={{ width: 256 }} />
                   <col style={{ width: 176 }} />
                   <col style={{ width: 72 }} />
-                  <col style={{ width: 192 }} />
                   <col style={{ width: 216 }} />
+                  <col style={{ width: 192 }} />
                   <col style={{ width: 96 }} />
                   <col style={{ width: 96 }} />
                   <col style={{ width: 96 }} />

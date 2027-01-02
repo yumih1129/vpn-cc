@@ -24,6 +24,7 @@ pub const ASN_FILE: &str = "ASN.mmdb";
 pub const XRAY_ASSET_DIR: &str = "xray-assets";
 const READY_SUFFIX: &str = ".ready";
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const GEO_CDN_PATH: &str = "gh/MetaCubeX/meta-rules-dat@release";
@@ -48,6 +49,58 @@ static PREPARE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static PREPARE_WAKE: Notify = Notify::const_new();
 static PREPARE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static PREPARE_PROGRESS: std::sync::OnceLock<std::sync::Mutex<Option<PrepareProgress>>> =
+    std::sync::OnceLock::new();
+
+#[derive(Clone, Debug)]
+pub struct PrepareProgress {
+    pub percent: Option<u8>,
+    pub speed: Option<String>,
+    pub message: String,
+}
+
+fn prepare_progress_slot() -> &'static std::sync::Mutex<Option<PrepareProgress>> {
+    PREPARE_PROGRESS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn set_prepare_progress(progress: Option<PrepareProgress>) {
+    if let Ok(mut guard) = prepare_progress_slot().lock() {
+        *guard = progress;
+    }
+}
+
+pub fn clear_prepare_progress() {
+    set_prepare_progress(None);
+}
+
+pub fn current_prepare_progress() -> Option<PrepareProgress> {
+    prepare_progress_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+fn geo_progress_percent(
+    file_index: usize,
+    file_count: usize,
+    written: u64,
+    total: Option<u64>,
+) -> u8 {
+    let file_count = file_count.max(1) as f64;
+    let current = total
+        .filter(|total| *total > 0)
+        .map(|total| (written as f64 / total as f64).clamp(0.0, 1.0))
+        .unwrap_or(0.0);
+    (((file_index as f64 + current) / file_count).clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+fn geo_speed_text(bytes_per_second: f64) -> String {
+    if bytes_per_second >= 1048576.0 {
+        format!("{:.1} MB/s", bytes_per_second / 1048576.0)
+    } else {
+        format!("{:.0} KB/s", bytes_per_second / 1024.0)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ReadyKey {
     path: PathBuf,
@@ -242,6 +295,9 @@ pub struct GeoStatus {
     pub geoip: bool,
     pub geoip_metadb: bool,
     pub asn: bool,
+    pub mmdb_active: bool,
+    pub geoip_metadb_active: bool,
+    pub asn_active: bool,
 }
 
 impl GeoStatus {
@@ -257,7 +313,11 @@ impl GeoStatus {
     }
 
     pub fn mihomo_geoip_ready(&self) -> bool {
-        self.geoip_metadb || self.mmdb
+        self.geoip_metadb_active || self.mmdb_active
+    }
+
+    pub fn mihomo_asn_ready(&self) -> bool {
+        self.asn_active
     }
 }
 
@@ -272,12 +332,8 @@ pub const MIHOMO_FILES: [&str; 3] = [GEOSITE_FILE, GEOIP_META_FILE, ASN_FILE];
 pub const SINGBOX_FILES: [&str; 2] = [GEOSITE_FILE, GEOIP_FILE];
 pub const XRAY_FILES: [&str; 2] = [GEOSITE_FILE, GEOIP_FILE];
 
-pub fn prepare_files_for(kind: CoreKind) -> &'static [&'static str] {
-    match kind {
-        CoreKind::Mihomo => &MIHOMO_FILES,
-        CoreKind::Xray => &XRAY_FILES,
-        CoreKind::SingBox => &SINGBOX_FILES,
-    }
+pub fn prepare_files_for(_kind: CoreKind) -> &'static [&'static str] {
+    &FILES
 }
 
 fn file_path(runtime_dir: &Path, file: &str) -> PathBuf {
@@ -403,12 +459,63 @@ fn file_ready(runtime_dir: &Path, file: &str) -> bool {
     read_verified_geo_impl(runtime_dir, file, false).is_some()
 }
 
+const GEO_MODE_FILE: &str = "geo-mode";
 const COUNTRY_MMDB_FILES: [&str; 2] = ["Country.mmdb", "country.mmdb"];
 const OTHER_MMDB_FILES: [&str; 2] = ["geoip.db", "GeoIP.db"];
+const GEOIP_META_FILES: [&str; 2] = ["geoip.metadb", "GeoIP.metadb"];
 const ASN_VARIANT_FILES: [&str; 3] = ["asn.mmdb", "GeoLite2-ASN.mmdb", "geolite2-asn.mmdb"];
+const ASN_FILES: [&str; 4] = [ASN_FILE, "asn.mmdb", "GeoLite2-ASN.mmdb", "geolite2-asn.mmdb"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MihomoGeoMode {
+    Country,
+    Metadb,
+}
+
+impl MihomoGeoMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Country => "country",
+            Self::Metadb => "metadb",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "country" => Some(Self::Country),
+            "metadb" => Some(Self::Metadb),
+            _ => None,
+        }
+    }
+}
 
 fn legacy_backup_name(file: &str) -> String {
     format!(".{file}.legacy")
+}
+
+fn geo_mode_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(GEO_MODE_FILE)
+}
+
+fn read_mihomo_geo_mode(runtime_dir: &Path) -> Option<MihomoGeoMode> {
+    fs::read_to_string(geo_mode_path(runtime_dir))
+        .ok()
+        .and_then(|raw| MihomoGeoMode::parse(&raw))
+}
+
+fn write_mihomo_geo_mode(runtime_dir: &Path, mode: MihomoGeoMode) -> AppResult<()> {
+    crate::store::atomic_write_text(
+        &geo_mode_path(runtime_dir),
+        &format!("{}\n", mode.as_str()),
+        true,
+    )
+}
+
+fn country_mmdb_active(runtime_dir: &Path) -> bool {
+    COUNTRY_MMDB_FILES
+        .iter()
+        .chain(OTHER_MMDB_FILES.iter())
+        .any(|file| file_ready(runtime_dir, file))
 }
 
 fn country_mmdb_ready(runtime_dir: &Path) -> bool {
@@ -418,17 +525,28 @@ fn country_mmdb_ready(runtime_dir: &Path) -> bool {
     })
 }
 
-fn geoip_metadb_ready(runtime_dir: &Path) -> bool {
-    ["geoip.metadb", "GeoIP.metadb"]
+fn geoip_metadb_active(runtime_dir: &Path) -> bool {
+    GEOIP_META_FILES
         .iter()
         .any(|file| file_ready(runtime_dir, file))
 }
 
+fn geoip_metadb_ready(runtime_dir: &Path) -> bool {
+    GEOIP_META_FILES.iter().any(|file| {
+        let backup = legacy_backup_name(file);
+        file_ready(runtime_dir, file) || file_ready(runtime_dir, &backup)
+    })
+}
+
+fn asn_active(runtime_dir: &Path) -> bool {
+    ASN_FILES.iter().any(|file| file_ready(runtime_dir, file))
+}
+
 fn asn_ready(runtime_dir: &Path) -> bool {
-    file_ready(runtime_dir, ASN_FILE)
-        || ASN_VARIANT_FILES
-            .iter()
-            .any(|file| file_ready(runtime_dir, file))
+    ASN_FILES.iter().any(|file| {
+        let backup = legacy_backup_name(file);
+        file_ready(runtime_dir, file) || file_ready(runtime_dir, &backup)
+    })
 }
 
 fn move_geo_file(runtime_dir: &Path, from: &str, to: &str) -> std::io::Result<()> {
@@ -467,29 +585,89 @@ fn normalize_asn_filename(runtime_dir: &Path, warnings: &mut Vec<String>) {
     }
 }
 
+fn hide_geo_file(runtime_dir: &Path, file: &str, warnings: &mut Vec<String>) {
+    if !file_path(runtime_dir, file).is_file() {
+        return;
+    }
+    if let Err(error) = move_geo_file(runtime_dir, file, &legacy_backup_name(file)) {
+        warnings.push(format!("Geo 数据优先级同步失败：无法移出 {file}（{error}）"));
+    }
+}
+
+fn restore_geo_file(runtime_dir: &Path, file: &str, warnings: &mut Vec<String>) -> bool {
+    let backup_name = legacy_backup_name(file);
+    if file_ready(runtime_dir, file) || !file_ready(runtime_dir, &backup_name) {
+        return false;
+    }
+    match move_geo_file(runtime_dir, &backup_name, file) {
+        Ok(()) => true,
+        Err(error) => {
+            warnings.push(format!("Geo 数据回退失败：无法还原 {file}（{error}）"));
+            false
+        }
+    }
+}
+
+fn remove_legacy_backup(runtime_dir: &Path, file: &str) {
+    let backup_name = legacy_backup_name(file);
+    let _ = fs::remove_file(file_path(runtime_dir, &backup_name));
+    let _ = fs::remove_file(ready_path(runtime_dir, &backup_name));
+}
+
 pub fn sync_mihomo_geo_precedence(runtime_dir: &Path) -> Vec<String> {
     let mut warnings = Vec::new();
-    normalize_asn_filename(runtime_dir, &mut warnings);
-    let prefer_metadb = geoip_metadb_ready(runtime_dir);
-    let names = COUNTRY_MMDB_FILES
-        .iter()
-        .chain(OTHER_MMDB_FILES.iter());
-    for &file in names {
-        let target = file_path(runtime_dir, file);
-        let backup_name = legacy_backup_name(file);
-        let backup = file_path(runtime_dir, &backup_name);
-        if prefer_metadb {
-            if !target.is_file() {
-                continue;
+    let mode = read_mihomo_geo_mode(runtime_dir).unwrap_or_else(|| {
+        if geoip_metadb_active(runtime_dir) {
+            MihomoGeoMode::Metadb
+        } else {
+            MihomoGeoMode::Country
+        }
+    });
+    match mode {
+        MihomoGeoMode::Metadb => {
+            if !geoip_metadb_active(runtime_dir) {
+                for &file in &GEOIP_META_FILES {
+                    if restore_geo_file(runtime_dir, file, &mut warnings) {
+                        break;
+                    }
+                }
             }
-            if let Err(error) = move_geo_file(runtime_dir, file, &backup_name) {
-                warnings.push(format!(
-                    "Geo 数据优先级同步失败：无法移出 {file}（{error}）；mihomo 可能仍读取旧 MMDB"
-                ));
+            if !asn_active(runtime_dir) {
+                for &file in &ASN_FILES {
+                    if restore_geo_file(runtime_dir, file, &mut warnings) {
+                        break;
+                    }
+                }
             }
-        } else if backup.is_file() && !target.exists() {
-            if let Err(error) = move_geo_file(runtime_dir, &backup_name, file) {
-                warnings.push(format!("Geo 数据回退失败：无法还原 {file}（{error}）"));
+            normalize_asn_filename(runtime_dir, &mut warnings);
+            if geoip_metadb_active(runtime_dir) {
+                for &file in &GEOIP_META_FILES {
+                    remove_legacy_backup(runtime_dir, file);
+                }
+            }
+            if asn_active(runtime_dir) {
+                for &file in &ASN_FILES {
+                    remove_legacy_backup(runtime_dir, file);
+                }
+            }
+            for &file in COUNTRY_MMDB_FILES.iter().chain(OTHER_MMDB_FILES.iter()) {
+                hide_geo_file(runtime_dir, file, &mut warnings);
+            }
+        }
+        MihomoGeoMode::Country => {
+            for &file in COUNTRY_MMDB_FILES.iter().chain(OTHER_MMDB_FILES.iter()) {
+                restore_geo_file(runtime_dir, file, &mut warnings);
+            }
+            if country_mmdb_active(runtime_dir) {
+                for &file in COUNTRY_MMDB_FILES.iter().chain(OTHER_MMDB_FILES.iter()) {
+                    remove_legacy_backup(runtime_dir, file);
+                }
+            }
+            for &file in &GEOIP_META_FILES {
+                hide_geo_file(runtime_dir, file, &mut warnings);
+            }
+            for &file in &ASN_FILES {
+                hide_geo_file(runtime_dir, file, &mut warnings);
             }
         }
     }
@@ -503,6 +681,9 @@ pub fn status(runtime_dir: &Path) -> GeoStatus {
         geoip: file_ready(runtime_dir, GEOIP_FILE),
         geoip_metadb: geoip_metadb_ready(runtime_dir),
         asn: asn_ready(runtime_dir),
+        mmdb_active: country_mmdb_active(runtime_dir),
+        geoip_metadb_active: geoip_metadb_active(runtime_dir),
+        asn_active: asn_active(runtime_dir),
     }
 }
 
@@ -518,53 +699,42 @@ pub fn is_ready_for(runtime_dir: &Path, kind: CoreKind) -> bool {
     }
 }
 
-pub fn needs_prepare_for(runtime_dir: &Path, kind: CoreKind) -> bool {
+pub fn needs_prepare_for(runtime_dir: &Path, _kind: CoreKind) -> bool {
     let status = status(runtime_dir);
-    match kind {
-        CoreKind::Mihomo => !status.geosite || !status.geoip_metadb || !status.asn,
-        CoreKind::Xray | CoreKind::SingBox => !status.geosite || !status.geoip,
-    }
+    FILES.iter().any(|file| !status.file_ready(*file))
 }
 
-pub fn readiness_files_for(runtime_dir: &Path, kind: CoreKind) -> Vec<&'static str> {
-    match kind {
-        CoreKind::Mihomo => {
-            let status = status(runtime_dir);
-            let mut files = vec![GEOSITE_FILE];
-            if !status.geoip_metadb && status.mmdb {
-                files.push(MMDB_FILE);
-            } else {
-                files.push(GEOIP_META_FILE);
-            }
-            files
-        }
-        CoreKind::Xray | CoreKind::SingBox => prepare_files_for(kind).to_vec(),
-    }
+pub fn readiness_files_for(_runtime_dir: &Path, _kind: CoreKind) -> Vec<&'static str> {
+    FILES.to_vec()
 }
 
-pub fn install_hint_for(runtime_dir: &Path, kind: CoreKind) -> Option<String> {
+fn missing_geo_files(runtime_dir: &Path) -> Vec<&'static str> {
     let status = status(runtime_dir);
-    let mut missing = Vec::new();
-    if !status.geosite {
-        missing.push(GEOSITE_FILE);
-    }
-    match kind {
-        CoreKind::Mihomo => {
-            if !status.mihomo_geoip_ready() {
-                missing.push(GEOIP_META_FILE);
-            }
-        }
-        CoreKind::Xray | CoreKind::SingBox => {
-            if !status.geoip {
-                missing.push(GEOIP_FILE);
-            }
-        }
-    }
+    FILES
+        .iter()
+        .copied()
+        .filter(|file| !status.file_ready(*file))
+        .collect()
+}
+
+pub fn install_hint_for(runtime_dir: &Path, _kind: CoreKind) -> Option<String> {
+    let missing = missing_geo_files(runtime_dir);
     if missing.is_empty() {
         return None;
     }
     Some(format!(
-        "Geo 数据不可用（{} 校验失败或缺失）；GEOSITE / GEOIP 规则将被忽略，执行 vpn-cc geo install 后重启核心可恢复",
+        "Geo 数据不可用（{} 校验失败或缺失）；请在 Geo 数据行点击下载或上传按钮补齐后重启核心可恢复",
+        missing.join(" 与 ")
+    ))
+}
+
+pub fn install_hint_for_cli(runtime_dir: &Path, _kind: CoreKind) -> Option<String> {
+    let missing = missing_geo_files(runtime_dir);
+    if missing.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Geo 数据不可用（{} 校验失败或缺失）；执行 vpn-cc geo install 后重启核心可恢复",
         missing.join(" 与 ")
     ))
 }
@@ -649,6 +819,7 @@ async fn fetch_to_temp<F: FnMut(u64, Option<u64>)>(
     client: &reqwest::Client,
     url: &str,
     temp: &Path,
+    fallback_total: Option<u64>,
     mut on_tick: F,
 ) -> AppResult<u64> {
     let mut response = client
@@ -662,7 +833,7 @@ async fn fetch_to_temp<F: FnMut(u64, Option<u64>)>(
             response.status().as_u16()
         )));
     }
-    let total = response.content_length();
+    let total = response.content_length().or(fallback_total);
     if total.is_some_and(|total| total > MAX_GEO_BYTES) {
         return Err(AppError::bad_gateway(format!(
             "Geo 数据超过 {} MB 上限，已中止下载",
@@ -924,7 +1095,10 @@ fn valid_digest(raw: &str) -> Option<String> {
         .then(|| digest.to_ascii_lowercase())
 }
 
-fn release_asset_digest(value: &serde_json::Value, file: &str) -> Option<String> {
+fn release_asset_entry<'a>(
+    value: &'a serde_json::Value,
+    file: &str,
+) -> Option<&'a serde_json::Value> {
     let target = remote_file_name(file).to_ascii_lowercase();
     value
         .get("assets")?
@@ -936,9 +1110,20 @@ fn release_asset_digest(value: &serde_json::Value, file: &str) -> Option<String>
                 .and_then(|name| name.as_str())
                 .is_some_and(|name| name.eq_ignore_ascii_case(&target))
         })
-        .and_then(|asset| asset.get("digest"))
+}
+
+fn release_asset_digest(value: &serde_json::Value, file: &str) -> Option<String> {
+    release_asset_entry(value, file)?
+        .get("digest")
         .and_then(|digest| digest.as_str())
         .and_then(valid_digest)
+}
+
+fn release_asset_size(value: &serde_json::Value, file: &str) -> Option<u64> {
+    release_asset_entry(value, file)?
+        .get("size")
+        .and_then(|size| size.as_u64())
+        .filter(|size| *size > 0)
 }
 
 fn geo_digest_env_key(file: &str) -> String {
@@ -951,10 +1136,12 @@ fn geo_digest_env_key(file: &str) -> String {
 struct GeoRelease {
     base: String,
     digests: HashMap<String, String>,
+    sizes: HashMap<String, u64>,
 }
 
 async fn load_geo_release(client: &reqwest::Client, files: &[&str]) -> AppResult<GeoRelease> {
     let mut digests = HashMap::new();
+    let mut sizes = HashMap::new();
     let mut missing = Vec::new();
     for file in files {
         let env_key = geo_digest_env_key(file);
@@ -995,8 +1182,17 @@ async fn load_geo_release(client: &reqwest::Client, files: &[&str]) -> AppResult
             })?;
             digests.insert(file.to_string(), digest);
         }
+        for &file in files {
+            if let Some(size) = release_asset_size(&value, file) {
+                sizes.insert(file.to_string(), size);
+            }
+        }
     }
-    Ok(GeoRelease { base, digests })
+    Ok(GeoRelease {
+        base,
+        digests,
+        sizes,
+    })
 }
 
 fn verify_geo_digest(path: &Path, expected: &str) -> AppResult<()> {
@@ -1102,10 +1298,11 @@ async fn stage_geo_file(
         order,
     )
     .await?;
+    let fallback_total = release.sizes.get(file).copied();
     let mut last_error: Option<AppError> = None;
     let mut bytes: Option<u64> = None;
     for (name, url) in &lines {
-        match fetch_to_temp(client, url, &temp, &mut on_tick).await {
+        match fetch_to_temp(client, url, &temp, fallback_total, &mut on_tick).await {
             Ok(size) => match validate_geo(file, &temp)
                 .and_then(|()| verify_geo_digest(&temp, &expected_digest))
             {
@@ -1374,10 +1571,23 @@ async fn stage_geo_with_log(
     runtime_dir: &Path,
     release: &GeoRelease,
     core: &MihomoCore,
+    file_index: usize,
+    file_count: usize,
 ) -> AppResult<StagedGeo> {
     core.add_log(&format!("开始下载 Geo 数据：{file}"), "info");
+    let initial_percent = if file_count == 0 {
+        0
+    } else {
+        ((file_index * 100) / file_count).min(100) as u8
+    };
+    set_prepare_progress(Some(PrepareProgress {
+        percent: Some(initial_percent),
+        speed: None,
+        message: format!("正在准备下载 Geo 数据：{file}"),
+    }));
     let started = Instant::now();
     let mut last_log = Instant::now();
+    let mut last_progress = Instant::now();
     stage_geo_file(
         client,
         file,
@@ -1386,11 +1596,21 @@ async fn stage_geo_with_log(
         true,
         true,
         |written, total| {
+            let speed_bytes = written as f64 / started.elapsed().as_secs_f64().max(0.001);
+            if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                last_progress = Instant::now();
+                let percent = geo_progress_percent(file_index, file_count, written, total);
+                set_prepare_progress(Some(PrepareProgress {
+                    percent: Some(percent),
+                    speed: Some(geo_speed_text(speed_bytes)),
+                    message: format!("Geo 数据下载中：{file} {percent}%"),
+                }));
+            }
             if last_log.elapsed() < LOG_INTERVAL {
                 return;
             }
             last_log = Instant::now();
-            let speed = written as f64 / started.elapsed().as_secs_f64().max(0.001) / 1024.0;
+            let speed = speed_bytes / 1024.0;
             let progress = match total {
                 Some(total) if total > 0 => {
                     format!("{:.0}%", written as f64 / total as f64 * 100.0)
@@ -1414,33 +1634,81 @@ async fn stage_geo_with_log(
     .await
 }
 
+fn mark_file_downloaded(file_index: usize, file_count: usize, file: &str) {
+    let percent = if file_count == 0 {
+        100
+    } else {
+        (((file_index + 1) * 100) / file_count).min(100) as u8
+    };
+    set_prepare_progress(Some(PrepareProgress {
+        percent: Some(percent),
+        speed: None,
+        message: format!("Geo 数据已下载：{file}"),
+    }));
+}
+
 async fn prepare(runtime_dir: &Path, kind: CoreKind, core: &MihomoCore) -> AppResult<()> {
     let files = prepare_files_for(kind);
+    let geo_status = status(runtime_dir);
     let pending: Vec<&'static str> = files
         .iter()
         .copied()
-        .filter(|file| !file_ready(runtime_dir, *file))
+        .filter(|file| !geo_status.file_ready(*file))
         .collect();
     if pending.is_empty() {
         return Ok(());
     }
+    let file_count = pending.len();
+    set_prepare_progress(Some(PrepareProgress {
+        percent: Some(0),
+        speed: None,
+        message: "正在获取 Geo 发布信息".to_string(),
+    }));
     let client = build_client()?;
     let release = load_geo_release(&client, &pending).await?;
-    let mut staged: Vec<StagedGeo> = Vec::with_capacity(pending.len());
-    for file in pending {
-        match stage_geo_with_log(&client, file, runtime_dir, &release, core).await {
-            Ok(item) => staged.push(item),
+    let mut staged: Vec<StagedGeo> = Vec::with_capacity(file_count);
+    for (file_index, file) in pending.into_iter().enumerate() {
+        match stage_geo_with_log(
+            &client,
+            file,
+            runtime_dir,
+            &release,
+            core,
+            file_index,
+            file_count,
+        )
+        .await
+        {
+            Ok(item) => {
+                mark_file_downloaded(file_index, file_count, file);
+                staged.push(item);
+            }
             Err(error) => {
+                set_prepare_progress(None);
                 cleanup_staged(&staged);
                 core.add_log("Geo 数据更新失败，已保留原有就绪文件", "warn");
                 return Err(error);
             }
         }
     }
+    set_prepare_progress(Some(PrepareProgress {
+        percent: Some(99),
+        speed: None,
+        message: "Geo 数据校验完成，正在安装".to_string(),
+    }));
     if let Err(error) = commit_staged(runtime_dir, &staged, true) {
+        set_prepare_progress(None);
         core.add_log("Geo 数据更新失败，已保留原有就绪文件", "warn");
         return Err(error);
     }
+    for warning in sync_mihomo_geo_precedence(runtime_dir) {
+        core.add_log(&warning, "warn");
+    }
+    set_prepare_progress(Some(PrepareProgress {
+        percent: Some(100),
+        speed: None,
+        message: "Geo 数据已就绪".to_string(),
+    }));
     for item in &staged {
         core.add_log(
             &format!(
@@ -1608,7 +1876,10 @@ async fn prepare_xray_assets_inner(
     let mut file_lock = acquire_geo_lock_timeout(runtime_dir, Duration::from_secs(2)).await?;
     let geosite_target = dir.join("geosite.dat");
     let geoip_target = dir.join("geoip.dat");
-    if file_lock.is_none() && xray_assets_up_to_date(runtime_dir, &dir) {
+    if file_lock.is_none()
+        && xray_assets_up_to_date(runtime_dir, &dir)
+        && !needs_prepare_for(runtime_dir, CoreKind::Xray)
+    {
         return Ok(dir);
     }
     if file_lock.is_none() {
@@ -1616,31 +1887,61 @@ async fn prepare_xray_assets_inner(
     }
     let _file_lock = file_lock;
     let client = build_client()?;
-    let mut geosite_ready = file_ready(runtime_dir, GEOSITE_FILE);
-    let mut geoip_ready = file_ready(runtime_dir, GEOIP_FILE);
-    if !geosite_ready || !geoip_ready {
-        let release = load_geo_release(&client, &[GEOSITE_FILE, GEOIP_FILE]).await?;
-        let mut pending: Vec<&'static str> = Vec::new();
-        if !geosite_ready {
-            pending.push(GEOSITE_FILE);
-        }
-        if !geoip_ready {
-            pending.push(GEOIP_FILE);
-        }
-        let mut staged: Vec<StagedGeo> = Vec::with_capacity(pending.len());
-        for file in pending {
-            match stage_geo_with_log(&client, file, runtime_dir, &release, core).await {
-                Ok(item) => staged.push(item),
+    let geo_status = status(runtime_dir);
+    let pending: Vec<&'static str> = FILES
+        .iter()
+        .copied()
+        .filter(|file| !geo_status.file_ready(*file))
+        .collect();
+    if !pending.is_empty() {
+        let file_count = pending.len();
+        set_prepare_progress(Some(PrepareProgress {
+            percent: Some(0),
+            speed: None,
+            message: "正在获取 Geo 发布信息".to_string(),
+        }));
+        let release = load_geo_release(&client, &pending).await?;
+        let mut staged: Vec<StagedGeo> = Vec::with_capacity(file_count);
+        for (file_index, file) in pending.into_iter().enumerate() {
+            match stage_geo_with_log(
+                &client,
+                file,
+                runtime_dir,
+                &release,
+                core,
+                file_index,
+                file_count,
+            )
+            .await
+            {
+                Ok(item) => {
+                    mark_file_downloaded(file_index, file_count, file);
+                    staged.push(item);
+                }
                 Err(error) => {
+                    set_prepare_progress(None);
                     cleanup_staged(&staged);
                     return Err(error);
                 }
             }
         }
+        set_prepare_progress(Some(PrepareProgress {
+            percent: Some(99),
+            speed: None,
+            message: "Geo 数据校验完成，正在安装".to_string(),
+        }));
         commit_staged(runtime_dir, &staged, true)?;
-        geosite_ready = true;
-        geoip_ready = true;
+        for warning in sync_mihomo_geo_precedence(runtime_dir) {
+            core.add_log(&warning, "warn");
+        }
+        set_prepare_progress(Some(PrepareProgress {
+            percent: Some(100),
+            speed: None,
+            message: "Geo 数据已就绪".to_string(),
+        }));
     }
+    let geosite_ready = file_ready(runtime_dir, GEOSITE_FILE);
+    let geoip_ready = file_ready(runtime_dir, GEOIP_FILE);
     if geosite_ready && geoip_ready {
         if xray_assets_up_to_date(runtime_dir, &dir) {
             return Ok(dir);
@@ -1749,10 +2050,65 @@ fn canonical_geo_upload_name(name: &str) -> Option<&'static str> {
     }
 }
 
-fn upload_name_is_zip(name: &str) -> bool {
-    crate::install::upload_basename(name)
-        .to_ascii_lowercase()
-        .ends_with(".zip")
+const GEO_UPLOAD_BASE: [(&str, &str); 3] = [
+    (MMDB_FILE, "country.mmdb"),
+    (GEOIP_FILE, "geoip.dat"),
+    (GEOSITE_FILE, "geosite.dat"),
+];
+const GEO_UPLOAD_MIHOMO_PAIR: [(&str, &str); 2] = [
+    (GEOIP_META_FILE, "geoip.metadb"),
+    (ASN_FILE, "GeoLite2-ASN.mmdb"),
+];
+
+fn validate_geo_upload_set(order: &[&str]) -> AppResult<()> {
+    let contains = |target: &str| order.contains(&target);
+    let missing_base: Vec<&str> = GEO_UPLOAD_BASE
+        .iter()
+        .filter(|entry| !contains(entry.0))
+        .map(|entry| entry.1)
+        .collect();
+    if !missing_base.is_empty() {
+        return Err(AppError::unprocessable(format!(
+            "Geo 数据校验失败：必须上传基础文件 country.mmdb、geoip.dat、geosite.dat（缺少：{}）",
+            missing_base.join("、")
+        )));
+    }
+    let missing_pair: Vec<&str> = GEO_UPLOAD_MIHOMO_PAIR
+        .iter()
+        .filter(|entry| !contains(entry.0))
+        .map(|entry| entry.1)
+        .collect();
+    if !missing_pair.is_empty() && missing_pair.len() < GEO_UPLOAD_MIHOMO_PAIR.len() {
+        return Err(AppError::unprocessable(format!(
+            "Geo 数据校验失败：geoip.metadb 与 GeoLite2-ASN.mmdb 需同时上传（缺少：{}）",
+            missing_pair.join("、")
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeoArchiveKind {
+    Zip,
+    Gzip,
+    TarGz,
+}
+
+fn geo_archive_kind_by_name(name: &str) -> Option<GeoArchiveKind> {
+    let lower = crate::install::upload_basename(name).to_ascii_lowercase();
+    if lower.ends_with(".zip") {
+        Some(GeoArchiveKind::Zip)
+    } else if lower.ends_with(".tgz") || lower.ends_with(".tar.gz") {
+        Some(GeoArchiveKind::TarGz)
+    } else if lower.ends_with(".gz") {
+        Some(GeoArchiveKind::Gzip)
+    } else {
+        None
+    }
+}
+
+fn upload_name_is_archive(name: &str) -> bool {
+    geo_archive_kind_by_name(name).is_some()
 }
 
 fn read_upload_magic(path: &Path) -> AppResult<[u8; 4]> {
@@ -1772,6 +2128,129 @@ fn read_upload_magic(path: &Path) -> AppResult<[u8; 4]> {
 fn is_zip_magic(magic: &[u8; 4]) -> bool {
     let magic = magic.as_slice();
     magic.starts_with(&[0x50, 0x4b, 0x03, 0x04]) || magic.starts_with(&[0x50, 0x4b, 0x05, 0x06])
+}
+
+fn is_gzip_magic(magic: &[u8; 4]) -> bool {
+    magic[0] == 0x1f && magic[1] == 0x8b && magic[2] == 0x08
+}
+
+fn decompress_gzip(bytes: &[u8]) -> AppResult<Option<Vec<u8>>> {
+    let mut decoder =
+        flate2::read::GzDecoder::new(Cursor::new(bytes)).take(MAX_GEO_BYTES.saturating_add(1));
+    let mut output = Vec::new();
+    if decoder.read_to_end(&mut output).is_err() {
+        return Ok(None);
+    }
+    if output.len() as u64 > MAX_GEO_BYTES {
+        return Err(AppError::unprocessable(
+            "Geo 数据校验失败：解压后内容超过 100 MB 上限",
+        ));
+    }
+    Ok(Some(output))
+}
+
+fn gzip_header_filename(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 10 || bytes[0] != 0x1f || bytes[1] != 0x8b || bytes[2] != 0x08 {
+        return None;
+    }
+    let flags = bytes[3];
+    let mut offset = 10usize;
+    if flags & 0x04 != 0 {
+        let lo = usize::from(*bytes.get(offset)?);
+        let hi = usize::from(*bytes.get(offset + 1)?);
+        offset = offset.checked_add(2 + lo + (hi << 8))?;
+    }
+    if flags & 0x08 == 0 {
+        return None;
+    }
+    let rest = bytes.get(offset..)?;
+    let end = rest.iter().position(|byte| *byte == 0)?;
+    std::str::from_utf8(&rest[..end]).ok().map(str::to_string)
+}
+
+fn gzip_canonical_name(upload_name: &str, bytes: &[u8]) -> Option<&'static str> {
+    let lower = crate::install::upload_basename(upload_name).to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix(".gz") {
+        if let Some(canonical) = canonical_geo_upload_name(stripped) {
+            return Some(canonical);
+        }
+    }
+    let header_name = gzip_header_filename(bytes)?;
+    canonical_geo_upload_name(&header_name)
+}
+
+fn geo_tar_text(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().to_string()
+}
+
+fn geo_tar_size(bytes: &[u8]) -> Option<usize> {
+    let text = geo_tar_text(bytes);
+    if text.is_empty() {
+        return Some(0);
+    }
+    usize::from_str_radix(&text, 8).ok()
+}
+
+fn extract_tar_gz_entries(bytes: &[u8]) -> AppResult<Option<Vec<(&'static str, Vec<u8>)>>> {
+    let Some(archive) = decompress_gzip(bytes)? else {
+        return Ok(None);
+    };
+    let mut entries = Vec::new();
+    let mut offset = 0usize;
+    while offset + 512 <= archive.len() {
+        let header = &archive[offset..offset + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let name = geo_tar_text(&header[0..100]);
+        let prefix = geo_tar_text(&header[345..500]);
+        let Some(size) = geo_tar_size(&header[124..136]) else {
+            return Ok(None);
+        };
+        let typeflag = header[156];
+        let data_start = offset + 512;
+        let Some(data_end) = data_start
+            .checked_add(size)
+            .filter(|end| *end <= archive.len())
+        else {
+            return Ok(None);
+        };
+        let full_name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if typeflag == b'0' || typeflag == 0 {
+            if let Some(canonical) = canonical_geo_upload_name(&full_name) {
+                entries.push((canonical, archive[data_start..data_end].to_vec()));
+            }
+        }
+        let padded = size.div_ceil(512) * 512;
+        let Some(next) = data_start
+            .checked_add(padded)
+            .filter(|next| *next <= archive.len())
+        else {
+            return Ok(None);
+        };
+        offset = next;
+    }
+    Ok(Some(entries))
+}
+
+fn write_staged_geo(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    let mut output = fs::File::create(path)?;
+    output.write_all(bytes)?;
+    output.flush()?;
+    Ok(())
+}
+
+fn next_staging_path(staging_dir: &Path, seq: &mut u64, canonical: &str) -> PathBuf {
+    *seq += 1;
+    staging_dir.join(format!("{}.{}", *seq, canonical))
 }
 
 fn cleanup_stale_geo_upload_dirs(runtime_dir: &Path) {
@@ -1880,119 +2359,154 @@ async fn import_local_inner(
 
     let mut order: Vec<&'static str> = Vec::new();
     let mut pending: HashMap<&'static str, PathBuf> = HashMap::new();
-    let mut ignored_zip = false;
+    let mut ignored_archive = false;
+    let mut staged_seq = 0u64;
 
     for upload in files {
         let magic = read_upload_magic(&upload.path)?;
-        if is_zip_magic(&magic) || upload_name_is_zip(&upload.name) {
+        if is_zip_magic(&magic) || is_gzip_magic(&magic) || upload_name_is_archive(&upload.name) {
             continue;
         }
         let Some(canonical) = canonical_geo_upload_name(&upload.name) else {
             continue;
         };
-        if pending.contains_key(canonical) {
-            continue;
-        }
         let size = fs::metadata(&upload.path)?.len();
         if size > MAX_GEO_BYTES {
             return Err(AppError::unprocessable(format!(
                 "Geo 数据校验失败：{canonical} 超过 100 MB 上限"
             )));
         }
-        let dest = staging_dir.join(canonical);
+        let dest = next_staging_path(&staging_dir, &mut staged_seq, canonical);
         fs::copy(&upload.path, &dest)?;
-        order.push(canonical);
+        if !pending.contains_key(canonical) {
+            order.push(canonical);
+        }
         pending.insert(canonical, dest);
     }
 
     for upload in files {
         let magic = read_upload_magic(&upload.path)?;
-        if !is_zip_magic(&magic) {
-            if upload_name_is_zip(&upload.name) {
-                ignored_zip = true;
+        let kind = if is_zip_magic(&magic) {
+            GeoArchiveKind::Zip
+        } else if is_gzip_magic(&magic) {
+            match geo_archive_kind_by_name(&upload.name) {
+                Some(GeoArchiveKind::TarGz) => GeoArchiveKind::TarGz,
+                _ => GeoArchiveKind::Gzip,
+            }
+        } else {
+            if upload_name_is_archive(&upload.name) {
+                ignored_archive = true;
             }
             continue;
-        }
+        };
         let archive_size = fs::metadata(&upload.path)?.len();
         if archive_size == 0 || archive_size > MAX_GEO_BYTES {
-            ignored_zip = true;
+            ignored_archive = true;
             continue;
         }
         let bytes = fs::read(&upload.path)?;
-        let mut archive = match zip::ZipArchive::new(Cursor::new(bytes)) {
-            Ok(archive) => archive,
-            Err(_) => {
-                ignored_zip = true;
-                continue;
-            }
-        };
         let mut extracted: Vec<(&'static str, PathBuf)> = Vec::new();
-        let mut zip_failed = false;
-        for index in 0..archive.len() {
-            let entry = match archive.by_index(index) {
-                Ok(entry) => entry,
-                Err(_) => {
-                    zip_failed = true;
-                    break;
+        let mut archive_failed = false;
+        match kind {
+            GeoArchiveKind::Zip => {
+                let mut archive = match zip::ZipArchive::new(Cursor::new(bytes)) {
+                    Ok(archive) => archive,
+                    Err(_) => {
+                        ignored_archive = true;
+                        continue;
+                    }
+                };
+                for index in 0..archive.len() {
+                    let entry = match archive.by_index(index) {
+                        Ok(entry) => entry,
+                        Err(_) => {
+                            archive_failed = true;
+                            break;
+                        }
+                    };
+                    if !entry.is_file() {
+                        continue;
+                    }
+                    let Some(canonical) = canonical_geo_upload_name(entry.name()) else {
+                        continue;
+                    };
+                    let dest = next_staging_path(&staging_dir, &mut staged_seq, canonical);
+                    let mut output = fs::File::create(&dest)?;
+                    let mut limited = entry.take(MAX_GEO_BYTES + 1);
+                    let copied_result = std::io::copy(&mut limited, &mut output);
+                    if copied_result.is_err() {
+                        drop(output);
+                        let _ = fs::remove_file(&dest);
+                        archive_failed = true;
+                        break;
+                    }
+                    let copied = copied_result.unwrap_or(0);
+                    output.flush()?;
+                    drop(output);
+                    if copied > MAX_GEO_BYTES {
+                        return Err(AppError::unprocessable(format!(
+                            "Geo 数据校验失败：{canonical} 超过 100 MB 上限"
+                        )));
+                    }
+                    if copied == 0 {
+                        let _ = fs::remove_file(&dest);
+                        continue;
+                    }
+                    extracted.push((canonical, dest));
                 }
-            };
-            if !entry.is_file() {
-                continue;
             }
-            let Some(canonical) = canonical_geo_upload_name(entry.name()) else {
-                continue;
-            };
-            if pending.contains_key(canonical)
-                || extracted.iter().any(|(file, _)| *file == canonical)
-            {
-                continue;
-            }
-            let dest = staging_dir.join(canonical);
-            let mut output = fs::File::create(&dest)?;
-            let mut limited = entry.take(MAX_GEO_BYTES + 1);
-            let copied_result = std::io::copy(&mut limited, &mut output);
-            if copied_result.is_err() {
-                drop(output);
-                let _ = fs::remove_file(&dest);
-                zip_failed = true;
-                break;
-            }
-            let copied = copied_result.unwrap_or(0);
-            output.flush()?;
-            drop(output);
-            if copied > MAX_GEO_BYTES {
-                return Err(AppError::unprocessable(format!(
-                    "Geo 数据校验失败：{canonical} 超过 100 MB 上限"
-                )));
-            }
-            if copied == 0 {
-                let _ = fs::remove_file(&dest);
-                continue;
-            }
-            extracted.push((canonical, dest));
+            GeoArchiveKind::Gzip => match decompress_gzip(&bytes)? {
+                Some(data) if !data.is_empty() => {
+                    let Some(canonical) = gzip_canonical_name(&upload.name, &bytes) else {
+                        ignored_archive = true;
+                        continue;
+                    };
+                    let dest = next_staging_path(&staging_dir, &mut staged_seq, canonical);
+                    write_staged_geo(&dest, &data)?;
+                    extracted.push((canonical, dest));
+                }
+                Some(_) => archive_failed = true,
+                None => archive_failed = true,
+            },
+            GeoArchiveKind::TarGz => match extract_tar_gz_entries(&bytes)? {
+                Some(entries) => {
+                    for (canonical, data) in entries {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        let dest = next_staging_path(&staging_dir, &mut staged_seq, canonical);
+                        write_staged_geo(&dest, &data)?;
+                        extracted.push((canonical, dest));
+                    }
+                }
+                None => archive_failed = true,
+            },
         }
-        if zip_failed {
-            ignored_zip = true;
+        if archive_failed || extracted.is_empty() {
+            ignored_archive = true;
             for (_, path) in extracted {
                 let _ = fs::remove_file(path);
             }
             continue;
         }
         for (canonical, dest) in extracted {
-            order.push(canonical);
+            if !pending.contains_key(canonical) {
+                order.push(canonical);
+            }
             pending.insert(canonical, dest);
         }
     }
     if order.is_empty() {
-        if ignored_zip {
+        if ignored_archive {
             return Err(AppError::unprocessable(
-                "Geo 数据校验失败：未找到有效的 GeoSite.dat / geoip.metadb / ASN.mmdb / Country.mmdb / geoip.dat（已忽略无效或无关压缩包）",
+                "Geo 数据校验失败：未找到有效 Geo 文件；必须包含 country.mmdb、geoip.dat、geosite.dat（已忽略无效或无关压缩包）",
             ));
         }
         return Err(AppError::unprocessable(
-            "Geo 数据校验失败：未识别到 GeoSite.dat / geoip.metadb / ASN.mmdb / Country.mmdb / geoip.dat",
+            "Geo 数据校验失败：未识别到有效 Geo 文件；必须包含 country.mmdb、geoip.dat、geosite.dat",
         ));
     }
+    validate_geo_upload_set(&order)?;
 
     let mut validated: Vec<(&'static str, PathBuf, u64, String)> = Vec::new();
     for &file in &order {
@@ -2052,6 +2566,16 @@ async fn import_local_inner(
     for (file, bytes, digest) in &unchanged_markers {
         write_ready_marker(runtime_dir, *file, *bytes, digest.as_str())?;
     }
+    let has_mihomo_pair = order.contains(&GEOIP_META_FILE) && order.contains(&ASN_FILE);
+    write_mihomo_geo_mode(
+        runtime_dir,
+        if has_mihomo_pair {
+            MihomoGeoMode::Metadb
+        } else {
+            MihomoGeoMode::Country
+        },
+    )?;
+    warnings.extend(sync_mihomo_geo_precedence(runtime_dir));
     let base_message = if installed.is_empty() {
         format!(
             "上传的 Geo 文件与当前文件完全一致，无需替换：{}",
@@ -2082,6 +2606,154 @@ async fn import_local_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_requires_base_files_and_complete_mihomo_pair() {
+        let base = [GEOSITE_FILE, GEOIP_FILE, MMDB_FILE];
+        assert!(validate_geo_upload_set(&base).is_ok());
+        let with_pair = [
+            GEOSITE_FILE,
+            GEOIP_FILE,
+            MMDB_FILE,
+            GEOIP_META_FILE,
+            ASN_FILE,
+        ];
+        assert!(validate_geo_upload_set(&with_pair).is_ok());
+        let missing = validate_geo_upload_set(&[GEOSITE_FILE, GEOIP_FILE])
+            .expect_err("缺少 country.mmdb 应拒绝");
+        assert!(missing.message.contains("country.mmdb"));
+        let partial = validate_geo_upload_set(&[
+            GEOSITE_FILE,
+            GEOIP_FILE,
+            MMDB_FILE,
+            GEOIP_META_FILE,
+        ])
+        .expect_err("缺少 ASN 应拒绝");
+        assert!(partial.message.contains("GeoLite2-ASN.mmdb"));
+        let partial_rev = validate_geo_upload_set(&[
+            GEOSITE_FILE,
+            GEOIP_FILE,
+            MMDB_FILE,
+            ASN_FILE,
+        ])
+        .expect_err("缺少 metadb 应拒绝");
+        assert!(partial_rev.message.contains("geoip.metadb"));
+    }
+
+    #[test]
+    fn mihomo_geo_mode_switches_active_files_and_keeps_backups() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("vpn-cc-geo-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (file, bytes) in [
+            (MMDB_FILE, b"country-data".as_slice()),
+            (GEOIP_META_FILE, b"meta-data".as_slice()),
+            (ASN_FILE, b"asn-data".as_slice()),
+        ] {
+            fs::write(dir.join(file), bytes).unwrap();
+            let digest = Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            write_ready_marker(&dir, file, bytes.len() as u64, &digest).unwrap();
+        }
+        write_mihomo_geo_mode(&dir, MihomoGeoMode::Country).unwrap();
+        let warnings = sync_mihomo_geo_precedence(&dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(dir.join(MMDB_FILE).is_file());
+        assert!(!dir.join(GEOIP_META_FILE).is_file());
+        assert!(dir.join(legacy_backup_name(GEOIP_META_FILE)).is_file());
+        assert!(!dir.join(ASN_FILE).is_file());
+        assert!(dir.join(legacy_backup_name(ASN_FILE)).is_file());
+        let status = status(&dir);
+        assert!(status.mmdb_active);
+        assert!(!status.geoip_metadb_active);
+        assert!(!status.asn_active);
+        assert!(status.mihomo_geoip_ready());
+        assert!(!status.mihomo_asn_ready());
+        assert!(status.file_ready(GEOIP_META_FILE));
+        assert!(status.file_ready(ASN_FILE));
+        write_mihomo_geo_mode(&dir, MihomoGeoMode::Metadb).unwrap();
+        let warnings = sync_mihomo_geo_precedence(&dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!dir.join(MMDB_FILE).is_file());
+        assert!(dir.join(legacy_backup_name(MMDB_FILE)).is_file());
+        assert!(dir.join(GEOIP_META_FILE).is_file());
+        assert!(dir.join(ASN_FILE).is_file());
+        let status = status(&dir);
+        assert!(!status.mmdb_active);
+        assert!(status.geoip_metadb_active);
+        assert!(status.asn_active);
+        assert!(status.mihomo_geoip_ready());
+        assert!(status.mihomo_asn_ready());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_uploads_support_gzip_and_tar_gz_archives() {
+        use std::io::Write;
+        let bytes = b"geosite-content";
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert_eq!(gzip_canonical_name("geosite.dat.gz", &gz), Some(GEOSITE_FILE));
+        assert_eq!(decompress_gzip(&gz).unwrap().unwrap(), bytes.to_vec());
+
+        let name = "bundle/geoip.dat";
+        let mut tar = vec![0u8; 512];
+        tar[..name.len()].copy_from_slice(name.as_bytes());
+        let size_text = format!("{:011o}\0", bytes.len());
+        tar[124..136].copy_from_slice(size_text.as_bytes());
+        tar[156] = b'0';
+        let mut archive = tar;
+        archive.extend_from_slice(bytes);
+        let pad = (512 - bytes.len() % 512) % 512;
+        archive.extend(std::iter::repeat_n(0u8, pad));
+        archive.extend(std::iter::repeat_n(0u8, 1024));
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&archive).unwrap();
+        let tgz = encoder.finish().unwrap();
+        let entries = extract_tar_gz_entries(&tgz).unwrap().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, GEOIP_FILE);
+        assert_eq!(entries[0].1, bytes.to_vec());
+        assert_eq!(
+            geo_archive_kind_by_name("geo.zip"),
+            Some(GeoArchiveKind::Zip)
+        );
+        assert_eq!(
+            geo_archive_kind_by_name("geo.tgz"),
+            Some(GeoArchiveKind::TarGz)
+        );
+        assert_eq!(
+            geo_archive_kind_by_name("geo.tar.gz"),
+            Some(GeoArchiveKind::TarGz)
+        );
+        assert_eq!(
+            geo_archive_kind_by_name("geo.dat.gz"),
+            Some(GeoArchiveKind::Gzip)
+        );
+    }
+
+    #[test]
+    fn auto_prepare_requires_all_geo_files() {
+        let dir = std::env::temp_dir().join(format!("vpn-cc-geo-auto-all-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for kind in [CoreKind::Mihomo, CoreKind::Xray, CoreKind::SingBox] {
+            assert_eq!(prepare_files_for(kind), &FILES[..]);
+            assert_eq!(readiness_files_for(&dir, kind), FILES.to_vec());
+            assert!(needs_prepare_for(&dir, kind));
+            let hint = install_hint_for(&dir, kind).expect("缺少全部 Geo 文件时应提示");
+            for file in FILES {
+                assert!(hint.contains(file));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn commit_failure_restores_previous_ready_files() {
@@ -2144,6 +2816,7 @@ mod tests {
         let release = GeoRelease {
             base: "https://invalid.example/release".to_string(),
             digests,
+            sizes: HashMap::new(),
         };
         let size = download_to_runtime(&client, file, &dir, &release, true, true, true, |_, _| {
             panic!("复用有效手动文件时不应下载");
@@ -2175,6 +2848,7 @@ mod tests {
         let mut release = GeoRelease {
             base: "https://invalid.example/release".to_string(),
             digests,
+            sizes: HashMap::new(),
         };
         assert!(ready_matches_release(&dir, file, &release));
         release.digests.insert(file.to_string(), "0".repeat(64));
@@ -2185,15 +2859,24 @@ mod tests {
     #[test]
     fn digest_parsing_requires_complete_sha256() {
         let value = serde_json::json!({
-            "assets": [{"name": "geoip.dat", "digest": format!("sha256:{}", "a".repeat(64))}]
+            "assets": [{
+                "name": "geoip.dat",
+                "digest": format!("sha256:{}", "a".repeat(64)),
+                "size": 12345
+            }]
         });
         assert_eq!(
             release_asset_digest(&value, GEOIP_FILE),
             Some("a".repeat(64))
         );
         assert_eq!(release_asset_digest(&value, GEOSITE_FILE), None);
+        assert_eq!(release_asset_size(&value, GEOIP_FILE), Some(12345));
+        assert_eq!(release_asset_size(&value, GEOSITE_FILE), None);
         assert_eq!(valid_digest("sha256:xyz"), None);
         assert_eq!(valid_digest(&"AB".repeat(32)), Some("ab".repeat(32)));
+        assert_eq!(geo_progress_percent(0, 2, 50, Some(100)), 25);
+        assert_eq!(geo_progress_percent(1, 2, 100, Some(100)), 100);
+        assert_eq!(geo_progress_percent(0, 2, 50, None), 0);
     }
 
     #[test]

@@ -228,6 +228,8 @@ vpn-cc stop
 | 规则类型 | 全部 | 部分 | 部分 |
 | Geo 数据 | `GeoSite.dat` + `geoip.metadb` + `ASN.mmdb`（兼容回退 `Country.mmdb`） | `GeoSite.dat` + `geoip.dat` | `GeoSite.dat` + `geoip.dat` |
 
+- **Geo 自动下载**：缺失时统一补齐全部 5 个文件（`GeoSite.dat`、`geoip.metadb`、`ASN.mmdb`、`Country.mmdb`、`geoip.dat`），运行时按核心类型选用。
+- **Geo 上传**：默认必须包含 `country.mmdb`、`geoip.dat`、`geosite.dat`；若同时上传 `geoip.metadb` 与 `GeoLite2-ASN.mmdb`（需成对），mihomo 持久切换为新方式解析，否则切换为 `Country.mmdb` 基础方式；支持 `.zip`、`.gz`、`.tgz`、`.tar.gz` 或文件夹，同名文件以本次上传覆盖已有活动文件。
 - **xray**：切换节点或修改规则会重启核心；Windows TUN 模式需 `wintun.dll`。
 - **sing-box**：要求 1.12 及以上。
 - **延迟检测**：三核心统一使用配置的探测地址，在同一连接上连续请求两次并取第二次响应耗时（与 mihomo `unified-delay` 口径一致，任意有效 HTTP 响应均视为可用），临时测速实例启动时间不计入节点延迟；TUN 模式下临时测速实例绑定物理网卡，避免探测流量被主核心再次接管。

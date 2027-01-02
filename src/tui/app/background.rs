@@ -291,7 +291,7 @@ pub fn background_geo(
             Err(error) => background_result(
                 ToastLevel::Error,
                 format!(
-                    "Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
+                    "Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据",
                     error.message
                 ),
                 false,
@@ -394,7 +394,7 @@ pub(super) fn background_start(
                             }
                         }
                         Err(error) => message.push_str(&format!(
-                            "；Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
+                            "；Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据",
                             error.message
                         )),
                     }

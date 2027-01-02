@@ -710,6 +710,66 @@ impl ControlService {
             .any(|state| state.job.status == "running" && state.job.target == target)
     }
 
+    fn begin_background_geo_job(&self) -> Option<String> {
+        let seq = self.job_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("job-{}-{seq}", std::process::id());
+        let job = Job {
+            id: id.clone(),
+            kind: "geo".to_string(),
+            target: "geo".to_string(),
+            label: "Geo 数据".to_string(),
+            status: "running".to_string(),
+            percent: Some(0),
+            speed: None,
+            message: "正在准备下载：Geo 数据".to_string(),
+            error: None,
+            started_at: crate::store::now_iso(),
+            finished_at: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let pid = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(Notify::new());
+        {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if jobs
+                .iter()
+                .any(|state| state.job.status == "running" && state.job.target == "geo")
+            {
+                return None;
+            }
+            if jobs.len() >= 20 {
+                if let Some(index) = jobs.iter().position(|state| state.job.status != "running") {
+                    jobs.remove(index);
+                }
+            }
+            jobs.push(JobState {
+                job: job.clone(),
+                cancel,
+                exited,
+                pid,
+                process_start: None,
+                done,
+            });
+        }
+        self.send(ServiceEvent::Job(job));
+        self.emit_state();
+        Some(id)
+    }
+
+    fn job_cancel_requested(&self, id: &str) -> bool {
+        let jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        jobs.iter()
+            .find(|state| state.job.id == id)
+            .is_some_and(|state| state.cancel.load(Ordering::SeqCst))
+    }
+
     fn ensure_no_core_install_job_allowed(&self) -> AppResult<()> {
         let local_installing = {
             let jobs = self
@@ -1428,24 +1488,86 @@ impl ControlService {
         let service = self.clone();
         let runtime = paths::runtime_dir();
         tokio::spawn(async move {
-            match geo::ensure_downloaded(&runtime, service.core.clone()).await {
+            let job_id = service.begin_background_geo_job();
+            if let Some(id) = job_id.as_deref() {
+                geo::clear_prepare_progress();
+                service.update_job_progress(
+                    id,
+                    Some(0),
+                    None,
+                    Some("正在准备下载 Geo 数据".to_string()),
+                );
+            }
+            let result = {
+                let future = geo::ensure_downloaded(&runtime, service.core.clone());
+                tokio::pin!(future);
+                let mut ticker = tokio::time::interval(Duration::from_millis(150));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        result = &mut future => break result,
+                        _ = ticker.tick() => {
+                            if let Some(id) = job_id.as_deref() {
+                                if let Some(progress) = geo::current_prepare_progress() {
+                                    service.update_job_progress(
+                                        id,
+                                        progress.percent,
+                                        progress.speed,
+                                        Some(progress.message),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            if job_id
+                .as_deref()
+                .is_some_and(|id| service.job_cancel_requested(id))
+            {
+                if let Some(id) = job_id.as_deref() {
+                    service.finish_job(id, "cancelled", "已取消：Geo 数据".to_string(), None);
+                }
+                service.geo_prepare_started.store(false, Ordering::SeqCst);
+                service.emit_state();
+                return;
+            }
+            match result {
                 Ok(prepared) => {
                     if prepared {
                         if let Some(warning) = service.restart_after_geo().await {
                             service.announce("warning", &warning);
                         }
                     }
+                    if let Some(id) = job_id.as_deref() {
+                        let message = if prepared {
+                            "Geo 数据下载完成"
+                        } else {
+                            "Geo 数据已就绪"
+                        };
+                        service.finish_job(id, "done", message.to_string(), None);
+                    }
                     service.geo_prepare_started.store(false, Ordering::SeqCst);
+                    service.emit_state();
                 }
                 Err(error) => {
                     service.geo_prepare_started.store(false, Ordering::SeqCst);
+                    if let Some(id) = job_id.as_deref() {
+                        service.finish_job(
+                            id,
+                            "error",
+                            "Geo 数据下载失败".to_string(),
+                            Some(error.message.clone()),
+                        );
+                    }
                     service.announce(
                         "warning",
                         &format!(
-                            "Geo 数据下载失败：{}；可执行 vpn-cc geo install 重试",
+                            "Geo 数据下载失败：{}；请稍后重试或上传本地 Geo 数据",
                             error.message
                         ),
                     );
+                    service.emit_state();
                 }
             }
         });
@@ -3550,14 +3672,18 @@ impl ControlService {
                     state.job.message = message;
                     state.job.error = error;
                     state.job.finished_at = Some(crate::store::now_iso());
-                    if status == "error" {
+                    if status != "running" {
                         state.job.speed = None;
                     }
-                    state.job.clone()
+                    if status == "done" && state.job.target.eq_ignore_ascii_case("geo") {
+                        state.job.percent = Some(100);
+                    }
+                    (state.job.clone(), state.done.clone())
                 })
         };
-        if let Some(job) = updated {
+        if let Some((job, done)) = updated {
             self.send(ServiceEvent::Job(job));
+            done.notify_waiters();
         }
     }
 
@@ -3680,6 +3806,9 @@ impl ControlService {
     }
 
     async fn cancel_target_download_job(&self, target_code: &str) -> bool {
+        if target_code.eq_ignore_ascii_case("geo") {
+            geo::cancel_prepare();
+        }
         let pending = {
             let mut jobs = self
                 .jobs

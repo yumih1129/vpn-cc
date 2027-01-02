@@ -273,6 +273,9 @@ mod tests {
             geoip: false,
             geoip_metadb: false,
             asn: false,
+            mmdb_active: false,
+            geoip_metadb_active: false,
+            asn_active: false,
         };
         let geo_marker =
             mark_downloading(&geo_download_marker(&dir, "GeoSite.dat")).unwrap();
