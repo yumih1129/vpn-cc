@@ -30,7 +30,7 @@ export function initToken() {
     try {
       localStorage.setItem(TOKEN_KEY, token)
     } catch {
-      // 存储不可用时退回内存令牌
+      // 本地存储不可用时回退内存令牌
     }
     params.delete('token')
     const query = params.toString()

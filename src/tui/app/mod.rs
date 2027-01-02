@@ -786,7 +786,7 @@ impl App {
         true
     }
 
-    /// 检测并载入其他进程对设置文件或核心文件的修改；返回是否发生刷新。
+    /// 检测其他进程对设置文件、配置文件或核心文件的修改并刷新状态；返回是否发生刷新。
     pub fn poll_store_changes(&mut self) -> bool {
         if self.core.is_transitioning() {
             return false;

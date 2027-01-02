@@ -1708,7 +1708,7 @@ fn rules_editor_keeps_editing_when_rules_invalid() {
         app.toast.as_ref().map(|toast| toast.message.clone())
     );
 
-    // 修正后再保存：应提交并退出编辑
+    // 修正后再次保存：应提交并退出编辑
     app.toast = None;
     app.rules_text = "DOMAIN-SUFFIX,example.com,DIRECT\nMATCH,PROXY".to_string();
     app.rules_cursor = editor::char_len(&app.rules_text);
@@ -3603,7 +3603,7 @@ fn proxy_port_cell_edits_right_aligned_and_saves() {
         )],
         "绝对路径应原样提交"
     );
-    // 不执行 SetCoreDir：它会改写进程级核心目录并落盘 config/.env，影响同进程其他测试
+    // 不执行 SetCoreDir：该命令会改写进程级核心目录并写入配置目录的 .env，影响同进程其他测试
     assert_eq!(
         vpn_cc::paths::normalize_core_dir("/data/vpn-cores"),
         "/data/vpn-cores"

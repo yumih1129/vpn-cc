@@ -61,7 +61,7 @@ function writeConnectionsView(view: ConnectionsViewMode) {
   try {
     localStorage.setItem(VIEW_STORAGE_KEY, view)
   } catch {
-    // 存储不可用时仅保留当前会话状态
+    // 本地存储不可用时仅保留当前会话状态
   }
 }
 

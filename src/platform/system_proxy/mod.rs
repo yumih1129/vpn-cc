@@ -107,7 +107,7 @@ fn owner_identity_matches(stored: Option<&str>, actual: Option<&str>) -> bool {
     stored.is_some_and(|stored| !stored.is_empty() && actual == Some(stored))
 }
 
-// 旧备份缺少启动标识时按受管进程判断属主。
+// 旧备份缺少启动标识时，按受管进程判断属主。
 fn backup_owner_is_live(backup: &Backup) -> bool {
     if backup.owner_pid == 0 || !process_is_running(backup.owner_pid) {
         return false;

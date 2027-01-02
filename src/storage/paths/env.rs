@@ -5,8 +5,8 @@ use super::core::{is_dev_build_exe, manifest_dir, normalize_core_dir};
 use super::layout::{config_file, layout_root};
 use super::{CORE_DIR_KEY, DEFAULT_CORE_SUBDIR, ENV_FILE_KEYS_ENV};
 
-/// 解析可选 export、标准变量名、引号值与空白后的 # 注释，不做变量展开。
-/// 双引号仅解义反斜杠和双引号，其余反斜杠按字面保留。
+/// 解析可选 export 前缀、标准变量名、引号值与位于空白后的 # 注释，不执行变量展开。
+/// 双引号仅解义反斜杠与双引号，其余反斜杠按字面保留。
 pub fn parse_env_entry(line: &str) -> Option<(String, String)> {
     let mut line = line.trim();
     if line.is_empty() || line.starts_with('#') {

@@ -1,6 +1,6 @@
-//! 控制台命令输出的文本解码。
+//! 外部命令输出的文本解码。
 
-/// 解码外部命令输出：Windows 按 OEM 代码页解码，其他平台按 UTF-8 解码。
+/// 解码外部命令输出：Windows 识别 BOM 并按 OEM 代码页与控制台代码页回退解码，其他平台按 UTF-8 解码。
 pub fn decode_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
@@ -35,7 +35,7 @@ mod platform {
         ) -> i32;
     }
 
-    // CREATE_NO_WINDOW 子进程默认使用 OEM 控制台代码页。
+    // CREATE_NO_WINDOW 子进程默认使用 OEM 代码页；OEM 代码页缺失时回退控制台输出代码页。
     pub(super) fn code_page() -> u32 {
         let oem = unsafe { GetOEMCP() };
         if oem != 0 {

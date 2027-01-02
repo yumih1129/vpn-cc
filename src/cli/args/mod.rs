@@ -27,7 +27,7 @@ pub struct Cli {
 pub enum Command {
     /// 启动 Web 控制台
     ///
-    /// 全局 --port 写入核心监听端口；--web-port 仅覆盖 Web 控制台端口。
+    /// 全局 --port 设置核心监听端口；--web-port 指定 Web 控制台端口。
     Web {
         #[command(subcommand)]
         cmd: Option<WebCommand>,
@@ -40,35 +40,35 @@ pub enum Command {
     },
     /// 启动 TUI 界面
     Tui,
-    /// 启动核心并常驻（Ctrl+C 停止）
+    /// 启动代理核心并常驻前台（Ctrl+C 停止）
     ///
-    /// 与 `vpn-cc web` 区别：start 启动代理核心常驻；web 启动 Web 控制台。
+    /// 与 `vpn-cc web` 的区别：start 启动代理核心常驻；web 启动 Web 控制台。
     Start {
-        /// 后台运行（关闭终端不退出）
+        /// 后台运行，关闭终端不退出
         #[arg(long, short = 'd')]
         daemon: bool,
     },
-    /// 内部：后台守护进程入口
+    /// 内部命令：后台守护进程入口
     #[command(name = "__serve", hide = true)]
     Serve,
-    /// 内部：后台 Web 服务入口
+    /// 内部命令：后台 Web 服务入口
     #[command(name = "__web-serve", hide = true)]
     ServeWeb {
-        /// Web 控制台监听端口
+        /// Web 控制台端口
         #[arg(long)]
         web_port: Option<u16>,
-        /// Web 启动来源：icon / cli
+        /// Web 启动来源（icon / cli）
         #[arg(long, hide = true)]
         launch_source: Option<String>,
     },
-    /// 停止核心并还原系统代理
+    /// 停止核心并还原系统代理设置
     Stop,
     /// 查看运行状态
     Status,
     /// 查看活动连接
     #[command(visible_alias = "conn")]
     Connections,
-    /// 查看或清理运行日志
+    /// 查看或清空运行日志
     Logs {
         #[command(subcommand)]
         cmd: Option<LogsCommand>,
@@ -142,34 +142,34 @@ pub enum ConfigCommand {
     Show,
     /// 查看或设置代理模式（global / rule）
     Mode {
-        /// 代理模式；省略时为查看
+        /// 代理模式；省略时查看
         #[arg(long)]
         value: Option<String>,
     },
     /// 查看或设置流量接管（system-proxy / tun）
     Capture {
-        /// 流量接管；省略时为查看
+        /// 流量接管；省略时查看
         #[arg(long)]
         value: Option<String>,
     },
     /// 查看或设置监听端口（1–65535）
     Port {
-        /// 监听端口；省略时为查看
+        /// 监听端口；省略时查看
         #[arg(long)]
         value: Option<u16>,
     },
     /// 查看或设置订阅更新周期（off / 0 / 6 / 12 / 24 / daily）
     ///
-    /// 周期支持 off / 0 / 6 / 12 / 24 / daily，另兼容 关闭、每天 03:00 等写法。
+    /// 取值：off / 0 / 6 / 12 / 24 / daily；兼容 关闭、每天 03:00 等中文写法。
     #[command(name = "subscription-update")]
     SubscriptionUpdate {
-        /// 周期（off / 0 / 6 / 12 / 24 / daily）；省略时为查看
+        /// 周期（off / 0 / 6 / 12 / 24 / daily）；省略时查看
         #[arg(long)]
         cycle: Option<String>,
     },
     /// 查看或设置 Xray 连接保留时间（1–60 分钟）
     XrayConnMinutes {
-        /// 分钟数；省略时为查看
+        /// 分钟数；省略时查看
         #[arg(long)]
         value: Option<u32>,
     },
@@ -178,7 +178,7 @@ pub enum ConfigCommand {
         /// 探测周期（5 / 15 / 30 / 60 分钟）
         #[arg(long)]
         cycle: Option<u32>,
-        /// 探测地址（http / https）
+        /// 探测地址（http / https URL）
         #[arg(long)]
         url: Option<String>,
         /// 采样次数（1–10，默认 5）
@@ -197,7 +197,7 @@ pub enum ConfigCommand {
 pub enum MirrorCommand {
     /// 查看 CDN 镜像与当前模式
     List,
-    /// 添加 CDN 镜像（支持 https://host/{url}）
+    /// 添加 CDN 镜像（需以 https:// 开头，可含 {url} 占位符）
     Add {
         /// 镜像地址
         url: String,
@@ -209,7 +209,7 @@ pub enum MirrorCommand {
     },
     /// 查看或设置 CDN 模式（mixed / direct / mirror）
     Mode {
-        /// CDN 模式；省略时为查看
+        /// CDN 模式；省略时查看
         #[arg(long)]
         value: Option<String>,
     },
@@ -217,9 +217,9 @@ pub enum MirrorCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum SubscriptionCommand {
-    /// 查看订阅列表（* 为当前订阅）
+    /// 查看订阅列表（* 标记当前订阅）
     List,
-    /// 添加订阅（列表为空时自动设为当前并拉取）
+    /// 添加订阅（未设置当前订阅时自动设为当前并拉取）
     Add {
         /// 订阅地址
         url: String,
@@ -229,7 +229,7 @@ pub enum SubscriptionCommand {
         /// 订阅序号、地址或主机名
         target: String,
     },
-    /// 删除订阅（当前订阅删除后自动切换首条）
+    /// 删除订阅（当前订阅删除后自动切换首条并拉取）
     Remove {
         /// 订阅序号、地址或主机名
         target: String,
@@ -241,16 +241,16 @@ pub enum SubscriptionCommand {
         /// 新订阅地址
         url: String,
     },
-    /// 刷新订阅（省略目标时为当前订阅）
+    /// 刷新订阅（省略目标时使用当前订阅）
     ///
-    /// 完整拉取订阅并应用节点配置；仅更新流量与到期信息请使用 `info --refresh`。
+    /// 当前订阅：完整拉取并应用节点配置；非当前订阅：仅更新该条目的节点数据。仅更新流量与到期信息请使用 `info --refresh`。
     Refresh {
-        /// 订阅序号、ID、地址或主机名；省略时为当前订阅
+        /// 订阅序号、ID、地址或主机名；省略时使用当前订阅
         target: Option<String>,
     },
     /// 查看订阅详情与流量信息
     Info {
-        /// 订阅序号、ID、地址或主机名；省略时为当前订阅
+        /// 订阅序号、ID、地址或主机名；省略时使用当前订阅
         target: Option<String>,
         /// 仅更新流量与到期信息（不修改节点、不重启核心）
         #[arg(long)]
@@ -269,9 +269,9 @@ pub enum NodeCommand {
         /// 节点名称
         name: String,
     },
-    /// 节点测速（默认单节点，--all 为全部节点）
+    /// 节点测速（指定节点，或使用 --all 测速全部节点）
     Test {
-        /// 节点名称（与 --all 互斥）
+        /// 节点名称（不可与 --all 同时使用）
         name: Option<String>,
         /// 测速全部节点
         #[arg(long)]
@@ -294,7 +294,7 @@ pub enum RulesCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum CoreCommand {
-    /// 安装核心（缺省全部，已存在跳过，--force 重装）
+    /// 安装核心（默认全部，已存在跳过，--force 重装）
     Install {
         /// 核心类型（mihomo / xray / sing-box / all，默认 all）
         #[arg(value_name = "KIND")]
@@ -312,9 +312,9 @@ pub enum CoreCommand {
         /// 核心类型
         kind: String,
     },
-    /// 查看或设置核心目录（相对或绝对路径）
+    /// 查看或设置核心目录（相对程序目录或绝对路径）
     Dir {
-        /// 目录；省略时为查看
+        /// 目录；省略时查看
         value: Option<String>,
     },
 }
@@ -327,24 +327,24 @@ pub enum StorageCommand {
     SetField {
         /// 字段（bin / config / core / data）
         field: String,
-        /// 相对可执行文件目录或绝对路径
+        /// 相对程序目录或绝对路径
         path: String,
     },
     /// 迁移旧版数据目录（vpn-cc-data）
     Migrate {
-        /// 仅显示迁移计划
+        /// 仅输出迁移计划，不执行迁移
         #[arg(long)]
         dry_run: bool,
     },
     /// 初始化或修复目录结构
     Repair,
-    /// 打开程序目录
+    /// 打开程序所在目录
     Open,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum GeoCommand {
-    /// 安装 Geo 数据（缺省全部，--force 重装）
+    /// 安装 Geo 数据（默认全部，已存在跳过，--force 重装）
     Install {
         /// 目标文件（geosite / metadb / asn / mmdb / geoip / all，默认 all）
         #[arg(value_name = "FILE")]
@@ -359,7 +359,7 @@ pub enum GeoCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum CliCommand {
-    /// 注册命令行入口（Unix 符号链接，Windows 用户 PATH）
+    /// 注册命令行入口（Unix 使用符号链接，Windows 写入用户 PATH）
     Install,
     /// 移除命令行入口
     Remove,

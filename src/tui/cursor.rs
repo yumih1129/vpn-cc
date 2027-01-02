@@ -1,4 +1,4 @@
-//! 终端光标形状：优先原生闪烁竖条（DECSCUSR），不支持的终端回退字符光标。
+//! 终端光标形状：优先原生闪烁竖条（DECSCUSR），不支持的终端回退为字符光标。
 
 use std::io::stdout;
 
@@ -7,7 +7,7 @@ use ratatui::crossterm::execute;
 
 pub const GLYPH: &str = "▏";
 
-/// 回退字符光标内容；原生模式下为空串
+/// 回退字符光标内容；原生模式返回空串。
 pub fn glyph(fallback: bool) -> &'static str {
     if fallback {
         GLYPH
@@ -16,7 +16,7 @@ pub fn glyph(fallback: bool) -> &'static str {
     }
 }
 
-/// 已知不支持 DECSCUSR 的终端需要回退字符光标
+/// 判断指定终端环境是否需要回退字符光标。
 pub fn glyph_fallback_for(term_program: &str, term: &str) -> bool {
     if term_program.eq_ignore_ascii_case("Apple_Terminal") {
         return true;
@@ -31,14 +31,14 @@ pub fn glyph_fallback_for(term_program: &str, term: &str) -> bool {
     rest.chars().next().is_some_and(|ch| ch.is_ascii_digit())
 }
 
-/// 按当前终端环境判断是否回退字符光标
+/// 按当前终端环境判断是否需要回退字符光标。
 pub fn glyph_fallback() -> bool {
     let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let term = std::env::var("TERM").unwrap_or_default();
     glyph_fallback_for(&program, &term)
 }
 
-/// 进入 TUI 时设置为闪烁竖条光标，离开时还原默认形状
+/// 进入 TUI 时设置闪烁竖条光标，退出时还原默认光标形状。
 pub struct CursorStyleGuard;
 
 impl CursorStyleGuard {

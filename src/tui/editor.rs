@@ -1,17 +1,17 @@
-﻿//! 纯文本光标编辑原语：字符索引光标 + 行级操作。
-//! 光标以字符索引表示，字节偏移只在内部换算。
+//! 纯文本编辑原语：字符索引光标与行级操作。
+//! 光标以字符索引表示，字节偏移仅在内部换算。
 
-/// 按 '\n' 切分文本，保留末尾空行
+/// 按 '\n' 切分文本，保留末尾空行。
 pub fn split_lines(text: &str) -> Vec<&str> {
     text.split('\n').collect()
 }
 
-/// 文本字符数
+/// 返回文本字符数。
 pub fn char_len(text: &str) -> usize {
     text.chars().count()
 }
 
-/// 收敛光标到合法范围
+/// 将光标限制在文本范围内。
 pub fn clamp_cursor(text: &str, cursor: usize) -> usize {
     cursor.min(char_len(text))
 }
@@ -45,7 +45,7 @@ fn line_end(text: &str, starts: &[usize], line: usize) -> usize {
     }
 }
 
-/// 光标所在行号与列号（列按字符计）
+/// 返回光标的行号与列号（均从 0 起算，列按字符计）。
 pub fn cursor_line_col(text: &str, cursor: usize) -> (usize, usize) {
     let cursor = clamp_cursor(text, cursor);
     let byte = byte_index(text, cursor);
@@ -68,17 +68,17 @@ fn cursor_at_col(text: &str, line: usize, col: usize) -> usize {
     }
 }
 
-/// 左移一字符
+/// 光标左移一个字符。
 pub fn move_left(text: &str, cursor: usize) -> usize {
     clamp_cursor(text, cursor).saturating_sub(1)
 }
 
-/// 右移一字符
+/// 光标右移一个字符。
 pub fn move_right(text: &str, cursor: usize) -> usize {
     (clamp_cursor(text, cursor) + 1).min(char_len(text))
 }
 
-/// 上移一行，返回新光标与目标列
+/// 光标上移一行，返回新光标与目标列。
 pub fn move_up(text: &str, cursor: usize, goal: Option<usize>) -> (usize, Option<usize>) {
     let (line, col) = cursor_line_col(text, cursor);
     let goal = goal.unwrap_or(col);
@@ -88,7 +88,7 @@ pub fn move_up(text: &str, cursor: usize, goal: Option<usize>) -> (usize, Option
     (cursor_at_col(text, line - 1, goal), Some(goal))
 }
 
-/// 下移一行，返回新光标与目标列
+/// 光标下移一行，返回新光标与目标列。
 pub fn move_down(text: &str, cursor: usize, goal: Option<usize>) -> (usize, Option<usize>) {
     let (line, col) = cursor_line_col(text, cursor);
     let goal = goal.unwrap_or(col);
@@ -99,21 +99,21 @@ pub fn move_down(text: &str, cursor: usize, goal: Option<usize>) -> (usize, Opti
     (cursor_at_col(text, line + 1, goal), Some(goal))
 }
 
-/// 移到行首
+/// 光标移到行首。
 pub fn move_home(text: &str, cursor: usize) -> usize {
     let (line, _) = cursor_line_col(text, cursor);
     let starts = line_starts(text);
     char_index_at(text, starts.get(line).copied().unwrap_or(0))
 }
 
-/// 移到行尾
+/// 光标移到行尾。
 pub fn move_end(text: &str, cursor: usize) -> usize {
     let (line, _) = cursor_line_col(text, cursor);
     let starts = line_starts(text);
     char_index_at(text, line_end(text, &starts, line))
 }
 
-/// 在光标处插入字符
+/// 在光标处插入字符。
 pub fn insert_char(text: &mut String, cursor: &mut usize, value: char) {
     let position = clamp_cursor(text, *cursor);
     let byte = byte_index(text, position);
@@ -121,7 +121,7 @@ pub fn insert_char(text: &mut String, cursor: &mut usize, value: char) {
     *cursor = position + 1;
 }
 
-/// 删除光标前一个字符，跨行时合并两行
+/// 删除光标前一个字符，跨行时合并两行。
 pub fn delete_backward(text: &mut String, cursor: &mut usize) -> bool {
     let position = clamp_cursor(text, *cursor);
     if position == 0 {
@@ -139,7 +139,7 @@ pub fn delete_backward(text: &mut String, cursor: &mut usize) -> bool {
     true
 }
 
-/// 删除光标处字符，跨行时合并两行
+/// 删除光标处字符，跨行时合并两行。
 pub fn delete_forward(text: &mut String, cursor: &mut usize) -> bool {
     let position = clamp_cursor(text, *cursor);
     let byte = byte_index(text, position);
@@ -156,7 +156,7 @@ pub fn delete_forward(text: &mut String, cursor: &mut usize) -> bool {
     true
 }
 
-/// 删除光标所在整行
+/// 删除光标所在整行。
 pub fn delete_line(text: &mut String, cursor: &mut usize) -> bool {
     let position = clamp_cursor(text, *cursor);
     let (line, _) = cursor_line_col(text, position);
@@ -177,7 +177,7 @@ pub fn delete_line(text: &mut String, cursor: &mut usize) -> bool {
     true
 }
 
-/// 清空光标所在行内容，保留换行
+/// 清空光标所在行内容，保留换行。
 pub fn clear_line(text: &mut String, cursor: &mut usize) -> bool {
     let position = clamp_cursor(text, *cursor);
     let (line, _) = cursor_line_col(text, position);
