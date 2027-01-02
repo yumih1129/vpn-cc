@@ -230,8 +230,9 @@ vpn-cc stop
 | 规则类型 | 全部 | 部分 | 部分 |
 | Geo 数据 | `GeoSite.dat` + `geoip.metadb` + `ASN.mmdb`（兼容回退 `Country.mmdb`） | `GeoSite.dat` + `geoip.dat` | `GeoSite.dat` + `geoip.dat` |
 
-- **Geo 自动下载**：缺失时统一补齐全部 5 个文件（`GeoSite.dat`、`geoip.metadb`、`ASN.mmdb`、`Country.mmdb`、`geoip.dat`），运行时按核心类型选用。
-- **Geo 上传**：默认必须包含 `country.mmdb`、`geoip.dat`、`geosite.dat`；若同时上传 `geoip.metadb` 与 `GeoLite2-ASN.mmdb`（需成对），mihomo 持久切换为新方式解析，否则切换为 `Country.mmdb` 基础方式；支持 `.zip`、`.gz`、`.tgz`、`.tar.gz` 或文件夹，同名文件以本次上传覆盖已有活动文件。
+- **Geo 自动下载**：首次进入且基础三件套缺失，或当前核心实际不可用时触发自动下载，补齐全部 5 个文件中缺失项（`GeoSite.dat`、`geoip.metadb`、`ASN.mmdb`、`Country.mmdb`、`geoip.dat`）；Geo 摘要校验文件同样按当前 CDN 模式与镜像配置从对应线路获取（混合探索并发择优，直链优先先直链再回退，镜像优先先镜像/CDN 再回退直链）；手动上传基础三件套后再次打开不再触发后台自动下载，可选增强仅保留提示，运行时按核心类型选用。
+- **核心与 Geo 下载线路**：核心列表中的核心下载、更新检查与 Geo 下载均遵循当前 CDN 模式与配置镜像：混合探索并发探测并立即选用最小耗时可用线路，直链优先先尝试直链再回退镜像/CDN，镜像优先先尝试镜像与 CDN 再回退直链；同组线路并发探测取最小耗时线路立即下载，下载或校验失败时剔除失败线路重试同组其余线路，同组均失败后再切换下一分组。
+- **Geo 上传**：支持单文件或分批多次上传，不做上传集合校验；列表展示以 `country.mmdb`、`geoip.dat`、`geosite.dat` 齐全为已就绪，各核心运行仍按自身所需文件判定；`geoip.metadb` 与 `GeoLite2-ASN.mmdb` 作为 mihomo 可选增强，未补齐时在列表下方提示，成对补齐后自动切换为新方式解析并取消提示；支持 `.zip`、`.gz`、`.tgz`、`.tar.gz` 或文件夹，同名文件以本次上传覆盖已有活动文件。
 - **xray**：切换节点或修改规则会重启核心；Windows TUN 模式需 `wintun.dll`。
 - **sing-box**：要求 1.12 及以上。
 - **延迟检测**：三核心统一使用配置的探测地址，在同一连接上连续请求两次并取第二次响应耗时（与 mihomo `unified-delay` 口径一致，任意有效 HTTP 响应均视为可用），临时测速实例启动时间不计入节点延迟；TUN 模式下临时测速实例绑定物理网卡，避免探测流量被主核心再次接管。

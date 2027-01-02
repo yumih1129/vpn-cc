@@ -27,7 +27,6 @@ const MIRROR_MODE_ENV: &str = "CORE_MIRROR_MODE";
 const PROGRESS_ENV: &str = "VPN_CC_PROGRESS";
 const PROBE_RANGE: &str = "bytes=0-1023";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-const PROBE_GRACE: Duration = Duration::from_millis(800);
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MIRROR_PREFIXES: [&str; 5] = [
     "https://gh-proxy.com/",
@@ -471,12 +470,6 @@ async fn probe_candidate(client: &reqwest::Client, label: String, url: String) -
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LineOrder {
-    Fastest,
-    Given,
-}
-
 fn candidate_groups(
     mode: MirrorMode,
     direct: (String, String),
@@ -506,21 +499,13 @@ fn candidate_groups(
     }
 }
 
-fn line_order(mode: MirrorMode) -> LineOrder {
-    match mode {
-        MirrorMode::Mixed => LineOrder::Fastest,
-        MirrorMode::Direct | MirrorMode::Mirror => LineOrder::Given,
-    }
-}
-
-pub(crate) async fn usable_lines(
+pub(crate) async fn usable_line(
     client: &reqwest::Client,
     label: &str,
     candidates: Vec<(String, String)>,
     manual_hint: &str,
     quiet: bool,
-    order: LineOrder,
-) -> AppResult<Vec<(String, String)>> {
+) -> AppResult<(String, String)> {
     let report = |line: String| {
         if !quiet {
             println!("{line}");
@@ -531,90 +516,43 @@ pub(crate) async fn usable_lines(
     for (name, url) in candidates {
         pending.push(probe_candidate(client, name, url));
     }
-    let mut usable: Vec<(String, String, Duration)> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
-    loop {
-        let wait = if usable.is_empty() {
-            PROBE_TIMEOUT + Duration::from_secs(1)
-        } else {
-            PROBE_GRACE
-        };
-        match tokio::time::timeout(wait, pending.next()).await {
-            Err(_) => break,
-            Ok(None) => break,
-            Ok(Some(outcome)) => match outcome.error {
-                None => usable.push((outcome.label, outcome.url, outcome.elapsed)),
-                Some(error) => failures.push(format!("线路 {} 不可用：{error}", outcome.label)),
-            },
+    while let Some(outcome) = pending.next().await {
+        if let Some(error) = outcome.error {
+            failures.push(format!("线路 {} 不可用：{error}", outcome.label));
+            continue;
         }
-    }
-    if usable.is_empty() {
-        report(format!("[{label}] 线路不可用：{}", failures.join("｜")));
-        report(format!("[{label}] 线路探测失败：{total} 条线路均不可用"));
+        if !failures.is_empty() {
+            report(format!("[{label}] 线路不可用：{}", failures.join("｜")));
+        }
         report(format!(
-            "[{label}] 提示：检查网络后重试；或设置 {MIRROR_ENV}=<镜像前缀> 指定线路（{MIRROR_ENV}=direct 表示直连）"
+            "[{label}] 选用线路：{}（{:.2}s）",
+            outcome.label,
+            outcome.elapsed.as_secs_f64()
         ));
-        report(format!("[{label}] {manual_hint}"));
-        return Err(AppError::bad_gateway(format!(
-            "下载线路均不可用（{total} 条线路探测全部失败）"
-        )));
+        return Ok((outcome.label, outcome.url));
     }
-    if order == LineOrder::Fastest {
-        usable.sort_by_key(|(_, _, elapsed)| *elapsed);
-    }
-    if !failures.is_empty() {
-        report(format!("[{label}] 线路不可用：{}", failures.join("｜")));
-    }
+    report(format!("[{label}] 线路不可用：{}", failures.join("｜")));
+    report(format!("[{label}] 线路探测失败：{total} 条线路均不可用"));
     report(format!(
-        "[{label}] 选用线路：{}（{:.2}s），可用线路 {} 条",
-        usable[0].0,
-        usable[0].2.as_secs_f64(),
-        usable.len()
+        "[{label}] 提示：检查网络后重试；或设置 {MIRROR_ENV}=<镜像前缀> 指定线路（{MIRROR_ENV}=direct 表示直连）"
     ));
-    Ok(usable
-        .into_iter()
-        .map(|(name, url, _)| (name, url))
-        .collect())
+    report(format!("[{label}] {manual_hint}"));
+    Err(AppError::bad_gateway(format!(
+        "下载线路均不可用（{total} 条线路探测全部失败）"
+    )))
 }
 
-async fn resolve_download_url(
-    client: &reqwest::Client,
-    kind: CoreKind,
+fn core_download_groups(
+    mode: MirrorMode,
     asset_url: &str,
-    asset_file: &str,
-) -> AppResult<Vec<(String, String)>> {
-    let mode = mirror_mode();
+) -> Vec<Vec<(String, String)>> {
     let direct = ("GitHub 直连".to_string(), asset_url.to_string());
     let mirrors: Vec<(String, String)> = mirror_prefixes()
         .into_iter()
         .map(|prefix| (mirror_label(&prefix), format!("{prefix}{asset_url}")))
         .collect();
-    let manual = format!("也可手动下载 {asset_file} 并放入核心目录后重试");
-    let groups = candidate_groups(mode, direct, mirrors);
-    let mut last_error: Option<AppError> = None;
-    for (index, group) in groups.into_iter().enumerate() {
-        if index > 0 {
-            println!(
-                "[{}] 按 CDN 模式（{}）切换下一组线路重试",
-                kind.label(),
-                mode.label()
-            );
-        }
-        match usable_lines(
-            client,
-            kind.label(),
-            group,
-            &manual,
-            false,
-            line_order(mode),
-        )
-        .await
-        {
-            Ok(lines) => return Ok(lines),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| AppError::bad_gateway("下载线路均不可用".to_string())))
+    candidate_groups(mode, direct, mirrors)
 }
 
 fn metadata_client() -> AppResult<reqwest::Client> {
@@ -1377,7 +1315,9 @@ pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResul
         .get("browser_download_url")
         .and_then(|url| url.as_str())
         .ok_or_else(|| AppError::internal("官方发布资产缺少下载地址"))?;
-    let lines = resolve_download_url(&client, kind, download_url, &asset_file).await?;
+    let mode = mirror_mode();
+    let groups = core_download_groups(mode, download_url);
+    let manual = format!("也可手动下载 {asset_file} 并放入核心目录后重试");
     println!(
         "[{}] 正在下载 {} {}（{platform}/{arch}）：{asset_file}",
         kind.label(),
@@ -1387,32 +1327,62 @@ pub(crate) async fn install_core_locked(kind: CoreKind, force: bool) -> AppResul
     let expected_size = asset.get("size").and_then(|size| size.as_u64());
     let mut downloaded: Option<(Vec<u8>, String)> = None;
     let mut last_error: Option<AppError> = None;
-    for (name, url) in &lines {
-        let data = match download_asset(&client, kind, &asset_file, url, expected_size).await {
-            Ok(data) => data,
-            Err(error) => {
-                println!("[{}] 线路 {name} 下载失败：{}", kind.label(), error.message);
-                last_error = Some(error);
+    'groups: for (index, group) in groups.into_iter().enumerate() {
+        if index > 0 {
+            println!(
+                "[{}] 按 CDN 模式（{}）切换下一组线路重试",
+                kind.label(),
+                mode.label()
+            );
+        }
+        let mut failed_urls: Vec<String> = Vec::new();
+        loop {
+            let remaining: Vec<(String, String)> = group
+                .iter()
+                .filter(|(_, url)| !failed_urls.contains(url))
+                .cloned()
+                .collect();
+            if remaining.is_empty() {
+                break;
+            }
+            let (name, url) =
+                match usable_line(&client, kind.label(), remaining, &manual, false).await {
+                    Ok(line) => line,
+                    Err(error) => {
+                        last_error = Some(error);
+                        break;
+                    }
+                };
+            let data = match download_asset(&client, kind, &asset_file, &url, expected_size).await
+            {
+                Ok(data) => data,
+                Err(error) => {
+                    println!("[{}] 线路 {name} 下载失败：{}", kind.label(), error.message);
+                    last_error = Some(error);
+                    failed_urls.push(url);
+                    continue;
+                }
+            };
+            if data.len() < 1024 * 1024 || data.len() > 100 * 1024 * 1024 {
+                println!(
+                    "[{}] 线路 {name} 文件大小异常：{} 字节",
+                    kind.label(),
+                    data.len()
+                );
+                last_error = Some(AppError::internal("下载文件大小异常"));
+                failed_urls.push(url);
                 continue;
             }
-        };
-        if data.len() < 1024 * 1024 || data.len() > 100 * 1024 * 1024 {
-            println!(
-                "[{}] 线路 {name} 文件大小异常：{} 字节",
-                kind.label(),
-                data.len()
-            );
-            last_error = Some(AppError::internal("下载文件大小异常"));
-            continue;
+            let hash = hex_digest(&data);
+            if !hash.eq_ignore_ascii_case(digest) {
+                println!("[{}] 线路 {name} SHA-256 校验失败：{hash}", kind.label());
+                last_error = Some(AppError::internal(format!("SHA-256 校验失败：{hash}")));
+                failed_urls.push(url);
+                continue;
+            }
+            downloaded = Some((data, hash));
+            break 'groups;
         }
-        let hash = hex_digest(&data);
-        if !hash.eq_ignore_ascii_case(digest) {
-            println!("[{}] 线路 {name} SHA-256 校验失败：{hash}", kind.label());
-            last_error = Some(AppError::internal(format!("SHA-256 校验失败：{hash}")));
-            continue;
-        }
-        downloaded = Some((data, hash));
-        break;
     }
     let (bytes, hash) = match downloaded {
         Some(pair) => pair,
@@ -2841,19 +2811,16 @@ mod tests {
         assert_eq!(mixed.len(), 1);
         assert_eq!(mixed[0].len(), 3);
         assert_eq!(mixed[0][0].0, "GitHub 直连");
-        assert_eq!(line_order(MirrorMode::Mixed), LineOrder::Fastest);
 
         let direct_first = candidate_groups(MirrorMode::Direct, direct.clone(), mirrors.clone());
         assert_eq!(direct_first.len(), 2);
         assert_eq!(direct_first[0], vec![direct.clone()]);
         assert_eq!(direct_first[1].len(), 2);
-        assert_eq!(line_order(MirrorMode::Direct), LineOrder::Given);
 
         let mirror_first = candidate_groups(MirrorMode::Mirror, direct.clone(), mirrors);
         assert_eq!(mirror_first.len(), 2);
         assert_eq!(mirror_first[0][0].0, "gh-proxy.com");
         assert_eq!(mirror_first[1], vec![direct.clone()]);
-        assert_eq!(line_order(MirrorMode::Mirror), LineOrder::Given);
 
         let no_mirrors = candidate_groups(MirrorMode::Mirror, direct.clone(), Vec::new());
         assert_eq!(no_mirrors.len(), 1);

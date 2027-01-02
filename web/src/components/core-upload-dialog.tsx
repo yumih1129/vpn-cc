@@ -44,30 +44,7 @@ const CORE_SUPPORT: Record<string, string> = {
 }
 
 const GEO_SUPPORT =
-  '基础必传：country.mmdb / geoip.dat / geosite.dat；mihomo 可选增强：geoip.metadb + GeoLite2-ASN.mmdb（需同时上传）；支持 zip / gz / tgz / tar.gz 或文件夹'
-
-const GEO_BASE_FILES = ['country.mmdb', 'geoip.dat', 'geosite.dat']
-
-function uploadBaseName(name: string) {
-  const parts = name.split(/[\\/]/)
-  return (parts[parts.length - 1] ?? name).toLowerCase()
-}
-
-function geoUploadValidation(items: UploadFileItem[]): string | null {
-  if (items.length === 0) return null
-  if (items.some((item) => isArchiveName(item.name))) return null
-  const names = new Set(items.map((item) => uploadBaseName(item.name)))
-  const missingBase = GEO_BASE_FILES.filter((name) => !names.has(name))
-  if (missingBase.length > 0) {
-    return `基础文件必须包含 country.mmdb、geoip.dat、geosite.dat（缺少：${missingBase.join('、')}）`
-  }
-  const hasMetadb = names.has('geoip.metadb')
-  const hasAsn = names.has('geolite2-asn.mmdb') || names.has('asn.mmdb')
-  if (hasMetadb !== hasAsn) {
-    return 'geoip.metadb 与 GeoLite2-ASN.mmdb 需同时上传'
-  }
-  return null
-}
+  '基础：country.mmdb / geoip.dat / geosite.dat；mihomo 可选增强：geoip.metadb + GeoLite2-ASN.mmdb；支持单独或分批上传；支持 zip / gz / tgz / tar.gz 或文件夹'
 
 function relativeName(file: File) {
   const path = (file as File & { webkitRelativePath?: string }).webkitRelativePath
@@ -206,7 +183,6 @@ export function CoreUploadDialog({
 
   const submit = async () => {
     if (!target || busy || blockedReason || items.length === 0) return
-    if (target.kind === 'geo' && geoUploadValidation(items)) return
     const ok = await onUpload(items)
     if (ok) {
       setItems([])
@@ -218,8 +194,6 @@ export function CoreUploadDialog({
 
   const support =
     target.kind === 'geo' ? GEO_SUPPORT : CORE_SUPPORT[target.key] ?? ''
-  const geoUploadError =
-    target.kind === 'geo' ? geoUploadValidation(items) : null
   const directoryInputProps = {
     webkitdirectory: '',
     directory: '',
@@ -240,13 +214,6 @@ export function CoreUploadDialog({
             <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-700 dark:text-amber-300">
               <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
               <span>{blockedReason}</span>
-            </div>
-          )}
-
-          {geoUploadError && (
-            <div className="flex items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2.5 text-xs text-destructive">
-              <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{geoUploadError}</span>
             </div>
           )}
 
@@ -364,10 +331,7 @@ export function CoreUploadDialog({
             </Button>
             <Button
               disabled={
-                busy ||
-                items.length === 0 ||
-                Boolean(blockedReason) ||
-                Boolean(geoUploadError)
+                busy || items.length === 0 || Boolean(blockedReason)
               }
               onClick={() => void submit()}
             >
