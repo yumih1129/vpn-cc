@@ -3562,6 +3562,9 @@ impl ControlService {
     }
 
     pub async fn cancel_and_wait_download_jobs(&self) {
+        if geo::cancel_prepare() {
+            geo::wait_prepare_idle(Duration::from_secs(2)).await;
+        }
         let pending: Vec<(String, u32, Option<String>, Arc<Notify>)> = {
             let mut jobs = self
                 .jobs
@@ -3631,6 +3634,10 @@ impl ControlService {
                 state.process_start.clone(),
             )
         };
+        if job.target.eq_ignore_ascii_case("geo") {
+            geo::cancel_prepare();
+            self.cancel_external_download_markers(DownloadTarget::Geo);
+        }
         if pid != 0 {
             terminate_download_tree_verified(pid, process_start.as_deref());
         }
@@ -3654,8 +3661,10 @@ impl ControlService {
         if let Some(id) = local_job {
             return self.cancel_job(&id);
         }
+        let background_cancelled = matches!(download_target, DownloadTarget::Geo)
+            && geo::cancel_prepare();
         let cancelled = self.cancel_external_download_markers(download_target);
-        if !cancelled {
+        if !cancelled && !background_cancelled {
             return Err(AppError::conflict(format!(
                 "{} 当前没有正在进行的下载任务",
                 download_target.label()
@@ -3712,6 +3721,10 @@ impl ControlService {
     pub async fn restart_download_job(self: &Arc<Self>, target: &str) -> AppResult<Job> {
         let download_target = DownloadTarget::parse(target)?;
         let target_code = download_target.target_code();
+        if matches!(download_target, DownloadTarget::Geo) {
+            geo::cancel_prepare();
+            geo::wait_prepare_idle(Duration::from_secs(2)).await;
+        }
         self.cancel_target_download_job(&target_code).await;
         let owners = self.cancel_external_marker_owners(download_target);
         for owner in owners.into_iter().flatten() {
@@ -3761,8 +3774,7 @@ impl ControlService {
             }
             DownloadTarget::Geo => {
                 let runtime_dir = paths::runtime_dir();
-                let kind = self.core.core_kind();
-                geo::prepare_files_for(kind)
+                geo::FILES
                     .iter()
                     .map(|file| asset::geo_download_marker(&runtime_dir, file))
                     .collect()

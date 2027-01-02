@@ -1253,14 +1253,46 @@ fn singbox_rejects_out_of_range_bandwidth_and_malformed_numbers() {
 }
 
 #[test]
+fn singbox_probe_config_maps_each_inbound_to_node() {
+    let proxies = vec![singbox_proxy("A"), singbox_proxy("B")];
+    let config = singbox::build_probe_config(&proxies, &[17890, 17891], Some("en0"))
+        .expect("生成测速配置");
+    let inbounds = config["inbounds"].as_array().expect("入站列表");
+    assert_eq!(inbounds.len(), 2);
+    assert_eq!(inbounds[0]["type"], "mixed");
+    assert_eq!(inbounds[0]["listen_port"], 17890);
+    assert_eq!(inbounds[1]["listen_port"], 17891);
+    let rules = config["route"]["rules"].as_array().expect("路由规则");
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0]["inbound"][0], inbounds[0]["tag"]);
+    assert_eq!(rules[0]["outbound"], "A");
+    assert_eq!(rules[1]["outbound"], "B");
+    let outbounds = config["outbounds"].as_array().expect("出站列表");
+    assert_eq!(outbounds.len(), 3);
+    assert_eq!(outbounds[0]["bind_interface"], "en0");
+    assert_eq!(outbounds[1]["bind_interface"], "en0");
+    assert_eq!(outbounds[2]["tag"], "DIRECT");
+    assert!(singbox::supports_proxy(&proxies[0]));
+    assert!(singbox::build_probe_config(&proxies, &[17890], None).is_err());
+    assert!(singbox::build_probe_config(&proxies, &[17890, 17890], None).is_err());
+    assert!(singbox::build_probe_config(&proxies, &[17890, 0], None).is_err());
+    assert!(singbox::build_probe_config(&[], &[], None).is_err());
+}
+
+#[test]
 fn xray_probe_tags_are_unique_and_keep_original_names() {
     let proxies = vec![
         singbox_proxy("DIRECT"),
         singbox_proxy("DIRECT"),
         singbox_proxy("probe-in-0"),
     ];
-    let config = xray::build_probe_config(&proxies, &[17890, 17891, 17892], XraySchema::Flat)
-        .expect("测速配置");
+    let config = xray::build_probe_config(
+        &proxies,
+        &[17890, 17891, 17892],
+        XraySchema::Flat,
+        None,
+    )
+    .expect("测速配置");
     assert_eq!(config["outbounds"][0]["tag"], "DIRECT (2)");
     assert_eq!(config["outbounds"][1]["tag"], "DIRECT (3)");
     assert_eq!(config["routing"]["rules"][0]["outboundTag"], "DIRECT (2)");

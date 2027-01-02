@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::config::mmdb::{Mmdb, MmdbKind};
 use crate::core::asset;
@@ -45,6 +45,8 @@ const MAX_DIGEST_RESPONSE_BYTES: u64 = 1024 * 1024;
 
 static PREPARE_LOCK: Mutex<()> = Mutex::const_new(());
 static PREPARE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PREPARE_WAKE: Notify = Notify::const_new();
+static PREPARE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ReadyKey {
@@ -1176,12 +1178,48 @@ fn prepare_cancelled(generation: u64) -> bool {
     PREPARE_GENERATION.load(Ordering::SeqCst) != generation
 }
 
+pub fn cancel_prepare() -> bool {
+    let active = PREPARE_ACTIVE.load(Ordering::SeqCst);
+    PREPARE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    PREPARE_WAKE.notify_waiters();
+    active
+}
+
+pub async fn wait_prepare_idle(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while PREPARE_ACTIVE.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    true
+}
+
+struct PrepareActiveGuard;
+
+impl PrepareActiveGuard {
+    fn enter() -> Self {
+        PREPARE_ACTIVE.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PrepareActiveGuard {
+    fn drop(&mut self) {
+        PREPARE_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
 async fn wait_prepare_cancel(generation: u64) {
     loop {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let notified = PREPARE_WAKE.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if prepare_cancelled(generation) {
             return;
         }
+        notified.await;
     }
 }
 
@@ -1259,6 +1297,7 @@ pub async fn ensure_downloaded(runtime_dir: &Path, core: Arc<MihomoCore>) -> App
     if prepare_cancelled(generation) {
         return Ok(false);
     }
+    let _active = PrepareActiveGuard::enter();
     let file_lock_result = tokio::select! {
         result = acquire_geo_lock(runtime_dir) => result,
         _ = wait_prepare_cancel(generation) => {
@@ -1539,9 +1578,33 @@ pub fn prepare_xray_assets_from_ready(
 }
 
 pub async fn prepare_xray_assets(runtime_dir: &Path, core: &MihomoCore) -> AppResult<PathBuf> {
+    let generation = PREPARE_GENERATION.load(Ordering::SeqCst);
+    let _guard = PREPARE_LOCK.lock().await;
+    if prepare_cancelled(generation) {
+        return Err(AppError::conflict("Geo 数据下载已取消：优先处理用户上传"));
+    }
+    let _active = PrepareActiveGuard::enter();
+    let mut prepare_future = Box::pin(prepare_xray_assets_inner(runtime_dir, core));
+    let result = tokio::select! {
+        result = &mut prepare_future => result,
+        _ = wait_prepare_cancel(generation) => {
+            Err(AppError::conflict("Geo 数据下载已取消：优先处理用户上传"))
+        }
+    };
+    if prepare_cancelled(generation) {
+        drop(prepare_future);
+        cleanup_geo_download_temps(runtime_dir);
+        return Err(AppError::conflict("Geo 数据下载已取消：优先处理用户上传"));
+    }
+    result
+}
+
+async fn prepare_xray_assets_inner(
+    runtime_dir: &Path,
+    core: &MihomoCore,
+) -> AppResult<PathBuf> {
     let dir = xray_assets_dir(runtime_dir);
     fs::create_dir_all(&dir)?;
-    let _guard = PREPARE_LOCK.lock().await;
     let mut file_lock = acquire_geo_lock_timeout(runtime_dir, Duration::from_secs(2)).await?;
     let geosite_target = dir.join("geosite.dat");
     let geoip_target = dir.join("geoip.dat");
@@ -2307,5 +2370,12 @@ mod tests {
         drop(lock);
         assert!(!path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_prepare_invalidates_active_generation() {
+        let generation = PREPARE_GENERATION.load(Ordering::SeqCst);
+        cancel_prepare();
+        assert!(prepare_cancelled(generation));
     }
 }

@@ -39,6 +39,14 @@ struct ProbeOutcome {
     jitter: Option<u32>,
 }
 
+fn external_proxy_supported(kind: CoreKind, proxy: &crate::config::Proxy) -> bool {
+    match kind {
+        CoreKind::Xray => crate::config::xray::supports_proxy(proxy),
+        CoreKind::SingBox => crate::config::singbox::supports_proxy(proxy),
+        CoreKind::Mihomo => false,
+    }
+}
+
 fn probe_settings_from_store(
     store: &Arc<std::sync::Mutex<crate::store::Store>>,
 ) -> (u8, u8, u32) {
@@ -103,7 +111,7 @@ use crate::core::control::api::Controller;
 const MAX_LOGS: usize = 200;
 const MAX_LOG_FILE_BYTES: u64 = 512 * 1024;
 const MAX_PENDING_LOGS: usize = 1000;
-const XRAY_PROBE_BATCH: usize = 64;
+const EXTERNAL_PROBE_BATCH: usize = 64;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5383,7 +5391,7 @@ impl MihomoCore {
         let timeout = Duration::from_millis(u64::from(timeout_ms));
         let concurrency = concurrency as usize;
         let kind = self.core_kind();
-        if kind == CoreKind::Xray {
+        if matches!(kind, CoreKind::Xray | CoreKind::SingBox) {
             let proxies: Vec<Proxy> = {
                 let store = lock_store(&self.store);
                 let all = &store.settings().proxies;
@@ -5392,7 +5400,7 @@ impl MihomoCore {
                     .filter_map(|name| {
                         all.iter()
                             .find(|proxy| &proxy.name == name)
-                            .filter(|proxy| crate::config::xray::supports_proxy(*proxy))
+                            .filter(|proxy| external_proxy_supported(kind, *proxy))
                             .cloned()
                     })
                     .collect()
@@ -5402,7 +5410,8 @@ impl MihomoCore {
             }
             let executable = self.resolve_core_path()?;
             let values = self
-                .xray_probe_batch(
+                .external_probe_batch(
+                    kind,
                     &executable,
                     &proxies,
                     &health_check_url,
@@ -5515,7 +5524,7 @@ impl MihomoCore {
                     (outcome, true)
                 }
                 Err(error) => {
-                    if kind != CoreKind::Xray {
+                    if !matches!(kind, CoreKind::Xray | CoreKind::SingBox) {
                         let failure = TestResult {
                             name: name.to_string(),
                             delay: None,
@@ -5593,9 +5602,9 @@ impl MihomoCore {
         trigger: &str,
     ) -> AppResult<TestResult> {
         self.ensure_node(name)?;
-        if self.core_kind() == CoreKind::Xray {
+        if matches!(self.core_kind(), CoreKind::Xray | CoreKind::SingBox) {
             let results = self
-                .probe_xray_nodes(&[name.to_string()], trigger)
+                .probe_external_nodes(&[name.to_string()], trigger)
                 .await?;
             return Ok(results.into_iter().next().unwrap_or(TestResult {
                 name: name.to_string(),
@@ -5720,8 +5729,8 @@ impl MihomoCore {
         names: Vec<String>,
         trigger: &str,
     ) -> AppResult<Vec<TestResult>> {
-        if self.core_kind() == CoreKind::Xray {
-            let results = self.probe_xray_nodes(&names, trigger).await?;
+        if matches!(self.core_kind(), CoreKind::Xray | CoreKind::SingBox) {
+            let results = self.probe_external_nodes(&names, trigger).await?;
             self.persist_delay_results(&results, trigger);
             return Ok(results);
         }
@@ -6184,11 +6193,38 @@ impl MihomoCore {
         let _ = crate::delay_progress::remove(&self.runtime_dir);
     }
 
-    async fn probe_xray_nodes(
+    fn probe_tun_active(&self) -> bool {
+        if tun_state_exists() {
+            return true;
+        }
+        if self
+            .lock()
+            .running_settings
+            .as_ref()
+            .is_some_and(|settings| settings.capture_mode == CaptureMode::Tun)
+        {
+            return true;
+        }
+        self.live_session()
+            .is_some_and(|session| session.capture_mode == Some(CaptureMode::Tun))
+    }
+
+    async fn probe_bind_interface(&self) -> Option<String> {
+        if !self.probe_tun_active() {
+            return None;
+        }
+        tokio::task::spawn_blocking(crate::platform::lan::default_physical_interface)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn probe_external_nodes(
         self: &Arc<Self>,
         names: &[String],
         trigger: &str,
     ) -> AppResult<Vec<TestResult>> {
+        let kind = self.core_kind();
         let proxies: Vec<crate::config::Proxy> = {
             let store = lock_store(&self.store);
             let all = &store.settings().proxies;
@@ -6211,7 +6247,7 @@ impl MihomoCore {
         let mut results: Vec<TestResult> = Vec::with_capacity(total);
         let mut pending: Vec<crate::config::Proxy> = Vec::new();
         for proxy in proxies {
-            if crate::config::xray::supports_proxy(&proxy) {
+            if external_proxy_supported(kind, &proxy) {
                 pending.push(proxy);
             } else {
                 {
@@ -6238,11 +6274,12 @@ impl MihomoCore {
         }
         let mut index = 0usize;
         while index < pending.len() {
-            let end = (index + XRAY_PROBE_BATCH).min(pending.len());
+            let end = (index + EXTERNAL_PROBE_BATCH).min(pending.len());
             let batch: Vec<crate::config::Proxy> = pending[index..end].to_vec();
             index = end;
             let probe_result = self
-                .xray_probe_batch(
+                .external_probe_batch(
+                    kind,
                     &executable,
                     &batch,
                     &health_check_url,
@@ -6280,7 +6317,10 @@ impl MihomoCore {
                 )
                 .await;
             if let Err(error) = probe_result {
-                self.add_log(&format!("xray 端到端测速不可用：{}", error.message), "warn");
+                self.add_log(
+                    &format!("{} 端到端测速不可用：{}", kind.label(), error.message),
+                    "warn",
+                );
                 round.finish(self);
                 return Err(error);
             }
@@ -6289,8 +6329,9 @@ impl MihomoCore {
         Ok(results)
     }
 
-    async fn xray_probe_batch(
+    async fn external_probe_batch(
         &self,
+        kind: CoreKind,
         executable: &Path,
         proxies: &[crate::config::Proxy],
         health_check_url: &str,
@@ -6300,21 +6341,40 @@ impl MihomoCore {
         mut on_result: impl FnMut(usize, Option<ProbeOutcome>) + Send,
     ) -> AppResult<Vec<Option<ProbeOutcome>>> {
         let ports = allocate_ports(proxies.len())?;
-        let cached_version = {
-            let inner = self.lock();
-            let value = inner.version.trim().to_string();
-            (!value.is_empty()).then_some(value)
+        let bind_interface = self.probe_bind_interface().await;
+        let config = match kind {
+            CoreKind::Xray => {
+                let cached_version = {
+                    let inner = self.lock();
+                    let value = inner.version.trim().to_string();
+                    (!value.is_empty()).then_some(value)
+                };
+                let version = match cached_version {
+                    Some(version) => Some(version),
+                    None => probe_version(CoreKind::Xray, executable).await,
+                };
+                let schema = XraySchema::from_version(version.as_deref());
+                crate::config::xray::build_probe_config(
+                    proxies,
+                    &ports,
+                    schema,
+                    bind_interface.as_deref(),
+                )?
+            }
+            CoreKind::SingBox => crate::config::singbox::build_probe_config(
+                proxies,
+                &ports,
+                bind_interface.as_deref(),
+            )?,
+            CoreKind::Mihomo => {
+                return Err(AppError::internal("mihomo 不使用独立测速实例"));
+            }
         };
-        let version = match cached_version {
-            Some(version) => Some(version),
-            None => probe_version(CoreKind::Xray, executable).await,
-        };
-        let schema = XraySchema::from_version(version.as_deref());
-        let config = crate::config::xray::build_probe_config(proxies, &ports, schema)?;
         let content = serde_json::to_string_pretty(&config)
             .map_err(|error| AppError::internal(format!("测速配置序列化失败：{error}")))?;
         let config_path = self.runtime_dir.join(format!(
-            "config-xray-probe-{}-{}.json",
+            "config-{}-probe-{}-{}.json",
+            kind.label(),
             std::process::id(),
             PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -6338,7 +6398,8 @@ impl MihomoCore {
             Err(error) => {
                 let _ = std::fs::remove_file(&config_path);
                 return Err(AppError::internal(format!(
-                    "xray 测速实例启动失败：{error}"
+                    "{} 测速实例启动失败：{error}",
+                    kind.label()
                 )));
             }
         };
@@ -6346,9 +6407,10 @@ impl MihomoCore {
         if !wait_all_ready(&ports, Duration::from_secs(6)).await {
             let _ = instance.child.start_kill();
             let _ = instance.child.wait().await;
-            return Err(AppError::internal(
-                "xray 测速实例未能在超时前就绪".to_string(),
-            ));
+            return Err(AppError::internal(format!(
+                "{} 测速实例未能在超时前就绪",
+                kind.label()
+            )));
         }
         let mut values: Vec<Option<ProbeOutcome>> = vec![None; proxies.len()];
         let targets: Vec<(usize, u16)> = ports.iter().enumerate().map(|(i, p)| (i, *p)).collect();
@@ -7142,33 +7204,227 @@ async fn wait_all_ready(ports: &[u16], timeout: Duration) -> bool {
     }
 }
 
-async fn probe_through_proxy(port: u16, health_check_url: &str, timeout: Duration) -> AppResult<u32> {
-    let url = crate::config::normalize_health_check_url(health_check_url)?;
-    let started = Instant::now();
+fn map_probe_reqwest_error(error: reqwest::Error) -> AppError {
+    if error.is_timeout() {
+        AppError::gateway_timeout("节点探测超时")
+    } else {
+        AppError::bad_gateway(format!("节点探测失败：{error}"))
+    }
+}
+
+fn elapsed_probe_millis(started: Instant) -> u32 {
+    (started.elapsed().as_millis().min(u32::MAX as u128) as u32).max(1)
+}
+
+fn probe_http_client(port: u16) -> AppResult<reqwest::Client> {
     let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{port}"))
         .map_err(|error| AppError::internal(format!("节点探测代理初始化失败：{error}")))?;
-    let client = reqwest::Client::builder()
+    reqwest::Client::builder()
         .no_proxy()
         .proxy(proxy)
-        .timeout(timeout)
+        .pool_max_idle_per_host(4)
         .build()
-        .map_err(|error| AppError::internal(format!("节点探测客户端初始化失败：{error}")))?;
-    let response = client
-        .get(&url)
+        .map_err(|error| AppError::internal(format!("节点探测客户端初始化失败：{error}")))
+}
+
+fn probe_authority(url: &url::Url) -> AppResult<(String, String)> {
+    let host = url
+        .host_str()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::bad_request("探测地址缺少有效主机"))?;
+    let host_authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| AppError::bad_request("探测地址端口无效"))?;
+    let authority = format!("{host_authority}:{port}");
+    let host_header = if url.port().is_some() {
+        authority.clone()
+    } else {
+        host_authority
+    };
+    Ok((authority, host_header))
+}
+
+fn parse_http_status_code(head: &[u8]) -> Option<u16> {
+    let text = std::str::from_utf8(head).ok()?;
+    let line = text.lines().next()?.trim();
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    let code = parts.next()?.parse::<u16>().ok()?;
+    (100..=599).contains(&code).then_some(code)
+}
+
+async fn read_http_response_head(
+    stream: &mut tokio::net::TcpStream,
+    pending: &mut Vec<u8>,
+) -> AppResult<u16> {
+    use tokio::io::AsyncReadExt;
+    loop {
+        if let Some(index) = pending
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let head = pending[..index].to_vec();
+            pending.drain(..(index + 4));
+            return parse_http_status_code(&head)
+                .ok_or_else(|| AppError::bad_gateway("节点探测返回无效响应"));
+        }
+        if pending.len() > 64 * 1024 {
+            return Err(AppError::bad_gateway("节点探测响应头过大"));
+        }
+        let mut buffer = [0u8; 1024];
+        let read = stream
+            .read(&mut buffer)
+            .await
+            .map_err(|error| AppError::bad_gateway(format!("节点探测读取失败：{error}")))?;
+        if read == 0 {
+            return Err(AppError::bad_gateway("节点探测连接已关闭"));
+        }
+        pending.extend_from_slice(&buffer[..read]);
+    }
+}
+
+fn probe_request_path(url: &url::Url) -> String {
+    let mut path = url.path().to_string();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    path
+}
+
+async fn probe_http_tunnel_head(port: u16, url: &url::Url) -> AppResult<Option<u32>> {
+    use tokio::io::AsyncWriteExt;
+    let (authority, host_header) = probe_authority(url)?;
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|error| AppError::bad_gateway(format!("节点探测代理连接失败：{error}")))?;
+    let connect = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    );
+    stream
+        .write_all(connect.as_bytes())
+        .await
+        .map_err(|error| AppError::bad_gateway(format!("节点探测隧道请求失败：{error}")))?;
+    let mut pending = Vec::new();
+    let status = read_http_response_head(&mut stream, &mut pending).await?;
+    if !(200..300).contains(&status) {
+        return Err(AppError::bad_gateway("节点探测代理隧道建立失败"));
+    }
+    let request = format!(
+        "HEAD {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: vpn-cc-probe\r\nConnection: keep-alive\r\n\r\n",
+        probe_request_path(url)
+    );
+    let first_started = Instant::now();
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return Ok(None);
+    }
+    if read_http_response_head(&mut stream, &mut pending).await.is_err() {
+        return Ok(None);
+    }
+    let first_delay = elapsed_probe_millis(first_started);
+    let second_started = Instant::now();
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return Ok(Some(first_delay));
+    }
+    match read_http_response_head(&mut stream, &mut pending).await {
+        Ok(_) => Ok(Some(elapsed_probe_millis(second_started))),
+        Err(_) => Ok(Some(first_delay)),
+    }
+}
+
+async fn probe_https_head_twice(port: u16, raw_url: &str) -> AppResult<Option<u32>> {
+    let client = probe_http_client(port)?;
+    let first_started = Instant::now();
+    let first = match client
+        .head(raw_url)
         .header("User-Agent", "vpn-cc-probe")
         .send()
         .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                AppError::gateway_timeout("节点探测超时")
-            } else {
-                AppError::bad_gateway(format!("节点探测失败：{error}"))
-            }
-        })?;
-    if !response.status().is_success() {
-        return Err(AppError::bad_gateway("节点未返回有效响应"));
+    {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => return Err(AppError::gateway_timeout("节点探测超时")),
+        Err(_) => return Ok(None),
+    };
+    let keep_alive = !first
+        .headers()
+        .get(reqwest::header::CONNECTION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+    let first_delay = elapsed_probe_millis(first_started);
+    drop(first);
+    if !keep_alive {
+        return Ok(Some(first_delay));
     }
-    Ok((started.elapsed().as_millis().min(u32::MAX as u128) as u32).max(1))
+    let second_started = Instant::now();
+    match client
+        .head(raw_url)
+        .header("User-Agent", "vpn-cc-probe")
+        .send()
+        .await
+    {
+        Ok(_) => Ok(Some(elapsed_probe_millis(second_started))),
+        Err(error) if error.is_timeout() => Err(AppError::gateway_timeout("节点探测超时")),
+        Err(_) => Ok(Some(first_delay)),
+    }
+}
+
+async fn probe_get_via_proxy(port: u16, raw_url: &str) -> AppResult<u32> {
+    let client = probe_http_client(port)?;
+    let started = Instant::now();
+    let _response = client
+        .get(raw_url)
+        .header("User-Agent", "vpn-cc-probe")
+        .send()
+        .await
+        .map_err(map_probe_reqwest_error)?;
+    Ok(elapsed_probe_millis(started))
+}
+
+async fn probe_through_proxy_inner(
+    port: u16,
+    raw_url: &str,
+    parsed: &url::Url,
+) -> AppResult<u32> {
+    match parsed.scheme() {
+        "http" => match probe_http_tunnel_head(port, parsed).await? {
+            Some(delay) => Ok(delay),
+            None => probe_get_via_proxy(port, raw_url).await,
+        },
+        "https" => match probe_https_head_twice(port, raw_url).await? {
+            Some(delay) => Ok(delay),
+            None => probe_get_via_proxy(port, raw_url).await,
+        },
+        _ => Err(AppError::bad_request("探测地址仅支持 http / https")),
+    }
+}
+
+async fn probe_through_proxy(
+    port: u16,
+    health_check_url: &str,
+    timeout: Duration,
+) -> AppResult<u32> {
+    let url = crate::config::normalize_health_check_url(health_check_url)?;
+    let parsed = url::Url::parse(&url).map_err(|_| AppError::bad_request("探测地址无效"))?;
+    match tokio::time::timeout(
+        timeout,
+        probe_through_proxy_inner(port, &url, &parsed),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(AppError::gateway_timeout("节点探测超时")),
+    }
 }
 
 fn random_secret() -> AppResult<String> {
@@ -8174,5 +8430,24 @@ echo 'sing-box version 9.9.9'\n",
         assert_eq!(entries[1].chain.as_deref(), Some("PROXY"));
         assert_eq!(entries[2].chain.as_deref(), Some("DIRECT"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_probe_response_status_and_request_path() {
+        assert_eq!(
+            parse_http_status_code(b"HTTP/1.1 204 No Content\r\nServer: test"),
+            Some(204)
+        );
+        assert_eq!(parse_http_status_code(b"HTTP/1.1 200 OK"), Some(200));
+        assert_eq!(parse_http_status_code(b"NOT HTTP 200"), None);
+        let url = url::Url::parse("http://www.gstatic.com/generate_204?x=1").expect("URL");
+        assert_eq!(probe_request_path(&url), "/generate_204?x=1");
+        let url = url::Url::parse("http://example.com").expect("URL");
+        assert_eq!(probe_request_path(&url), "/");
+        let (authority, host_header) =
+            probe_authority(&url::Url::parse("https://example.com/probe").expect("URL"))
+                .expect("authority");
+        assert_eq!(authority, "example.com:443");
+        assert_eq!(host_header, "example.com");
     }
 }

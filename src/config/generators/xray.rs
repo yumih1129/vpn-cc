@@ -601,6 +601,7 @@ pub fn build_probe_config(
     proxies: &[Proxy],
     ports: &[u16],
     schema: XraySchema,
+    bind_interface: Option<&str>,
 ) -> AppResult<Value> {
     if proxies.is_empty() || proxies.len() != ports.len() {
         return Err(AppError::bad_request(
@@ -620,12 +621,25 @@ pub fn build_probe_config(
         let tag = tags
             .tag_at(index)
             .ok_or_else(|| AppError::internal("节点 tag 映射缺失"))?;
-        let Some(outbound) = build_outbound(proxy, tag, schema) else {
+        let Some(mut outbound) = build_outbound(proxy, tag, schema) else {
             return Err(AppError::bad_request(format!(
                 "节点 {} 不受 xray 支持",
                 proxy.name
             )));
         };
+        if let Some(interface) = bind_interface {
+            if let Some(object) = outbound.as_object_mut() {
+                if !object.contains_key("streamSettings") {
+                    object.insert("streamSettings".to_string(), json!({}));
+                }
+                if let Some(stream) = object
+                    .get_mut("streamSettings")
+                    .and_then(|value| value.as_object_mut())
+                {
+                    stream.insert("sockopt".to_string(), json!({ "interface": interface }));
+                }
+            }
+        }
         outbounds.push(outbound);
         let inbound_tag = format!("probe-in-{index}");
         inbounds.push(json!({
@@ -647,7 +661,7 @@ pub fn build_probe_config(
         "log": { "loglevel": "warning" },
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "routing": { "domainStrategy": "IPIfNonMatch", "rules": rules }
+        "routing": { "domainStrategy": "AsIs", "rules": rules }
     }))
 }
 
@@ -1110,8 +1124,11 @@ mod tests {
             ),
             proxy("B", "trojan", &[("password", json!("pw-b"))]),
         ];
-        let config = build_probe_config(&proxies, &[17890, 17891], XraySchema::Flat)
+        let config = build_probe_config(&proxies, &[17890, 17891], XraySchema::Flat, Some("en0"))
             .expect("生成测速配置");
+        assert_eq!(config["routing"]["domainStrategy"], "AsIs");
+        assert_eq!(config["outbounds"][0]["streamSettings"]["sockopt"]["interface"], "en0");
+        assert_eq!(config["outbounds"][1]["streamSettings"]["sockopt"]["interface"], "en0");
         let inbounds = config["inbounds"].as_array().expect("入站列表");
         assert_eq!(inbounds.len(), 2);
         assert_eq!(inbounds[0]["port"], 17890);
@@ -1131,14 +1148,15 @@ mod tests {
     #[test]
     fn probe_config_rejects_mismatched_inputs() {
         let proxies = vec![proxy("A", "vless", &[("uuid", json!("id"))])];
-        assert!(build_probe_config(&proxies, &[1, 2], XraySchema::Flat).is_err());
-        assert!(build_probe_config(&proxies, &[0], XraySchema::Flat).is_err());
+        assert!(build_probe_config(&proxies, &[1, 2], XraySchema::Flat, None).is_err());
+        assert!(build_probe_config(&proxies, &[0], XraySchema::Flat, None).is_err());
         assert!(build_probe_config(
             &[proxies[0].clone(), proxies[0].clone()],
             &[1, 1],
-            XraySchema::Flat
+            XraySchema::Flat,
+            None
         )
         .is_err());
-        assert!(build_probe_config(&[], &[], XraySchema::Flat).is_err());
+        assert!(build_probe_config(&[], &[], XraySchema::Flat, None).is_err());
     }
 }

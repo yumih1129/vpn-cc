@@ -11,6 +11,7 @@ use std::net::Ipv4Addr;
 mod detect;
 mod firewall;
 
+pub use detect::default_physical_interface;
 use detect::*;
 use firewall::*;
 
@@ -194,6 +195,9 @@ mod tests {
         assert!(interface_excluded("proton0"));
         assert!(interface_excluded("awdl0"));
         assert!(interface_excluded("llw0"));
+        assert!(interface_excluded("vpn-cc-tun"));
+        assert!(interface_excluded("sing-box"));
+        assert!(interface_excluded("Meta"));
         assert!(!interface_excluded("eth0"));
         assert!(!interface_excluded("en0"));
         assert!(adapter_excluded("以太网适配器 vEthernet (WSL):"));
@@ -209,6 +213,10 @@ mod tests {
         ));
         assert!(!adapter_excluded("以太网适配器 以太网:"));
         assert!(!adapter_excluded("Wireless LAN adapter Wi-Fi:"));
+        assert_eq!(
+            parse_windows_interface_lines("utun8\nvpn-cc-tun\nWi-Fi\n"),
+            Some("Wi-Fi".to_string())
+        );
     }
     #[test]
     fn extracts_first_usable_ipv4() {
@@ -222,6 +230,44 @@ mod tests {
         );
         assert_eq!(extract_ipv4("        inet 127.0.0.1/8 scope host lo"), None);
         assert_eq!(extract_ipv4("        inet 169.254.1.2/16 scope link"), None);
+    }
+
+    #[test]
+    fn detects_default_physical_interface_from_route_outputs() {
+        assert_eq!(
+            parse_route_get_interface("destination: default\n  interface: en0\n"),
+            Some("en0".to_string())
+        );
+        assert_eq!(
+            parse_route_get_interface("destination: default\n  interface: utun8\n"),
+            None
+        );
+        assert_eq!(
+            parse_scutil_interfaces("Network interfaces: utun8 en0\n"),
+            Some("en0".to_string())
+        );
+        assert_eq!(
+            parse_netstat_default_interface(
+                "Destination Gateway Flags Netif\n\
+                 default 192.168.2.1 UGScg en0\n\
+                 default link#1 UGScg utun8\n"
+            ),
+            Some("en0".to_string())
+        );
+        let proc_route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            utun8\t00000000\t00000000\t0001\t0\t0\t0\t00000000\n\
+            eth0\t00000000\t0102A8C0\t0003\t0\t0\t100\t00000000\n";
+        assert_eq!(
+            parse_proc_net_route_interface(proc_route),
+            Some("eth0".to_string())
+        );
+        assert_eq!(
+            parse_ip_route_default_interface(
+                "default via 192.168.2.1 dev utun8 metric 0\n\
+                 default via 192.168.2.1 dev en0 metric 100\n"
+            ),
+            Some("en0".to_string())
+        );
     }
 
     #[test]

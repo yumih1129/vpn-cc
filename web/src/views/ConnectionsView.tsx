@@ -359,16 +359,16 @@ export function ConnectionsView({
             <TabsContent value="table" className="flex min-h-0 flex-1 flex-col">
               <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-border/60 bg-background/25 [&_[data-slot=table-container]]:overflow-visible">
                 <TooltipProvider>
-                  <Table className="min-w-[1320px] table-fixed">
+                  <Table className="min-w-[1200px] table-fixed">
                 <colgroup>
-                  <col style={{ width: 300 }} />
-                  <col style={{ width: 200 }} />
-                  <col style={{ width: 80 }} />
-                  <col style={{ width: 220 }} />
-                  <col style={{ width: 240 }} />
-                  <col style={{ width: 110 }} />
-                  <col style={{ width: 100 }} />
-                  <col style={{ width: 110 }} />
+                  <col style={{ width: 256 }} />
+                  <col style={{ width: 176 }} />
+                  <col style={{ width: 72 }} />
+                  <col style={{ width: 192 }} />
+                  <col style={{ width: 216 }} />
+                  <col style={{ width: 96 }} />
+                  <col style={{ width: 96 }} />
+                  <col style={{ width: 96 }} />
                 </colgroup>
                 <TableHeader className="sticky top-0 z-10 bg-muted">
                   <TableRow>
@@ -445,14 +445,14 @@ export function ConnectionsView({
                                     : proxyChainLabel(row.chains)
                                 const badgeClass =
                                   chain === 'DIRECT'
-                                    ? 'max-w-[180px] truncate bg-muted text-muted-foreground'
+                                    ? 'max-w-full truncate bg-muted text-muted-foreground'
                                     : chain === 'REJECT'
-                                      ? 'max-w-[180px] truncate border-destructive/20 bg-destructive/10 text-destructive'
-                                      : 'max-w-[180px] truncate'
+                                      ? 'max-w-full truncate border-destructive/20 bg-destructive/10 text-destructive'
+                                      : 'max-w-full truncate'
                                 return (
                                   <span
                                     key={`${row.id}-${chainIndex}`}
-                                    className="flex min-w-0 items-center gap-1"
+                                    className="flex min-w-0 max-w-full items-center gap-1"
                                   >
                                     {chainIndex > 0 && (
                                       <span className="text-muted-foreground">→</span>

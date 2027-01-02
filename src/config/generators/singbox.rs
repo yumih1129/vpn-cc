@@ -1124,6 +1124,70 @@ pub fn supports_proxy(proxy: &Proxy) -> bool {
     build_outbound(proxy, "probe").is_some()
 }
 
+pub fn build_probe_config(
+    proxies: &[Proxy],
+    ports: &[u16],
+    bind_interface: Option<&str>,
+) -> AppResult<Value> {
+    if proxies.is_empty() || proxies.len() != ports.len() {
+        return Err(AppError::bad_request(
+            "测速节点与端口数量不匹配".to_string(),
+        ));
+    }
+    let tags = NodeTags::new(proxies)?;
+    let mut inbounds: Vec<Value> = Vec::with_capacity(proxies.len());
+    let mut outbounds: Vec<Value> = Vec::with_capacity(proxies.len() + 1);
+    let mut rules: Vec<Value> = Vec::with_capacity(proxies.len());
+    let mut used_ports = std::collections::HashSet::new();
+    for (index, (proxy, port)) in proxies.iter().zip(ports.iter()).enumerate() {
+        let port = validate_port(*port as u32, "测速端口")?;
+        if !used_ports.insert(port) {
+            return Err(AppError::bad_request("测速端口不能重复"));
+        }
+        let tag = tags
+            .tag_at(index)
+            .ok_or_else(|| AppError::internal("节点 tag 映射缺失"))?;
+        let Some(mut outbound) = build_outbound(proxy, tag) else {
+            return Err(AppError::bad_request(format!(
+                "节点 {} 不受 sing-box 支持",
+                proxy.name
+            )));
+        };
+        if let Some(interface) = bind_interface {
+            if let Some(object) = outbound.as_object_mut() {
+                object.insert("bind_interface".to_string(), json!(interface));
+            }
+        }
+        outbounds.push(outbound);
+        let inbound_tag = format!("probe-in-{index}");
+        inbounds.push(json!({
+            "type": "mixed",
+            "tag": inbound_tag,
+            "listen": "127.0.0.1",
+            "listen_port": port
+        }));
+        rules.push(json!({
+            "inbound": [inbound_tag],
+            "outbound": tag
+        }));
+    }
+    outbounds.push(json!({ "type": "direct", "tag": "DIRECT" }));
+    Ok(json!({
+        "log": { "level": "error" },
+        "dns": {
+            "servers": [{ "type": "local", "tag": "dns-local" }],
+            "final": "dns-local"
+        },
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {
+            "rules": rules,
+            "final": "DIRECT",
+            "default_domain_resolver": { "server": "dns-local" }
+        }
+    }))
+}
+
 pub fn create_singbox_config_with_runtime_dir(
     runtime_dir: &Path,
     proxies: &[Proxy],
