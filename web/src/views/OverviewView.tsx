@@ -52,7 +52,7 @@ function InfoItem({ icon: Icon, label, value, mono }: InfoItemProps) {
   return (
     <Item
       variant="outline"
-      className="flex-nowrap items-center"
+      className="flex-nowrap items-center py-4"
     >
       <ItemMedia
         variant="icon"
@@ -147,7 +147,7 @@ export function OverviewView({
     try {
       const result = await api.clearLogs()
       toast.success(result.message ?? '运行日志已清理')
-      await refresh()
+      await refresh({ silent: true })
     } catch (error) {
       toast.error(errorMessage(error))
     } finally {
@@ -191,7 +191,7 @@ export function OverviewView({
   return (
     <div className="flex h-full min-h-0 flex-col gap-4 text-sm">
       <div className="grid shrink-0 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <Item variant="muted" className="flex-nowrap justify-between">
+        <Item variant="muted" className="flex-nowrap justify-between py-4">
           <ItemContent className="flex-row items-center gap-2 self-center">
             <ItemMedia
               variant="icon"
@@ -207,7 +207,7 @@ export function OverviewView({
             </span>
           </ItemActions>
         </Item>
-        <Item variant="muted" className="flex-nowrap justify-between">
+        <Item variant="muted" className="flex-nowrap justify-between py-4">
           <ItemContent className="flex-row items-center gap-2 self-center">
             <ItemMedia
               variant="icon"
@@ -223,7 +223,7 @@ export function OverviewView({
             </span>
           </ItemActions>
         </Item>
-        <Item variant="muted" className="flex-nowrap justify-between">
+        <Item variant="muted" className="flex-nowrap justify-between py-4">
           <ItemContent className="flex-row items-center gap-2 self-center">
             <ItemMedia
               variant="icon"
@@ -239,7 +239,7 @@ export function OverviewView({
             </span>
           </ItemActions>
         </Item>
-        <Item variant="muted" className="flex-nowrap justify-between">
+        <Item variant="muted" className="flex-nowrap justify-between py-4">
           <ItemContent className="flex-row items-center gap-2 self-center">
             <ItemMedia
               variant="icon"
@@ -274,8 +274,8 @@ export function OverviewView({
         <InfoItem icon={Timer} label="转发延迟" value={forwardDelay} />
       </div>
 
-      <Card className="min-h-0 flex-1 flex-col">
-        <CardHeader className="shrink-0">
+      <Card className="min-h-0 flex-1 flex-col gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="shrink-0 pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <Activity className="h-4 w-4 text-muted-foreground" /> 运行日志
           </CardTitle>

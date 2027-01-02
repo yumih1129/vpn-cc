@@ -353,8 +353,8 @@ export function NodesView({
             '节点故障切换异常'}
         </div>
       )}
-      <Card className="min-h-0 flex-1 flex-col">
-        <CardHeader className="shrink-0">
+      <Card className="min-h-0 flex-1 flex-col gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="shrink-0 pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <Globe2 className="h-4 w-4 text-muted-foreground" /> 代理节点
           </CardTitle>
@@ -430,7 +430,6 @@ export function NodesView({
             <div className="flex shrink-0 items-center gap-2">
               <Button
                 variant="outline"
-                disabled={busy !== null}
                 onClick={() => {
                   setSearch('')
                   setProtocol(null)
@@ -441,7 +440,7 @@ export function NodesView({
                 <RotateCcw className="h-3.5 w-3.5" /> 重置
               </Button>
               <Button
-                disabled={busy !== null || data.nodes.length === 0 || backgroundTesting}
+                disabled={testingAll || data.nodes.length === 0 || backgroundTesting}
                 onClick={() => void run('test-all', () => api.testAllNodes())}
               >
                 {testingAll || backgroundTesting ? (
@@ -483,7 +482,7 @@ export function NodesView({
                   <TableHead className="text-center">操作</TableHead>
                 </TableRow>
               </TableHeader>
-              <TableBody className={filtered.length > 0 ? '[&_tr:last-child]:border-b' : undefined}>
+              <TableBody className={filtered.length > 0 ? '[&_tr:last-child]:border-b!' : undefined}>
                 {filtered.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={9} className="h-[320px] p-0">
@@ -601,7 +600,7 @@ export function NodesView({
                               variant="ghost"
                               size="icon-sm"
                               className="hover:bg-primary hover:text-primary-foreground"
-                              disabled={busy !== null || backgroundTesting}
+                              disabled={testing || backgroundTesting}
                               onClick={() => void run(`test:${node.name}`, () => api.testNode(node.name))}
                               aria-label={testing ? `测速中 ${node.name}` : `测速 ${node.name}`}
                               title={testing ? '测速中' : `测速 ${node.name}`}
@@ -620,7 +619,7 @@ export function NodesView({
                                   ? 'bg-amber-500/15 text-amber-600 hover:bg-amber-500/15 hover:text-amber-600 dark:text-amber-400'
                                   : 'hover:bg-primary/10',
                               )}
-                              disabled={busy !== null || node.default || node.backup}
+                              disabled={backingUp || node.default || node.backup}
                               onClick={() =>
                                 void run(`backup:${node.name}`, () =>
                                   api.setBackupNode(node.name),
@@ -645,7 +644,7 @@ export function NodesView({
                               variant="ghost"
                               size="icon-sm"
                               className="bg-primary/10 text-primary hover:bg-primary/20 hover:text-primary active:bg-primary/25 dark:bg-primary/35 dark:text-primary-foreground dark:hover:bg-primary dark:hover:text-primary-foreground dark:active:bg-primary/80"
-                              disabled={busy !== null || node.selected}
+                              disabled={selecting || node.selected}
                               onClick={() =>
                                 void run(`select:${node.name}`, () => api.selectNode(node.name))
                               }

@@ -38,11 +38,17 @@ type GeoStatusToastProps = {
 
 export function GeoStatusToast({ geo, view }: GeoStatusToastProps) {
   const dismissedStatus = useRef<GeoInfo['status'] | null>(null)
+  const suppressCloseRef = useRef(false)
   const status = geo.status
+  const dismissToast = () => {
+    suppressCloseRef.current = true
+    toast.dismiss(GEO_TOAST_ID)
+    suppressCloseRef.current = false
+  }
 
   useEffect(() => {
     if (status === 'ready' || view === 'core') {
-      toast.dismiss(GEO_TOAST_ID)
+      dismissToast()
       return
     }
     if (dismissedStatus.current === status) return
@@ -52,17 +58,16 @@ export function GeoStatusToast({ geo, view }: GeoStatusToastProps) {
       id: GEO_TOAST_ID,
       description: copy.description,
       timeout: 0,
-      data: {
-        onManualClose: () => {
-          dismissedStatus.current = status
-        },
+      onClose: () => {
+        if (suppressCloseRef.current) return
+        dismissedStatus.current = status
       },
     })
   }, [status, view])
 
   useEffect(
     () => () => {
-      toast.dismiss(GEO_TOAST_ID)
+      dismissToast()
     },
     [],
   )

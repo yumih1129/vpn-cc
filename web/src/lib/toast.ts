@@ -5,16 +5,12 @@ type ToastAction = {
   onClick: () => void
 }
 
-type ToastData = {
-  onManualClose?: () => void
-}
-
 type ToastOptions = {
   description?: string
   id?: string
   timeout?: number
   action?: ToastAction
-  data?: ToastData
+  onClose?: () => void
 }
 
 function notify(type: string | undefined, title: string, options?: ToastOptions) {
@@ -24,10 +20,10 @@ function notify(type: string | undefined, title: string, options?: ToastOptions)
     type,
     id: options?.id,
     timeout: options?.timeout,
+    onClose: options?.onClose,
     actionProps: options?.action
       ? { children: options.action.label, onClick: options.action.onClick }
       : undefined,
-    data: options?.data,
   })
 }
 

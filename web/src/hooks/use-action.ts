@@ -4,7 +4,7 @@ import { errorMessage } from '@/lib/format'
 
 export function useAction(
   connected: boolean,
-  refresh?: () => Promise<void>,
+  refresh?: (options?: { silent?: boolean }) => Promise<void>,
 ) {
   const [busy, setBusy] = useState<string | null>(null)
   const busyRef = useRef<string | null>(null)
@@ -45,7 +45,7 @@ export function useAction(
           if (message) toast.success(message)
         }
       }
-      if (refresh) void refresh()
+      if (refresh) void refresh({ silent: true })
       return result
     } catch (error) {
       if (mountedRef.current && actionId === actionSequence.current) {
@@ -65,7 +65,7 @@ export function useAction(
 
 export function useConcurrentActions(
   connected: boolean,
-  refresh?: () => Promise<void>,
+  refresh?: (options?: { silent?: boolean }) => Promise<void>,
 ) {
   const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({})
   const busyRef = useRef<Set<string>>(new Set())
@@ -107,7 +107,7 @@ export function useConcurrentActions(
           if (message) toast.success(message)
         }
       }
-      if (refresh) void refresh()
+      if (refresh) void refresh({ silent: true })
       return result
     } catch (error) {
       if (mountedRef.current) {

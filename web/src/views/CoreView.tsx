@@ -14,6 +14,7 @@ import {
   Hash,
   Monitor,
   Network,
+  Plus,
   RefreshCw,
   RotateCcw,
   Server,
@@ -780,8 +781,8 @@ export function CoreView({
 
   return (
     <div className="space-y-4">
-      <Card>
-        <CardHeader>
+      <Card className="gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <Cpu className="h-4 w-4 text-muted-foreground" /> 核心信息
           </CardTitle>
@@ -797,9 +798,9 @@ export function CoreView({
                     key={core.kind}
                     size="sm"
                     variant={selected ? 'default' : 'outline'}
-                    disabled={coreKindLocked || coreSwitchBusy}
+                    disabled={coreKindLocked || useBusyFor(core.kind)}
                     onClick={() => {
-                      if (selected) return
+                      if (selected || coreSwitchBusy) return
                       void run(`use-${core.kind}`, () => api.useCore(core.kind))
                     }}
                   >
@@ -848,7 +849,7 @@ export function CoreView({
       </Card>
 
       <div className="grid gap-3 md:grid-cols-3">
-        <Item variant="outline" className="flex-nowrap items-center gap-3">
+        <Item variant="outline" className="flex-nowrap items-center gap-3 py-4">
           <ItemMedia
             variant="icon"
             className="size-8 self-center rounded-lg bg-muted/60"
@@ -867,7 +868,7 @@ export function CoreView({
             </span>
           </ItemContent>
         </Item>
-        <Item variant="outline" className="flex-nowrap items-center gap-3">
+        <Item variant="outline" className="flex-nowrap items-center gap-3 py-4">
           <ItemMedia
             variant="icon"
             className="size-8 self-center rounded-lg bg-muted/60"
@@ -893,7 +894,7 @@ export function CoreView({
             </div>
           </ItemContent>
         </Item>
-        <Item variant="outline" className="flex-nowrap items-center gap-3">
+        <Item variant="outline" className="flex-nowrap items-center gap-3 py-4">
           <ItemMedia
             variant="icon"
             className="size-8 self-center rounded-lg bg-muted/60"
@@ -909,8 +910,8 @@ export function CoreView({
         </Item>
       </div>
 
-      <Card>
-        <CardHeader>
+      <Card className="gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <Monitor className="h-4 w-4 text-muted-foreground" /> 系统平台
           </CardTitle>
@@ -923,8 +924,8 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
+      <Card className="gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <Network className="h-4 w-4 text-muted-foreground" /> 流量接管
           </CardTitle>
@@ -950,7 +951,7 @@ export function CoreView({
                 key={mode.value}
                 type="button"
                 aria-pressed={selected}
-                disabled={captureBusy}
+                disabled={isBusy(`capture-${mode.value}`)}
                 onClick={() => {
                   if (selected || captureBusy) return
                   void run(`capture-${mode.value}`, () =>
@@ -986,8 +987,8 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
+      <Card className="gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <FolderOpen className="h-4 w-4 text-muted-foreground" /> 存储位置
           </CardTitle>
@@ -1013,8 +1014,8 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
+      <Card className="gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <Globe2 className="h-4 w-4 text-muted-foreground" /> CDN 加速
           </CardTitle>
@@ -1029,9 +1030,9 @@ export function CoreView({
                   key={mode.value}
                   size="sm"
                   variant={selected ? 'default' : 'outline'}
-                  disabled={mirrorModeBusy}
+                  disabled={isBusy(`mirror-mode-${mode.value}`)}
                   onClick={() => {
-                    if (selected) return
+                    if (selected || mirrorModeBusy) return
                     void run(`mirror-mode-${mode.value}`, () =>
                       api.setMirrorMode(mode.value),
                     )
@@ -1059,6 +1060,7 @@ export function CoreView({
                 disabled={mirrorAddBusy || mirrorInput.trim().length === 0}
                 onClick={addMirror}
               >
+                <Plus className="h-3.5 w-3.5" />
                 添加
               </Button>
               <Button
@@ -1142,8 +1144,8 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
+      <Card className="gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="pb-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-2 text-base">
               <Server className="h-4 w-4 text-muted-foreground" /> 核心列表
@@ -1309,10 +1311,11 @@ export function CoreView({
                                   core.active &&
                                     'text-emerald-600 disabled:opacity-100 dark:text-emerald-400',
                                 )}
-                                disabled={rowUseBusy || coreKindLocked || coreSwitchBusy || core.active}
-                                onClick={() =>
+                                disabled={rowUseBusy || coreKindLocked || core.active}
+                                onClick={() => {
+                                  if (coreSwitchBusy) return
                                   void run(`use-${core.kind}`, () => api.useCore(core.kind))
-                                }
+                                }}
                                 aria-label={core.active ? `当前核心 ${core.label}` : `切换到 ${core.label}`}
                                 title={core.active ? `当前核心 ${core.label}` : `切换到 ${core.label}`}
                               >
@@ -1462,8 +1465,8 @@ export function CoreView({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
+      <Card className="gap-0 [--card-spacing:--spacing(4)]">
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <Wifi className="h-4 w-4 text-muted-foreground" /> 局域共享
           </CardTitle>

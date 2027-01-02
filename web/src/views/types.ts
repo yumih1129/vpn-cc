@@ -3,7 +3,7 @@ import type { DashboardSnapshot, ViewKey } from '@/lib/types'
 export interface ViewProps {
   data: DashboardSnapshot
   connected: boolean
-  refresh: () => Promise<void>
+  refresh: (options?: { silent?: boolean }) => Promise<void>
   onNavigate: (view: ViewKey) => void
 }
 

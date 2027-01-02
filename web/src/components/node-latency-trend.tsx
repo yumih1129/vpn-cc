@@ -277,8 +277,8 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
   const formatYAxis = (value: number) => `${Math.round(value)}ms`
 
   return (
-    <Card className="h-[332px] shrink-0">
-      <CardHeader className="shrink-0">
+    <Card className="h-[332px] shrink-0 gap-0 [--card-spacing:--spacing(4)]">
+      <CardHeader className="shrink-0 pb-2">
         <CardTitle className="flex items-center gap-2 text-base">
           <ChartLine className="h-4 w-4 text-muted-foreground" /> 质量趋势
         </CardTitle>
@@ -333,7 +333,7 @@ export const NodeLatencyTrend = memo(function NodeLatencyTrend({
             >
               <TabsList
                 aria-label="时间范围"
-                className="h-6 rounded-lg border border-border/60 p-0.5"
+                className="h-6! rounded-lg border border-border/60 p-0.5"
               >
                 {RANGES.map((item) => (
                   <TabsTrigger

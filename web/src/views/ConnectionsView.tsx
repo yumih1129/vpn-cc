@@ -269,7 +269,7 @@ export function ConnectionsView({
   return (
     <div className="flex h-full min-h-0 flex-col gap-4">
       <div className="grid shrink-0 gap-3 sm:grid-cols-3">
-        <Item variant="muted" className="flex-nowrap justify-between">
+        <Item variant="muted" className="flex-nowrap justify-between py-4">
           <ItemContent className="flex-row items-center gap-2">
             <ItemMedia
               variant="icon"
@@ -285,7 +285,7 @@ export function ConnectionsView({
             </span>
           </ItemActions>
         </Item>
-        <Item variant="muted" className="flex-nowrap justify-between">
+        <Item variant="muted" className="flex-nowrap justify-between py-4">
           <ItemContent className="flex-row items-center gap-2">
             <ItemMedia
               variant="icon"
@@ -301,7 +301,7 @@ export function ConnectionsView({
             </span>
           </ItemActions>
         </Item>
-        <Item variant="muted" className="flex-nowrap justify-between">
+        <Item variant="muted" className="flex-nowrap justify-between py-4">
           <ItemContent className="flex-row items-center gap-2">
             <ItemMedia
               variant="icon"
@@ -329,8 +329,8 @@ export function ConnectionsView({
         }}
         className="flex min-h-0 flex-1 flex-col"
       >
-        <Card className="min-h-0 flex-1 flex-col">
-          <CardHeader className="shrink-0 items-center">
+        <Card className="min-h-0 flex-1 flex-col gap-0 [--card-spacing:--spacing(4)]">
+          <CardHeader className="shrink-0 items-center pb-2">
             <CardTitle className="flex items-center gap-2 text-base">
               <Activity className="h-4 w-4 text-muted-foreground" />
               {history ? '访问日志历史' : '连接监控'}
@@ -338,7 +338,7 @@ export function ConnectionsView({
             <CardAction className="self-center">
               <TabsList
                 aria-label="连接展示方式"
-                className="h-6 rounded-lg border border-border/60 p-0.5"
+                className="h-6! rounded-lg border border-border/60 p-0.5"
               >
                 <TabsTrigger value="table" title="数据表格" className={COMPACT_TAB_TRIGGER_CLASS}>
                   <Table2 className="size-3" />
@@ -382,7 +382,7 @@ export function ConnectionsView({
                     <TableHead className="text-center">开始时间</TableHead>
                   </TableRow>
                 </TableHeader>
-                <TableBody className={rows.length > 0 ? '[&_tr:last-child]:border-b' : undefined}>
+                <TableBody className={rows.length > 0 ? '[&_tr:last-child]:border-b!' : undefined}>
                   {rows.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={8} className="h-[320px] p-0">

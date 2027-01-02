@@ -28,6 +28,7 @@ import { Input } from '@/components/ui/input'
 import {
   InputGroup,
   InputGroupAddon,
+  InputGroupButton,
   InputGroupInput,
 } from '@/components/ui/input-group'
 import {
@@ -207,9 +208,15 @@ export function SubscriptionView({
   const [editingUrl, setEditingUrl] = useState('')
   const [activeField, setActiveField] = useState<SubscriptionField | null>(null)
   const editing = useRef({ rules: false })
+  const pendingProbeRef = useRef<
+    Partial<Record<'probeSamples' | 'probeConcurrency' | 'probeTimeoutMs', number>>
+  >({})
   const urlRef = useRef<HTMLInputElement>(null)
   const healthUrlRef = useRef<HTMLInputElement>(null)
   const rulesRef = useRef<HTMLTextAreaElement>(null)
+  const rulesActionBusy = busy === 'rules-save' || busy === 'rules-reset'
+  const ruleTestLocked = ruleTestBusy || rulesActionBusy
+  const healthUrlBusy = busy === 'health-url'
   const subscriptions = config.subscriptions ?? []
   const coreActionDisabled =
     coreBusy !== null ||
@@ -237,10 +244,38 @@ export function SubscriptionView({
     setHealthUrl(config.healthCheckUrl)
   }, [config.healthCheckUrl])
   useEffect(() => {
-    setProbeSamples(String(config.probeSamples))
-    setProbeConcurrency(String(config.probeConcurrency))
-    setProbeTimeout(String(config.probeTimeoutMs))
-  }, [config.probeSamples, config.probeConcurrency, config.probeTimeoutMs])
+    if (pendingProbeRef.current.probeSamples === undefined) {
+      setProbeSamples(String(config.probeSamples))
+    }
+  }, [config.probeSamples])
+  useEffect(() => {
+    if (pendingProbeRef.current.probeConcurrency === undefined) {
+      setProbeConcurrency(String(config.probeConcurrency))
+    }
+  }, [config.probeConcurrency])
+  useEffect(() => {
+    if (pendingProbeRef.current.probeTimeoutMs === undefined) {
+      setProbeTimeout(String(config.probeTimeoutMs))
+    }
+  }, [config.probeTimeoutMs])
+  useEffect(() => {
+    if (busy !== null) return
+    const pending = pendingProbeRef.current
+    const entries = Object.entries(pending) as Array<
+      ['probeSamples' | 'probeConcurrency' | 'probeTimeoutMs', number]
+    >
+    if (entries.length === 0) return
+    pendingProbeRef.current = {}
+    const patch: Record<string, number> = {}
+    for (const [field, value] of entries) {
+      if (value !== config[field]) patch[field] = value
+    }
+    const fields = Object.keys(patch)
+    if (fields.length === 0) return
+    void run(fields.length === 1 ? `probe-${fields[0]}` : 'probe-batch', () =>
+      api.patchConfig(patch),
+    )
+  }, [busy, config.probeSamples, config.probeConcurrency, config.probeTimeoutMs])
   useEffect(() => {
     clearRuleTestResult()
   }, [config.coreType])
@@ -352,9 +387,16 @@ export function SubscriptionView({
     if (field === 'probeSamples') setProbeSamples(normalized)
     else if (field === 'probeConcurrency') setProbeConcurrency(normalized)
     else setProbeTimeout(normalized)
-    if (clamped === current) return
-    if (busy !== null) return
-    void run('probe', () => api.patchConfig({ [field]: clamped }))
+    if (clamped === current) {
+      delete pendingProbeRef.current[field]
+      return
+    }
+    if (busy !== null) {
+      pendingProbeRef.current[field] = clamped
+      return
+    }
+    delete pendingProbeRef.current[field]
+    void run(`probe-${field}`, () => api.patchConfig({ [field]: clamped }))
   }
 
   const stepProbeNumber = (
@@ -397,7 +439,7 @@ export function SubscriptionView({
     const current = Math.max(0, options.indexOf(config.refreshMinutes))
     const next = options[(current + delta + options.length) % options.length]
     if (next === config.refreshMinutes) return
-    void run('delay-test-minutes', () => api.patchConfig({ refreshMinutes: next }))
+    void run(`delay-test-minutes-${next}`, () => api.patchConfig({ refreshMinutes: next }))
   }
 
   const cycleSubscriptionRefreshHours = (delta: 1 | -1) => {
@@ -406,14 +448,14 @@ export function SubscriptionView({
     const current = Math.max(0, options.indexOf(config.subscriptionRefreshHours))
     const next = options[(current + delta + options.length) % options.length]
     if (next === config.subscriptionRefreshHours) return
-    void run('subscription-refresh-hours', () =>
+    void run(`subscription-refresh-hours-${next}`, () =>
       api.patchConfig({ subscriptionRefreshHours: next }),
     )
   }
 
   const refreshSubscription = (target?: string) => {
     if (busy !== null) return
-    void run('sub-refresh', () => api.refreshSubscription(target))
+    void run(`sub-refresh:${target ?? 'all'}`, () => api.refreshSubscription(target))
   }
 
   const refreshAllSubscriptions = () => {
@@ -440,7 +482,7 @@ export function SubscriptionView({
       refreshSubscription(target)
       return
     }
-    void run('sub-use', () => api.useSubscription(target))
+    void run(`sub-use:${target}`, () => api.useSubscription(target))
   }
 
   const startEditSubscription = (target: string) => {
@@ -459,7 +501,9 @@ export function SubscriptionView({
     const nextUrl = editingUrl.trim()
     if (busy !== null || !target || nextUrl.length === 0) return
     void (async () => {
-      const result = await run('sub-edit', () => api.editSubscription(target, nextUrl))
+      const result = await run(`sub-edit:${target}`, () =>
+        api.editSubscription(target, nextUrl),
+      )
       if (result) {
         setEditingTarget(null)
         setEditingUrl('')
@@ -473,13 +517,15 @@ export function SubscriptionView({
       setConfirmDelete(target)
       return
     }
-    void run('sub-remove', () => api.removeSubscription(target))
+    void run(`sub-remove:${target}`, () => api.removeSubscription(target))
   }
 
   const confirmRemoveSubscription = async () => {
     const target = confirmDelete
     if (!target || busy !== null) return
-    const result = await run('sub-remove', () => api.removeSubscription(target))
+    const result = await run(`sub-remove:${target}`, () =>
+      api.removeSubscription(target),
+    )
     if (result) setConfirmDelete(null)
   }
 
@@ -633,10 +679,11 @@ export function SubscriptionView({
     <div className="space-y-4">
       <Card
         className={cn(
+          'gap-0 [--card-spacing:--spacing(4)]',
           activeField === 'subscription' && 'border-primary/50 ring-2 ring-primary/20',
         )}
       >
-        <CardHeader>
+        <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <Rss className="h-4 w-4 text-muted-foreground" /> 订阅列表
           </CardTitle>
@@ -666,12 +713,12 @@ export function SubscriptionView({
                 onChange={(event) => setUrl(event.target.value)}
                 placeholder="https://example.com/subscription"
                 className="pl-8 font-mono"
-                disabled={busy !== null}
+                disabled={busy === 'sub-add'}
               />
             </div>
             <div className="flex shrink-0 gap-2">
               <Button
-                disabled={busy !== null || url.trim().length === 0}
+                disabled={busy === 'sub-add' || url.trim().length === 0}
                 onClick={addSubscription}
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -679,7 +726,7 @@ export function SubscriptionView({
               </Button>
               <Button
                 variant="outline"
-                disabled={busy !== null || subscriptions.length === 0}
+                disabled={busy === 'sub-refresh-all' || subscriptions.length === 0}
                 onClick={refreshAllSubscriptions}
               >
                 <RefreshCw
@@ -760,7 +807,7 @@ export function SubscriptionView({
                                   }
                                 }}
                                 className="h-8 min-w-0 flex-1 font-mono"
-                                disabled={busy !== null}
+                                disabled={busy === `sub-edit:${entry.url}`}
                               />
                             ) : (
                               <span className="block min-w-0 truncate" title={entry.url}>
@@ -793,7 +840,10 @@ export function SubscriptionView({
                               <Button
                                 size="icon-sm"
                                 variant="ghost"
-                                disabled={busy !== null || editingUrl.trim().length === 0}
+                                disabled={
+                                  busy === `sub-edit:${entry.url}` ||
+                                  editingUrl.trim().length === 0
+                                }
                                 onClick={saveEditSubscription}
                                 aria-label="保存订阅地址"
                                 title="保存"
@@ -803,7 +853,7 @@ export function SubscriptionView({
                               <Button
                                 size="icon-sm"
                                 variant="ghost"
-                                disabled={busy !== null}
+                                disabled={busy === `sub-edit:${entry.url}`}
                                 onClick={cancelEditSubscription}
                                 aria-label="取消编辑"
                                 title="取消"
@@ -816,7 +866,7 @@ export function SubscriptionView({
                               <Button
                                 size="icon-sm"
                                 variant="ghost"
-                                disabled={busy !== null || isCurrent}
+                                disabled={busy === `sub-use:${entry.url}` || isCurrent}
                                 onClick={() => useSubscription(entry.url)}
                                 aria-label={isCurrent ? '当前订阅' : `切换到 ${entry.url}`}
                                 title={isCurrent ? '当前订阅' : '切换为当前订阅'}
@@ -826,7 +876,7 @@ export function SubscriptionView({
                               <Button
                                 size="icon-sm"
                                 variant="ghost"
-                                disabled={busy !== null}
+                                disabled={busy === `sub-refresh:${entry.url}`}
                                 onClick={() => refreshSubscription(entry.url)}
                                 aria-label={`刷新 ${entry.url}`}
                                 title="刷新订阅"
@@ -836,7 +886,6 @@ export function SubscriptionView({
                               <Button
                                 size="icon-sm"
                                 variant="ghost"
-                                disabled={busy !== null}
                                 onClick={() => startEditSubscription(entry.url)}
                                 aria-label={`编辑 ${entry.url}`}
                                 title="编辑订阅地址"
@@ -847,7 +896,7 @@ export function SubscriptionView({
                                 size="icon-sm"
                                 variant="ghost"
                                 className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                disabled={busy !== null}
+                                disabled={busy === `sub-remove:${entry.url}`}
                                 onClick={() => removeSubscription(entry.url)}
                                 aria-label={`删除 ${entry.url}`}
                                 title="删除订阅"
@@ -898,7 +947,7 @@ export function SubscriptionView({
                 title={mode.label}
                 description={mode.desc}
                 selected={config.proxyMode === mode.value}
-                disabled={busy !== null}
+                disabled={busy === `mode-${mode.value}`}
                 onClick={() => {
                   setActiveField(null)
                   applyMode(mode.value as 'global' | 'rule')
@@ -927,14 +976,14 @@ export function SubscriptionView({
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
-                disabled={busy !== null || ruleTestBusy}
+                disabled={rulesActionBusy || ruleTestBusy}
                 onClick={() => setConfirmReset(true)}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 {busy === 'rules-reset' ? '重置中…' : '重置'}
               </Button>
               <Button
-                disabled={busy !== null || ruleTestBusy || !rulesDirty}
+                disabled={rulesActionBusy || ruleTestBusy || !rulesDirty}
                 onClick={() => void saveRules()}
               >
                 <Save className="h-3.5 w-3.5" />
@@ -952,7 +1001,7 @@ export function SubscriptionView({
                 clearRuleTestResult()
                 editing.current.rules = true
               }}
-              disabled={busy === 'rules-save' || busy === 'rules-reset' || ruleTestBusy}
+              disabled={rulesActionBusy || ruleTestBusy}
               className="max-h-[420px] min-h-[220px] overflow-y-auto rounded-none border-0 bg-transparent font-mono leading-relaxed focus-visible:ring-0"
               spellCheck={false}
             />
@@ -989,18 +1038,18 @@ export function SubscriptionView({
                     placeholder="输入域名或 IP，例如 api.example.com"
                     autoComplete="off"
                     spellCheck={false}
-                    disabled={ruleTestBusy || busy !== null}
+                    disabled={ruleTestLocked}
+                    className="font-normal"
                   />
                   <InputGroupAddon align="inline-end">
-                    <Button
+                    <InputGroupButton
                       type="button"
-                      size="xs"
                       variant="secondary"
                       onClick={() => void testRules()}
-                      disabled={ruleTestBusy || busy !== null}
+                      disabled={ruleTestLocked}
                     >
                       {ruleTestBusy ? '测试中…' : '测试'}
-                    </Button>
+                    </InputGroupButton>
                   </InputGroupAddon>
                 </InputGroup>
               </div>
@@ -1089,11 +1138,11 @@ export function SubscriptionView({
                     key={minutes}
                     title={delayTestLabel(minutes)}
                     selected={config.refreshMinutes === minutes}
-                    disabled={busy !== null}
+                    disabled={busy === `delay-test-minutes-${minutes}`}
                     onClick={() => {
                       setActiveField(null)
                       if (config.refreshMinutes === minutes) return
-                      void run('delay-test-minutes', () =>
+                      void run(`delay-test-minutes-${minutes}`, () =>
                         api.patchConfig({ refreshMinutes: minutes }),
                       )
                     }}
@@ -1115,39 +1164,44 @@ export function SubscriptionView({
                 </span>
               )}
             </div>
-            <label className="mt-4 flex flex-col gap-1.5 text-sm font-medium text-foreground">
-              探测地址
+            <div className="mt-4 flex flex-col gap-1.5">
+              <label
+                htmlFor="health-url"
+                className="text-sm font-medium text-foreground"
+              >
+                探测地址
+              </label>
               <InputGroup className="min-w-0 border-border/70">
                 <InputGroupAddon align="inline-start">
                   <Globe className="h-4 w-4" aria-hidden="true" />
                 </InputGroupAddon>
                 <InputGroupInput
+                  id="health-url"
                   ref={healthUrlRef}
                   value={healthUrl}
                   aria-label="探测地址"
                   onFocus={() => setActiveField(null)}
                   onChange={(event) => setHealthUrl(event.target.value)}
                   placeholder="http://www.gstatic.com/generate_204"
-                  className="font-mono"
-                  disabled={busy !== null}
+                  className="font-mono font-normal"
+                  disabled={healthUrlBusy}
                 />
                 <InputGroupAddon align="inline-end">
-                  <Button
+                  <InputGroupButton
                     type="button"
-                    size="xs"
                     variant="secondary"
                     onClick={saveHealthUrl}
                     disabled={
-                      busy !== null ||
+                      healthUrlBusy ||
                       healthUrl.trim().length === 0 ||
                       healthUrl.trim() === config.healthCheckUrl
                     }
                   >
                     {busy === 'health-url' ? '保存中…' : '保存'}
-                  </Button>
+                  </InputGroupButton>
                 </InputGroupAddon>
               </InputGroup>
-            </label>
+            </div>
             <div className="mt-2 grid gap-3 sm:grid-cols-3">
               <div className="flex flex-col gap-1.5">
                 <label
@@ -1158,7 +1212,7 @@ export function SubscriptionView({
                 </label>
                 <InputGroup className="min-w-0 border-border/70">
                   <InputGroupAddon align="inline-start">
-                    <Button
+                    <InputGroupButton
                       type="button"
                       variant="ghost"
                       onMouseDown={(event) => event.preventDefault()}
@@ -1176,12 +1230,12 @@ export function SubscriptionView({
                         )
                       }
                       disabled={
-                        busy !== null ||
+                        busy === 'probe-probeSamples' ||
                         probeNumberAtLimit(probeSamples, config.probeSamples, 1, 10, -1)
                       }
                     >
                       <Minus className="h-3 w-3" />
-                    </Button>
+                    </InputGroupButton>
                   </InputGroupAddon>
                   <InputGroupInput
                     id="probe-samples"
@@ -1190,7 +1244,10 @@ export function SubscriptionView({
                     aria-label="采样次数"
                     placeholder="连续探测次数（1–10，默认 5）"
                     onFocus={() => setActiveField(null)}
-                    onChange={(event) => setProbeSamples(event.target.value)}
+                    onChange={(event) => {
+                      delete pendingProbeRef.current.probeSamples
+                      setProbeSamples(event.target.value)
+                    }}
                     onBlur={() =>
                       commitProbeNumber(probeSamples, config.probeSamples, 1, 10, 'probeSamples')
                     }
@@ -1205,11 +1262,11 @@ export function SubscriptionView({
                         )
                       }
                     }}
-                    className="font-mono"
-                    disabled={busy !== null}
+                    className="font-mono font-normal"
+                    disabled={busy === 'probe-probeSamples'}
                   />
                   <InputGroupAddon align="inline-end">
-                    <Button
+                    <InputGroupButton
                       type="button"
                       variant="ghost"
                       onMouseDown={(event) => event.preventDefault()}
@@ -1227,12 +1284,12 @@ export function SubscriptionView({
                         )
                       }
                       disabled={
-                        busy !== null ||
+                        busy === 'probe-probeSamples' ||
                         probeNumberAtLimit(probeSamples, config.probeSamples, 1, 10, 1)
                       }
                     >
                       <Plus className="h-3 w-3" />
-                    </Button>
+                    </InputGroupButton>
                   </InputGroupAddon>
                 </InputGroup>
               </div>
@@ -1245,7 +1302,7 @@ export function SubscriptionView({
                 </label>
                 <InputGroup className="min-w-0 border-border/70">
                   <InputGroupAddon align="inline-start">
-                    <Button
+                    <InputGroupButton
                       type="button"
                       variant="ghost"
                       onMouseDown={(event) => event.preventDefault()}
@@ -1263,12 +1320,12 @@ export function SubscriptionView({
                         )
                       }
                       disabled={
-                        busy !== null ||
+                        busy === 'probe-probeConcurrency' ||
                         probeNumberAtLimit(probeConcurrency, config.probeConcurrency, 1, 32, -1)
                       }
                     >
                       <Minus className="h-3 w-3" />
-                    </Button>
+                    </InputGroupButton>
                   </InputGroupAddon>
                   <InputGroupInput
                     id="probe-concurrency"
@@ -1277,7 +1334,10 @@ export function SubscriptionView({
                     aria-label="并发数"
                     placeholder="并发探测节点数（1–32，默认 8）"
                     onFocus={() => setActiveField(null)}
-                    onChange={(event) => setProbeConcurrency(event.target.value)}
+                    onChange={(event) => {
+                      delete pendingProbeRef.current.probeConcurrency
+                      setProbeConcurrency(event.target.value)
+                    }}
                     onBlur={() =>
                       commitProbeNumber(
                         probeConcurrency,
@@ -1298,11 +1358,11 @@ export function SubscriptionView({
                         )
                       }
                     }}
-                    className="font-mono"
-                    disabled={busy !== null}
+                    className="font-mono font-normal"
+                    disabled={busy === 'probe-probeConcurrency'}
                   />
                   <InputGroupAddon align="inline-end">
-                    <Button
+                    <InputGroupButton
                       type="button"
                       variant="ghost"
                       onMouseDown={(event) => event.preventDefault()}
@@ -1320,12 +1380,12 @@ export function SubscriptionView({
                         )
                       }
                       disabled={
-                        busy !== null ||
+                        busy === 'probe-probeConcurrency' ||
                         probeNumberAtLimit(probeConcurrency, config.probeConcurrency, 1, 32, 1)
                       }
                     >
                       <Plus className="h-3 w-3" />
-                    </Button>
+                    </InputGroupButton>
                   </InputGroupAddon>
                 </InputGroup>
               </div>
@@ -1338,7 +1398,7 @@ export function SubscriptionView({
                 </label>
                 <InputGroup className="min-w-0 border-border/70">
                   <InputGroupAddon align="inline-start">
-                    <Button
+                    <InputGroupButton
                       type="button"
                       variant="ghost"
                       onMouseDown={(event) => event.preventDefault()}
@@ -1356,12 +1416,12 @@ export function SubscriptionView({
                         )
                       }
                       disabled={
-                        busy !== null ||
+                        busy === 'probe-probeTimeoutMs' ||
                         probeNumberAtLimit(probeTimeout, config.probeTimeoutMs, 1000, 15000, -1)
                       }
                     >
                       <Minus className="h-3 w-3" />
-                    </Button>
+                    </InputGroupButton>
                   </InputGroupAddon>
                   <InputGroupInput
                     id="probe-timeout"
@@ -1370,7 +1430,10 @@ export function SubscriptionView({
                     aria-label="单次超时"
                     placeholder="单次探测超时（1000–15000，默认 5000）"
                     onFocus={() => setActiveField(null)}
-                    onChange={(event) => setProbeTimeout(event.target.value)}
+                    onChange={(event) => {
+                      delete pendingProbeRef.current.probeTimeoutMs
+                      setProbeTimeout(event.target.value)
+                    }}
                     onBlur={() =>
                       commitProbeNumber(
                         probeTimeout,
@@ -1391,11 +1454,11 @@ export function SubscriptionView({
                         )
                       }
                     }}
-                    className="font-mono"
-                    disabled={busy !== null}
+                    className="font-mono font-normal"
+                    disabled={busy === 'probe-probeTimeoutMs'}
                   />
                   <InputGroupAddon align="inline-end">
-                    <Button
+                    <InputGroupButton
                       type="button"
                       variant="ghost"
                       onMouseDown={(event) => event.preventDefault()}
@@ -1413,12 +1476,12 @@ export function SubscriptionView({
                         )
                       }
                       disabled={
-                        busy !== null ||
+                        busy === 'probe-probeTimeoutMs' ||
                         probeNumberAtLimit(probeTimeout, config.probeTimeoutMs, 1000, 15000, 1)
                       }
                     >
                       <Plus className="h-3 w-3" />
-                    </Button>
+                    </InputGroupButton>
                   </InputGroupAddon>
                 </InputGroup>
               </div>
@@ -1449,11 +1512,11 @@ export function SubscriptionView({
                 key={hours}
                 title={subscriptionRefreshHoursLabel(hours)}
                 selected={config.subscriptionRefreshHours === hours}
-                disabled={busy !== null}
+                disabled={busy === `subscription-refresh-hours-${hours}`}
                 onClick={() => {
                   setActiveField(null)
                   if (config.subscriptionRefreshHours === hours) return
-                  void run('subscription-refresh-hours', () =>
+                  void run(`subscription-refresh-hours-${hours}`, () =>
                     api.patchConfig({ subscriptionRefreshHours: hours }),
                   )
                 }}
@@ -1499,7 +1562,7 @@ export function SubscriptionView({
         description="删除后将自动切换到列表中剩余第一条订阅并拉取；若没有其它订阅，将清空当前节点与订阅配置。"
         confirmLabel="删除订阅"
         destructive
-        busy={busy === 'sub-remove'}
+        busy={confirmDelete !== null && busy === `sub-remove:${confirmDelete}`}
         onConfirm={() => void confirmRemoveSubscription()}
       />
     </div>

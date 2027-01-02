@@ -412,7 +412,8 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [exitNotice, exitTimedOut])
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true
     const refreshId = ++refreshSequence.current
     const requestId = ++snapshotRequest.current
     const generation = stateGeneration.current
@@ -420,7 +421,7 @@ export default function App() {
     const controller = new AbortController()
     snapshotRequestController.current = controller
     snapshotEvents.current = []
-    setRefreshing(true)
+    if (!silent) setRefreshing(true)
     try {
       const snapshot = await api.snapshot(controller.signal)
       if (
@@ -541,7 +542,7 @@ export default function App() {
     if (refreshTimer.current) window.clearTimeout(refreshTimer.current)
     refreshTimer.current = null
     if (!connected) return
-    refreshTimer.current = window.setTimeout(() => void refresh(), 300)
+    refreshTimer.current = window.setTimeout(() => void refresh({ silent: true }), 300)
   }, [connected, refresh])
 
   const startCore = useCallback(async () => {
@@ -569,7 +570,7 @@ export default function App() {
       }
     } finally {
       setCoreBusy(null)
-      if (!unauthorized) void refresh()
+      if (!unauthorized) void refresh({ silent: true })
     }
   }, [invalidateSnapshotRequest, refresh])
 
@@ -601,7 +602,7 @@ export default function App() {
       }
     } finally {
       setCoreBusy(null)
-      if (!unauthorized) void refresh()
+      if (!unauthorized) void refresh({ silent: true })
     }
   }, [invalidateSnapshotRequest, refresh])
 
@@ -817,13 +818,13 @@ export default function App() {
   if (!data) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background p-6">
-        <Card className="w-full max-w-lg">
+        <Card className="w-full max-w-lg gap-0 [--card-spacing:--spacing(4)]">
           <CardHeader className="p-6 pb-4">
             <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-primary text-primary-foreground">
               <ShieldCheck className="h-5 w-5" />
             </div>
             <CardTitle>VPN-CC Web 控制台</CardTitle>
-            <CardDescription>无法加载控制台状态</CardDescription>
+            <CardDescription className="text-xs">无法加载控制台状态</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4 p-6 pt-0">
             <Alert variant="destructive">
