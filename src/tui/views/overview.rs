@@ -238,9 +238,14 @@ fn logs(frame: &mut Frame, area: Rect, app: &App) {
         .style(Style::default().bg(theme.surface));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height == 0 {
+    if inner.height == 0 || inner.width <= 2 {
         return;
     }
+    let inner = Rect {
+        x: inner.x + 1,
+        width: inner.width - 2,
+        ..inner
+    };
     let capacity = inner.height as usize;
     let reserved = 19 + 1 + 7 + 1 + 8 + 1;
     let message_limit = (inner.width as usize).saturating_sub(reserved);
