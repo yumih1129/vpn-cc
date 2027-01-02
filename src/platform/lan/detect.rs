@@ -72,7 +72,7 @@ fn default_physical_interface_until(_deadline: Instant) -> Option<String> {
 }
 
 #[cfg(any(windows, test))]
-fn parse_windows_interface_lines(text: &str) -> Option<String> {
+pub(super) fn parse_windows_interface_lines(text: &str) -> Option<String> {
     for line in text.lines() {
         let name = line.trim();
         if name.is_empty() || windows_interface_excluded(name) {
@@ -111,7 +111,7 @@ fn windows_interface_excluded(name: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_route_get_interface(text: &str) -> Option<String> {
+pub(super) fn parse_route_get_interface(text: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("interface:") {
@@ -125,7 +125,7 @@ fn parse_route_get_interface(text: &str) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_scutil_interfaces(text: &str) -> Option<String> {
+pub(super) fn parse_scutil_interfaces(text: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Network interfaces:") {
@@ -139,7 +139,7 @@ fn parse_scutil_interfaces(text: &str) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_netstat_default_interface(text: &str) -> Option<String> {
+pub(super) fn parse_netstat_default_interface(text: &str) -> Option<String> {
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 4 || parts[0] != "default" {
@@ -157,7 +157,7 @@ fn parse_netstat_default_interface(text: &str) -> Option<String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_net_route_interface(text: &str) -> Option<String> {
+pub(super) fn parse_proc_net_route_interface(text: &str) -> Option<String> {
     let mut best: Option<(u32, String)> = None;
     for line in text.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -180,7 +180,7 @@ fn parse_proc_net_route_interface(text: &str) -> Option<String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_ip_route_default_interface(text: &str) -> Option<String> {
+pub(super) fn parse_ip_route_default_interface(text: &str) -> Option<String> {
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.first() != Some(&"default") {

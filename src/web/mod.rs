@@ -43,6 +43,8 @@ use process::{WebInfo, WebLock};
 const UPLOAD_BODY_LIMIT: usize = 320 * 1024 * 1024;
 const WEB_EXIT_GRACE: Duration = Duration::from_secs(6);
 const WEB_EXIT_AUTO_CONFIRM: Duration = Duration::from_secs(10);
+const WEB_EXIT_MUTATION_WAIT: Duration = Duration::from_secs(30);
+const WEB_EXIT_FINAL_MUTATION_WAIT: Duration = Duration::from_secs(10);
 const WEB_PORT_RELEASE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -54,6 +56,51 @@ struct WebExitState {
     last_error: Option<AppError>,
 }
 
+#[derive(Default)]
+struct MutationGate {
+    in_flight: usize,
+    closing: bool,
+}
+
+impl MutationGate {
+    fn close(&mut self) {
+        self.closing = true;
+    }
+
+    fn reopen(&mut self) {
+        self.closing = false;
+    }
+
+    fn try_enter(&mut self) -> bool {
+        if self.closing {
+            return false;
+        }
+        self.in_flight += 1;
+        true
+    }
+
+    fn leave(&mut self) -> bool {
+        if self.in_flight > 0 {
+            self.in_flight -= 1;
+        }
+        self.in_flight == 0
+    }
+
+    fn is_empty(&self) -> bool {
+        self.in_flight == 0
+    }
+}
+
+struct MutationGuard {
+    coordinator: Arc<WebExitCoordinator>,
+}
+
+impl Drop for MutationGuard {
+    fn drop(&mut self) {
+        self.coordinator.end_mutation();
+    }
+}
+
 struct WebExitCoordinator {
     service: Arc<ControlService>,
     port: u16,
@@ -61,6 +108,8 @@ struct WebExitCoordinator {
     exiting: Arc<AtomicBool>,
     state: tokio::sync::Mutex<WebExitState>,
     progress_tx: tokio::sync::watch::Sender<u64>,
+    mutation_gate: Mutex<MutationGate>,
+    mutation_notify: tokio::sync::Notify,
 }
 
 impl WebExitCoordinator {
@@ -77,6 +126,8 @@ impl WebExitCoordinator {
             exiting: Arc::new(AtomicBool::new(false)),
             state: tokio::sync::Mutex::new(WebExitState::default()),
             progress_tx,
+            mutation_gate: Mutex::new(MutationGate::default()),
+            mutation_notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -84,17 +135,101 @@ impl WebExitCoordinator {
         self.exiting.load(Ordering::SeqCst)
     }
 
-    async fn prepare(self: &Arc<Self>) -> AppResult<Value> {
+    fn close_mutations(&self) {
+        let mut gate = self
+            .mutation_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.exiting.store(true, Ordering::SeqCst);
+        gate.close();
+    }
+
+    fn reopen_mutations(&self) {
+        let mut gate = self
+            .mutation_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.reopen();
+        self.exiting.store(false, Ordering::SeqCst);
+    }
+
+    fn enter_mutation(self: &Arc<Self>) -> Option<MutationGuard> {
+        let mut gate = self
+            .mutation_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.exiting.load(Ordering::SeqCst) || !gate.try_enter() {
+            return None;
+        }
+        drop(gate);
+        Some(MutationGuard {
+            coordinator: self.clone(),
+        })
+    }
+
+    fn end_mutation(&self) {
+        let empty = {
+            let mut gate = self
+                .mutation_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate.leave()
+        };
+        if empty {
+            self.mutation_notify.notify_waiters();
+        }
+    }
+
+    async fn wait_in_flight_mutations(&self, timeout: Duration) -> AppResult<()> {
+        let result = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.mutation_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let empty = {
+                    let gate = self
+                        .mutation_gate
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    gate.is_empty()
+                };
+                if empty {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        result.map_err(|_| {
+            AppError::conflict("等待进行中的写操作结束超时，无法退出 Web 服务；请稍后重试")
+        })
+    }
+
+    async fn prepare(self: &Arc<Self>) -> AppResult<Value> {
+        self.close_mutations();
         let mut observed_attempt: Option<u64> = None;
+        let mut reverify_attempts = 0u8;
         loop {
             let mut progress = self.progress_tx.subscribe();
             let mut state = self.state.lock().await;
             if state.prepared {
-                return Ok(state
+                let result = state
                     .result
                     .clone()
-                    .unwrap_or_else(|| json!({ "ok": true })));
+                    .unwrap_or_else(|| json!({ "ok": true }));
+                drop(state);
+                match self.service.verify_web_exit_cleanup().await {
+                    Ok(()) => return Ok(result),
+                    Err(error) if reverify_attempts >= 1 => return Err(error),
+                    Err(_) => {
+                        reverify_attempts += 1;
+                        let mut state = self.state.lock().await;
+                        state.prepared = false;
+                        state.result = None;
+                        drop(state);
+                        continue;
+                    }
+                }
             }
             if let Some(attempt) = observed_attempt {
                 if state.attempt == attempt && !state.running {
@@ -119,7 +254,13 @@ impl WebExitCoordinator {
             drop(state);
             let coordinator = self.clone();
             tokio::spawn(async move {
-                let result = coordinator.service.prepare_web_exit().await;
+                let result = match coordinator
+                    .wait_in_flight_mutations(WEB_EXIT_MUTATION_WAIT)
+                    .await
+                {
+                    Ok(()) => coordinator.service.prepare_web_exit().await,
+                    Err(error) => Err(error),
+                };
                 let mut state = coordinator.state.lock().await;
                 state.running = false;
                 match result {
@@ -133,7 +274,9 @@ impl WebExitCoordinator {
                         });
                     }
                     Err(error) => {
-                        coordinator.exiting.store(false, Ordering::SeqCst);
+                        if !coordinator.service.is_shutting_down() {
+                            coordinator.reopen_mutations();
+                        }
                         state.last_error = Some(error);
                     }
                 }
@@ -156,6 +299,17 @@ impl WebExitCoordinator {
         Ok(state.result.clone().unwrap_or_else(|| {
             json!({ "ok": true, "message": "Web 服务正在退出" })
         }))
+    }
+
+    async fn finalize(self: &Arc<Self>) -> AppResult<Value> {
+        self.close_mutations();
+        self.wait_in_flight_mutations(WEB_EXIT_FINAL_MUTATION_WAIT)
+            .await?;
+        let result = self.service.finalize_web_exit().await?;
+        let mut state = self.state.lock().await;
+        state.prepared = true;
+        state.result = Some(result.clone());
+        Ok(result)
     }
 }
 
@@ -378,9 +532,13 @@ async fn api_core_stop(State(state): State<WebState>) -> Result<Json<Value>, Api
 
 async fn api_web_exit(State(state): State<WebState>) -> Result<Response, ApiError> {
     let core = state.exit.prepare().await.map_err(ApiError)?;
+    let message = core
+        .get("message")
+        .and_then(|item| item.as_str())
+        .unwrap_or("隧道网络配置已还原，核心已停止，请确认退出");
     let mut response = Json(json!({
         "ok": true,
-        "message": "隧道网络配置已还原，核心已停止，请确认退出",
+        "message": message,
         "core": core,
     }))
     .into_response();
@@ -1296,19 +1454,52 @@ pub async fn run_web_server(
             }
         }
     };
-    if let Err(error) = coordinator.prepare().await {
-        eprintln!(
-            "[vpn-cc] Web 服务退出清理失败：{}",
-            error.message
-        );
+    let mut final_cleanup_error = None;
+    for attempt in 0..3 {
+        match coordinator.finalize().await {
+            Ok(_) => {
+                final_cleanup_error = None;
+                break;
+            }
+            Err(error) => {
+                final_cleanup_error = Some(error);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+    }
+    if final_cleanup_error.is_some() {
+        match coordinator.service.force_stop_for_exit().await {
+            Ok(()) => {
+                final_cleanup_error = None;
+            }
+            Err(error) => {
+                eprintln!("[vpn-cc] Web 服务最终兜底退出停止失败：{}", error.message);
+                final_cleanup_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = &final_cleanup_error {
+        eprintln!("[vpn-cc] Web 服务退出清理失败：{}", error.message);
     }
     let port_released =
         process::wait_web_port_released(port, WEB_PORT_RELEASE_WAIT).await;
     if !port_released {
         eprintln!("[vpn-cc] Web 端口 {port} 尚未释放");
     }
-    process::clear_info(owner);
-    drop(_lock);
+    if final_cleanup_error.is_none() {
+        process::clear_info(owner);
+        drop(_lock);
+    } else {
+        std::mem::forget(_lock);
+    }
+    if let Some(error) = final_cleanup_error {
+        return Err(AppError::internal(format!(
+            "Web 服务已停止，但退出清理失败：{}",
+            error.message
+        )));
+    }
     if !port_released {
         return Err(AppError::internal(format!(
             "Web 服务已退出，但端口 {port} 仍被占用，请检查占用进程"

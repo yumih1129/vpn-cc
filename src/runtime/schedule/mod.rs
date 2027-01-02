@@ -404,6 +404,9 @@ async fn apply_current_subscription_result(
     url: &str,
     result: crate::subscription::SubResult,
 ) -> AppResult<()> {
+    if core.is_exiting() {
+        return Err(AppError::conflict("vpn-cc 正在退出，已取消订阅刷新"));
+    }
     let (applied, previous_config) = {
         let mut guard = lock_store(store);
         if guard.needs_reload() {
@@ -425,7 +428,7 @@ async fn apply_current_subscription_result(
         core.restart().await?;
     }
     let runtime_dir = crate::paths::runtime_dir();
-    if crate::core::geo::needs_prepare_for(&runtime_dir, core.core_kind()) {
+    if !core.is_exiting() && crate::core::geo::needs_prepare_for(&runtime_dir, core.core_kind()) {
         let geo_core = core.clone();
         tokio::spawn(async move {
             match crate::core::geo::ensure_downloaded(&runtime_dir, geo_core.clone()).await {
@@ -493,6 +496,9 @@ pub async fn refresh_all_subscriptions(
     core: &Arc<MihomoCore>,
     store: &Arc<Mutex<Store>>,
 ) -> AppResult<(usize, usize)> {
+    if core.is_exiting() {
+        return Err(AppError::conflict("vpn-cc 正在退出，已取消订阅刷新"));
+    }
     let (urls, current_url) = {
         let mut guard = lock_store(store);
         if guard.needs_reload() {

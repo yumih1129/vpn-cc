@@ -43,6 +43,24 @@ struct JobState {
     pid: Arc<AtomicU32>,
     process_start: Option<String>,
     done: Arc<Notify>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    task_aborted: bool,
+}
+
+struct DownloadCleanupJob {
+    id: String,
+    waitable: bool,
+    pid: u32,
+    process_start: Option<String>,
+    done: Arc<Notify>,
+}
+
+struct StopCoreCheck {
+    message: String,
+    core_stopped: bool,
+    proxy_restored: bool,
+    ok: bool,
+    warning: Option<String>,
 }
 
 const RELOAD_RETRY_ATTEMPTS: usize = 3;
@@ -137,7 +155,7 @@ pub(crate) fn configure_download_command(command: &mut tokio::process::Command) 
 
 #[cfg(windows)]
 #[allow(dead_code)]
-pub(crate) struct DownloadJobHandle(std::os::windows::io::OwnedHandle);
+pub(crate) struct ProcessJobHandle(std::os::windows::io::OwnedHandle);
 
 #[cfg(windows)]
 unsafe extern "system" {
@@ -145,7 +163,7 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-pub(crate) fn assign_download_job(child: &tokio::process::Child) -> Option<DownloadJobHandle> {
+pub(crate) fn assign_process_job(child: &tokio::process::Child) -> Option<ProcessJobHandle> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
@@ -248,7 +266,7 @@ pub(crate) fn assign_download_job(child: &tokio::process::Child) -> Option<Downl
             CloseHandle(job);
             return None;
         }
-        Some(DownloadJobHandle(OwnedHandle::from_raw_handle(job)))
+        Some(ProcessJobHandle(OwnedHandle::from_raw_handle(job)))
     }
 }
 
@@ -366,6 +384,9 @@ pub struct ControlService {
     job_seq: AtomicU64,
     geo_prepare_started: AtomicBool,
     shutting_down: AtomicBool,
+    background_stop_pending: AtomicBool,
+    collector_running: AtomicBool,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     env_files: Vec<std::path::PathBuf>,
     env_state: Mutex<EnvState>,
     env_core_dir_explicit: bool,
@@ -422,6 +443,9 @@ impl ControlService {
             job_seq: AtomicU64::new(0),
             geo_prepare_started: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            background_stop_pending: AtomicBool::new(false),
+            collector_running: AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
             env_files,
             env_state: Mutex::new(EnvState {
                 stamp: env_stamp,
@@ -474,6 +498,94 @@ impl ControlService {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    fn ensure_service_active(&self) -> AppResult<()> {
+        if self.is_shutting_down() || self.core.is_exiting() {
+            return Err(AppError::conflict("Web 服务正在退出，已拒绝新的操作"));
+        }
+        Ok(())
+    }
+
+    fn spawn_tracked<F>(self: &Arc<Self>, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let handle = tokio::spawn(future);
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            drop(tasks);
+            handle.abort();
+        } else {
+            tasks.push(handle);
+        }
+    }
+
+    async fn stop_background_tasks(&self) -> AppResult<()> {
+        let mut handles = {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks.drain(..).collect::<Vec<_>>()
+        };
+        for task in &handles {
+            task.abort();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut unfinished = Vec::new();
+        while let Some(mut task) = handles.pop() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                unfinished.push(task);
+                unfinished.extend(handles.drain(..));
+                break;
+            }
+            match tokio::time::timeout(remaining, &mut task).await {
+                Ok(_) => {}
+                Err(_) => {
+                    unfinished.push(task);
+                    unfinished.extend(handles.drain(..));
+                    break;
+                }
+            }
+        }
+        if !unfinished.is_empty() {
+            let mut tasks = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks.extend(unfinished);
+            self.background_stop_pending.store(true, Ordering::SeqCst);
+            return Err(AppError::internal(
+                "后台任务未能在规定时间内停止，无法退出 Web 服务",
+            ));
+        }
+        self.background_stop_pending.store(false, Ordering::SeqCst);
+        self.geo_prepare_started.store(false, Ordering::SeqCst);
+        self.collector_running.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn has_running_download_jobs(&self) -> bool {
+        let jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        jobs.iter().any(|state| {
+            state.job.status == "running"
+                || download_process_alive(
+                    state.pid.load(Ordering::SeqCst),
+                    state.process_start.as_deref(),
+                )
+        })
     }
 
     fn send(&self, event: ServiceEvent) {
@@ -583,6 +695,7 @@ impl ControlService {
     }
 
     fn try_action_guard(&self) -> AppResult<OwnedMutexGuard<()>> {
+        self.ensure_service_active()?;
         if self.core.is_transitioning() {
             return Err(AppError::conflict("核心正在启动或停止，请稍后重试"));
         }
@@ -680,6 +793,7 @@ impl ControlService {
     }
 
     pub fn clear_logs(&self) -> AppResult<Value> {
+        self.ensure_service_active()?;
         let _logs_guard = self
             .logs_state_lock
             .lock()
@@ -753,6 +867,8 @@ impl ControlService {
                 pid,
                 process_start: None,
                 done,
+                task: None,
+                task_aborted: false,
             });
         }
         self.send(ServiceEvent::Job(job));
@@ -1107,7 +1223,7 @@ impl ControlService {
 
     pub fn probe_nodes_after_load(self: &Arc<Self>) {
         let service = self.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             if service.is_shutting_down() {
                 return;
             }
@@ -1131,13 +1247,15 @@ impl ControlService {
     }
 
     pub fn start_collector(self: &Arc<Self>) {
+        if self.collector_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let service = self.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             let mut receiver = service.core.subscribe();
             loop {
                 if service.is_shutting_down() {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
+                    break;
                 }
                 tokio::select! {
                     event = receiver.recv() => match event {
@@ -1167,7 +1285,7 @@ impl ControlService {
         });
 
         let service = self.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut nodes_tick = 0u32;
@@ -1177,7 +1295,7 @@ impl ControlService {
             loop {
                 ticker.tick().await;
                 if service.is_shutting_down() {
-                    continue;
+                    break;
                 }
                 let running = service.core.is_running();
                 let transitioning = service.core.is_transitioning();
@@ -1207,13 +1325,13 @@ impl ControlService {
                     {
                         if let Ok(guard) = service.node_test_lock.clone().try_lock_owned() {
                             node_auto_test_at = Some(Instant::now() + NODE_PAGE_AUTO_TEST_INTERVAL);
-                            let service = service.clone();
-                            tokio::spawn(async move {
+                            let runner = service.clone();
+                            service.spawn_tracked(async move {
                                 let _guard = guard;
-                                let _ = service.core.test_node_triggered(&node, "page").await;
-                                let nodes = service.core.list_nodes().await;
-                                service.send(ServiceEvent::NodeTested(node));
-                                service.send(ServiceEvent::Nodes(nodes));
+                                let _ = runner.core.test_node_triggered(&node, "page").await;
+                                let nodes = runner.core.list_nodes().await;
+                                runner.send(ServiceEvent::NodeTested(node));
+                                runner.send(ServiceEvent::Nodes(nodes));
                             });
                         }
                     }
@@ -1333,18 +1451,25 @@ impl ControlService {
         });
 
         let service = self.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             loop {
-                if !service.is_shutting_down() {
-                    service.refresh_lan().await;
+                if service.is_shutting_down() {
+                    break;
                 }
+                service.refresh_lan().await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
 
         let service = self.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
+            if service.is_shutting_down() {
+                return;
+            }
             let info = crate::platform_info::detect().await;
+            if service.is_shutting_down() {
+                return;
+            }
             {
                 let mut guard = service
                     .platform
@@ -1356,12 +1481,15 @@ impl ControlService {
         });
 
         let service = self.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
+            if service.is_shutting_down() {
+                return;
+            }
             service.refresh_core_versions().await;
         });
 
         let service = self.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut delay_scheduler = scheduler::DelayTestScheduler::new();
@@ -1369,7 +1497,7 @@ impl ControlService {
             loop {
                 ticker.tick().await;
                 if service.is_shutting_down() {
-                    continue;
+                    break;
                 }
                 if service.core.is_running() {
                     schedule_cleared = false;
@@ -1390,7 +1518,7 @@ impl ControlService {
                         let core = service.core.clone();
                         let runner = service.clone();
                         let interval_secs = i64::from(minutes) * 60;
-                        tokio::spawn(async move {
+                        service.spawn_tracked(async move {
                             let _guard = guard;
                             let _ = core
                                 .test_due_all_triggered(interval_secs, "schedule")
@@ -1404,14 +1532,14 @@ impl ControlService {
         });
 
         let service = self.clone();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut subscription_scheduler = scheduler::SubscriptionRefreshScheduler::new();
             loop {
                 ticker.tick().await;
                 if service.is_shutting_down() {
-                    continue;
+                    break;
                 }
                 let active = service.core.is_running() && service.core.owns_core_process();
                 if !subscription_scheduler.due(&service.store, active) {
@@ -1469,7 +1597,9 @@ impl ControlService {
         &self,
         request: &crate::daemon::CoreSwitchRequest,
     ) -> AppResult<()> {
+        self.ensure_service_active()?;
         let _guard = self.action_lock.clone().lock_owned().await;
+        self.ensure_service_active()?;
         let result = handle_switch_request(&self.core, &self.store, request).await;
         self.invalidate_core_identity();
         self.emit_state();
@@ -1487,7 +1617,10 @@ impl ControlService {
         }
         let service = self.clone();
         let runtime = paths::runtime_dir();
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
+            if service.is_shutting_down() {
+                return;
+            }
             let job_id = service.begin_background_geo_job();
             if let Some(id) = job_id.as_deref() {
                 geo::clear_prepare_progress();
@@ -1657,16 +1790,91 @@ impl ControlService {
 
     pub async fn prepare_web_exit(self: &Arc<Self>) -> AppResult<Value> {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.core.begin_exit();
         let result = self.prepare_web_exit_inner().await;
-        if result.is_err() {
+        if result.is_err() && !self.background_stop_pending.load(Ordering::SeqCst) {
             self.shutting_down.store(false, Ordering::SeqCst);
+            let core = self.core.clone();
+            core.cancel_exit();
+            self.start_collector();
         }
         result
     }
 
+    pub async fn finalize_web_exit(self: &Arc<Self>) -> AppResult<Value> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.core.begin_exit();
+        self.stop_background_tasks().await?;
+        if self.verify_web_exit_cleanup().await.is_ok() {
+            return Ok(json!({
+                "ok": true,
+                "message": "隧道网络配置已还原，核心已停止",
+            }));
+        }
+        let result = self.prepare_web_exit_inner().await?;
+        self.verify_web_exit_cleanup().await?;
+        Ok(result)
+    }
+
+    pub async fn force_stop_for_exit(self: &Arc<Self>) -> AppResult<()> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.core.begin_exit();
+        let mut errors = Vec::new();
+        if let Err(error) = self.stop_background_tasks().await {
+            errors.push(error.message);
+        }
+        if let Err(error) = self.cancel_and_wait_download_jobs().await {
+            errors.push(error.message);
+        }
+        match self.stop_core().await {
+            Ok(core) => {
+                let check = parse_stop_core_result(&core, self.core.has_live_core_process());
+                if !check.core_stopped || !check.proxy_restored || !check.ok {
+                    errors.push(check.message);
+                }
+            }
+            Err(error) => errors.push(error.message),
+        }
+        if let Err(error) = self.core.ensure_exit_processes_stopped().await {
+            errors.push(error.message);
+        }
+        if let Err(error) = self.core.restore_network_for_exit().await {
+            errors.push(error.message);
+        }
+        if self.has_running_download_jobs() {
+            errors.push(DOWNLOAD_JOBS_PENDING_MESSAGE.to_string());
+        }
+        if let Err(error) = self.verify_web_exit_cleanup().await {
+            errors.push(error.message);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::internal(errors.join("；")))
+        }
+    }
+
+    pub async fn verify_web_exit_cleanup(&self) -> AppResult<()> {
+        if self.core.status().state != crate::core::CoreState::Stopped
+            || self.core.has_live_core_process()
+        {
+            return Err(AppError::internal(
+                "核心进程尚未完全停止，无法退出 Web 服务",
+            ));
+        }
+        if self.has_running_download_jobs() {
+            return Err(AppError::internal(DOWNLOAD_JOBS_PENDING_MESSAGE));
+        }
+        self.core.ensure_exit_processes_stopped().await?;
+        self.core.restore_network_for_exit().await?;
+        if self.core.status().system_proxy.enabled {
+            return Err(AppError::internal(SYSTEM_PROXY_NOT_RESTORED_MESSAGE));
+        }
+        Ok(())
+    }
+
     async fn prepare_web_exit_inner(self: &Arc<Self>) -> AppResult<Value> {
         const EXIT_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
-        const EXIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(20);
         let _guard = tokio::time::timeout(
             EXIT_LOCK_TIMEOUT,
             self.action_lock.clone().lock_owned(),
@@ -1695,68 +1903,40 @@ impl ControlService {
             })?;
             row_guards.push(guard);
         }
-        tokio::time::timeout(
-            EXIT_CANCEL_TIMEOUT,
-            self.cancel_and_wait_download_jobs(),
-        )
-        .await
-        .map_err(|_| {
-            AppError::conflict("取消下载任务超时，无法退出 Web 服务；请稍后重试")
-        })?;
+        self.cancel_and_wait_download_jobs().await?;
+        self.stop_background_tasks().await?;
+        self.core.ensure_exit_processes_stopped().await?;
         self.reload_store_if_changed();
-        let mut warnings = Vec::new();
-        let mut core_value = Value::Null;
-        match self.stop_core().await {
+        let core_value = match self.stop_core().await {
             Ok(core) => {
-                if core.get("ok").and_then(|item| item.as_bool()) != Some(true) {
-                    let message = core
-                        .get("message")
-                        .and_then(|item| item.as_str())
-                        .unwrap_or("核心停止未完成")
-                        .to_string();
-                    let core_stopped = core
-                        .get("coreStopped")
-                        .and_then(|item| item.as_bool())
-                        .unwrap_or_else(|| !self.core.has_live_core_process());
-                    if !core_stopped {
-                        return Err(AppError::internal(message));
-                    }
-                    warnings.push(message);
+                let check = parse_stop_core_result(&core, self.core.has_live_core_process());
+                if !check.core_stopped {
+                    return Err(AppError::internal(check.message));
                 }
-                core_value = core;
-            }
-            Err(error) => {
-                if self.core.status().state != crate::core::CoreState::Stopped
-                    || self.core.has_live_core_process()
-                {
-                    return Err(error);
+                if !check.proxy_restored {
+                    let detail = check.warning.unwrap_or(check.message);
+                    return Err(AppError::internal(format!(
+                        "核心已停止，但系统代理还原失败：{detail}"
+                    )));
                 }
-                warnings.push(error.message);
+                if !check.ok {
+                    return Err(AppError::internal(check.message));
+                }
+                core
             }
-        }
+            Err(error) => return Err(error),
+        };
         if self.core.status().state != crate::core::CoreState::Stopped
             || self.core.has_live_core_process()
         {
-            return Err(AppError::internal("核心进程尚未停止，无法退出 Web 服务"));
+            return Err(AppError::internal(CORE_NOT_STOPPED_MESSAGE));
         }
-        if let Err(error) = self.core.restore_tun_for_exit().await {
-            eprintln!(
-                "[vpn-cc] Web 退出前还原隧道网络配置未确认：{}",
-                error.message
-            );
-            warnings.push(format!("隧道网络配置还原未确认：{}", error.message));
-        }
+        self.core.restore_network_for_exit().await?;
         drop(row_guards);
         drop(_guard);
-        let message = if warnings.is_empty() {
-            "隧道网络配置已还原，核心已停止".to_string()
-        } else {
-            format!("核心已停止，Web 服务将退出；{}", warnings.join("；"))
-        };
         Ok(json!({
             "ok": true,
-            "message": message,
-            "warning": (!warnings.is_empty()).then(|| warnings.join("；")),
+            "message": "隧道网络配置已还原，核心已停止",
             "core": core_value,
         }))
     }
@@ -1879,8 +2059,10 @@ impl ControlService {
     }
 
     pub async fn test_node(&self, name: &str) -> AppResult<Value> {
+        self.ensure_service_active()?;
         self.reload_store_if_changed();
         let _guard = self.node_test_lock.lock().await;
+        self.ensure_service_active()?;
         let result = self.core.test_node(name).await?;
         let nodes = self.emit_nodes().await;
         let message = match (result.delay, result.alive) {
@@ -1902,8 +2084,10 @@ impl ControlService {
     }
 
     pub async fn test_all(&self) -> AppResult<Value> {
+        self.ensure_service_active()?;
         self.reload_store_if_changed();
         let _guard = self.node_test_lock.lock().await;
+        self.ensure_service_active()?;
         let results = self.core.test_all().await?;
         let alive = results.iter().filter(|result| result.alive).count();
         let total = results.len();
@@ -2539,6 +2723,9 @@ impl ControlService {
     }
 
     pub async fn refresh_all_subscriptions(self: &Arc<Self>) -> AppResult<Value> {
+        if self.is_shutting_down() || self.core.is_exiting() {
+            return Err(AppError::conflict("Web 服务正在退出，已取消订阅刷新"));
+        }
         self.reload_store_if_changed();
         let (urls, current_url) = {
             let store = lock_store(&self.store);
@@ -3194,6 +3381,7 @@ impl ControlService {
     }
 
     pub async fn set_health_check_url(&self, raw: &str) -> AppResult<Value> {
+        self.ensure_service_active()?;
         self.reload_store_if_changed();
         let normalized = {
             let mut store = lock_store(&self.store);
@@ -3263,6 +3451,7 @@ impl ControlService {
     }
 
     pub fn add_mirror(&self, url: &str) -> AppResult<Value> {
+        self.ensure_service_active()?;
         self.reload_store_if_changed();
         let saved = {
             let mut store = lock_store(&self.store);
@@ -3277,6 +3466,7 @@ impl ControlService {
     }
 
     pub fn remove_mirror(&self, target: &str) -> AppResult<Value> {
+        self.ensure_service_active()?;
         self.reload_store_if_changed();
         let (removed, saved) = {
             let mut store = lock_store(&self.store);
@@ -3295,6 +3485,7 @@ impl ControlService {
     }
 
     pub fn set_mirror_mode(&self, raw: &str) -> AppResult<Value> {
+        self.ensure_service_active()?;
         self.reload_store_if_changed();
         let mode = MirrorMode::from_code(raw)
             .ok_or_else(|| AppError::conflict("CDN 模式仅支持：mixed / direct / mirror"))?;
@@ -3314,6 +3505,7 @@ impl ControlService {
     }
 
     pub async fn probe_mirrors(&self) -> AppResult<Value> {
+        self.ensure_service_active()?;
         self.reload_store_if_changed();
         let mirrors = {
             let store = lock_store(&self.store);
@@ -3340,6 +3532,7 @@ impl ControlService {
     }
 
     pub async fn check_updates(&self) -> AppResult<Value> {
+        self.ensure_service_active()?;
         let generation = self.core_generation.load(Ordering::SeqCst);
         let local_versions = async {
             let mut versions: HashMap<(CoreKind, std::path::PathBuf), Option<String>> =
@@ -3463,7 +3656,7 @@ impl ControlService {
         let pid = child.id().unwrap_or(0);
         let process_start = daemon::process_start_key(pid);
         #[cfg(windows)]
-        let download_job = assign_download_job(&child);
+        let download_job = assign_process_job(&child);
         #[cfg(windows)]
         if download_job.is_none() {
             let reason = "无法创建 Windows 下载进程组，已终止下载进程".to_string();
@@ -3480,9 +3673,9 @@ impl ControlService {
         }
         #[cfg(windows)]
         let _download_job = download_job;
-        pid_handle.store(pid, Ordering::SeqCst);
         if let Ok(mut jobs) = self.jobs.lock() {
             if let Some(state) = jobs.iter_mut().find(|state| state.job.id == id) {
+                state.pid.store(pid, Ordering::SeqCst);
                 state.process_start = process_start.clone();
             }
         }
@@ -3687,35 +3880,33 @@ impl ControlService {
         }
     }
 
-    pub async fn cancel_and_wait_download_jobs(&self) {
-        if geo::cancel_prepare() {
-            geo::wait_prepare_idle(Duration::from_secs(2)).await;
-        }
-        let pending: Vec<(String, u32, Option<String>, Arc<Notify>)> = {
-            let mut jobs = self
-                .jobs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            jobs.iter_mut()
-                .filter(|state| state.job.status == "running")
-                .map(|state| {
-                    state.cancel.store(true, Ordering::SeqCst);
-                    (
-                        state.job.id.clone(),
-                        state.pid.load(Ordering::SeqCst),
-                        state.process_start.clone(),
-                        state.done.clone(),
-                    )
+    fn collect_download_jobs_for_exit_cleanup(&self) -> Vec<DownloadCleanupJob> {
+        let mut jobs = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        jobs.iter_mut()
+            .filter_map(|state| {
+                let pid = state.pid.load(Ordering::SeqCst);
+                let alive = download_process_alive(pid, state.process_start.as_deref());
+                if state.job.status != "running" && !alive {
+                    return None;
+                }
+                state.cancel.store(true, Ordering::SeqCst);
+                Some(DownloadCleanupJob {
+                    id: state.job.id.clone(),
+                    waitable: state.job.status == "running" && !state.task_aborted,
+                    pid,
+                    process_start: state.process_start.clone(),
+                    done: state.done.clone(),
                 })
-                .collect()
-        };
-        for (_, pid, process_start, _) in &pending {
-            if *pid != 0 {
-                terminate_download_tree_verified(*pid, process_start.as_deref());
-            }
-        }
-        for (id, _, _, done) in pending {
-            let notified = done.notified();
+            })
+            .collect()
+    }
+
+    async fn cleanup_download_job_for_exit(&self, job: DownloadCleanupJob) -> AppResult<()> {
+        if job.waitable {
+            let notified = job.done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let running = self
@@ -3723,17 +3914,95 @@ impl ControlService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .iter()
-                .any(|state| state.job.id == id && state.job.status == "running");
-            if !running {
-                continue;
-            }
-            if tokio::time::timeout(Duration::from_secs(6), notified)
-                .await
-                .is_err()
-            {
-                eprintln!("[vpn-cc] 等待下载任务 {id} 退出超时");
+                .any(|state| state.job.id == job.id && state.job.status == "running");
+            if running && tokio::time::timeout(Duration::from_secs(6), notified).await.is_err() {
+                let handle = {
+                    let mut jobs = self
+                        .jobs
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    jobs.iter_mut()
+                        .find(|state| state.job.id == job.id)
+                        .and_then(|state| {
+                            state.task_aborted = true;
+                            state.task.take()
+                        })
+                };
+                if let Some(handle) = handle {
+                    handle.abort();
+                    let _ = handle.await;
+                }
             }
         }
+        let (pid, process_start, status_running) = {
+            let jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match jobs.iter().find(|state| state.job.id == job.id) {
+                Some(state) => (
+                    state.pid.load(Ordering::SeqCst),
+                    state.process_start.clone(),
+                    state.job.status == "running",
+                ),
+                None => (0, None, false),
+            }
+        };
+        let mut gone = pid == 0 || !download_process_alive(pid, process_start.as_deref());
+        for _ in 0..20 {
+            if gone {
+                break;
+            }
+            terminate_download_tree_verified(pid, process_start.as_deref());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gone = !download_process_alive(pid, process_start.as_deref());
+        }
+        if !gone {
+            return Err(AppError::internal(format!(
+                "下载任务 {} 的进程未能停止，无法退出 Web 服务",
+                job.id
+            )));
+        }
+        {
+            let mut jobs = self
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(state) = jobs.iter_mut().find(|state| state.job.id == job.id) {
+                state.pid.store(0, Ordering::SeqCst);
+                state.process_start = None;
+            }
+        }
+        if status_running {
+            self.finish_job(
+                &job.id,
+                "cancelled",
+                "下载任务已取消".to_string(),
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn cancel_and_wait_download_jobs(&self) -> AppResult<()> {
+        if geo::cancel_prepare() && !geo::wait_prepare_idle(Duration::from_secs(10)).await {
+            return Err(AppError::internal(
+                "Geo 数据下载未能在规定时间内停止，无法退出 Web 服务",
+            ));
+        }
+        let pending = self.collect_download_jobs_for_exit_cleanup();
+        for job in &pending {
+            if job.pid != 0 {
+                terminate_download_tree_verified(job.pid, job.process_start.as_deref());
+            }
+        }
+        for job in pending {
+            self.cleanup_download_job_for_exit(job).await?;
+        }
+        if self.has_running_download_jobs() {
+            return Err(AppError::internal(DOWNLOAD_JOBS_PENDING_MESSAGE));
+        }
+        Ok(())
     }
 
     pub fn cancel_job(&self, id: &str) -> AppResult<Job> {
@@ -3848,17 +4117,20 @@ impl ControlService {
     }
 
     pub async fn restart_download_job(self: &Arc<Self>, target: &str) -> AppResult<Job> {
+        self.ensure_service_active()?;
         let download_target = DownloadTarget::parse(target)?;
         let target_code = download_target.target_code();
         if matches!(download_target, DownloadTarget::Geo) {
             geo::cancel_prepare();
             geo::wait_prepare_idle(Duration::from_secs(2)).await;
         }
+        self.ensure_service_active()?;
         self.cancel_target_download_job(&target_code).await;
         let owners = self.cancel_external_marker_owners(download_target);
         for owner in owners.into_iter().flatten() {
             wait_external_owner_exit(&owner).await;
         }
+        self.ensure_service_active()?;
         let job = self.start_download_job(target, true).await?;
         self.announce(
             "info",
@@ -3987,6 +4259,44 @@ fn proxy_restore_failed(last_error: &str, proxy_enabled: bool) -> bool {
         || last_error.contains("系统代理未能确认已还原")
 }
 
+fn download_process_alive(pid: u32, expected_start: Option<&str>) -> bool {
+    crate::platform::process::process_tree_alive(pid, expected_start)
+}
+
+const DOWNLOAD_JOBS_PENDING_MESSAGE: &str = "仍有下载任务未结束，无法退出 Web 服务";
+const CORE_NOT_STOPPED_MESSAGE: &str = "核心进程尚未停止，无法退出 Web 服务";
+const SYSTEM_PROXY_NOT_RESTORED_MESSAGE: &str =
+    "系统代理尚未确认还原，无法退出 Web 服务；请手动检查系统代理设置";
+
+fn parse_stop_core_result(core: &Value, has_live_core: bool) -> StopCoreCheck {
+    let message = core
+        .get("message")
+        .and_then(|item| item.as_str())
+        .unwrap_or("核心停止未完成")
+        .to_string();
+    let core_stopped = core
+        .get("coreStopped")
+        .and_then(|item| item.as_bool())
+        .unwrap_or_else(|| !has_live_core);
+    let proxy_restored = core
+        .get("proxyRestored")
+        .and_then(|item| item.as_bool())
+        .unwrap_or(false);
+    let warning = core
+        .get("warning")
+        .and_then(|item| item.as_str())
+        .map(str::to_string);
+    StopCoreCheck {
+        message,
+        core_stopped,
+        proxy_restored,
+        ok: core.get("ok").and_then(|item| item.as_bool()) == Some(true),
+        warning,
+    }
+}
+
+
+
 fn geo_restart_needed(mode: ProxyMode, state: crate::core::CoreState) -> bool {
     mode == ProxyMode::Rule && state == crate::core::CoreState::Running
 }
@@ -4071,11 +4381,13 @@ impl ControlService {
         raw_target: &str,
         files: &[install::UploadFile],
     ) -> AppResult<Value> {
+        self.ensure_service_active()?;
         let kind = CoreKind::from_label(raw_target)
             .ok_or_else(|| AppError::bad_request("上传目标仅支持：mihomo / xray / sing-box"))?;
         self.reload_store_if_changed();
         let target = DownloadTarget::Core(kind);
         let _row_guard = self.row_lock(target).lock_owned().await;
+        self.ensure_service_active()?;
         if self.core.core_kind() == kind {
             let status = self.core.status();
             if status.running || status.busy || status.state != CoreState::Stopped {
@@ -4115,9 +4427,11 @@ impl ControlService {
     }
 
     pub async fn upload_geo(&self, files: &[install::UploadFile]) -> AppResult<Value> {
+        self.ensure_service_active()?;
         self.reload_store_if_changed();
         let target = DownloadTarget::Geo;
         let _row_guard = self.row_lock(target).lock_owned().await;
+        self.ensure_service_active()?;
         let status = self.core.status();
         if status.running || status.busy || status.state != CoreState::Stopped {
             return Err(AppError::conflict(
@@ -4155,9 +4469,11 @@ impl ControlService {
     }
 
     pub async fn start_download_job(self: &Arc<Self>, target: &str, force: bool) -> AppResult<Job> {
+        self.ensure_service_active()?;
         let download_target = DownloadTarget::parse(target)?;
         self.reload_store_if_changed();
         let _row_guard = self.row_lock(download_target).lock_owned().await;
+        self.ensure_service_active()?;
         if let DownloadTarget::Core(kind) = download_target {
             if self.core.core_kind() == kind {
                 let status = self.core.status();
@@ -4251,16 +4567,19 @@ impl ControlService {
                 pid: pid.clone(),
                 process_start: None,
                 done: done.clone(),
+                task: None,
+                task_aborted: false,
             });
         }
         self.send(ServiceEvent::Job(job.clone()));
         self.emit_state();
         let service = self.clone();
         let job_done = done.clone();
-        tokio::spawn(async move {
+        let job_id = id.clone();
+        let handle = tokio::spawn(async move {
             service
                 .run_download_job(
-                    id,
+                    job_id,
                     download_target,
                     exe,
                     args,
@@ -4274,6 +4593,11 @@ impl ControlService {
                 .await;
             job_done.notify_one();
         });
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(state) = jobs.iter_mut().find(|state| state.job.id == id) {
+                state.task = Some(handle);
+            }
+        }
         Ok(job)
     }
 }

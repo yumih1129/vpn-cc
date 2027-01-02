@@ -102,8 +102,7 @@ use crate::core::process::tun::*;
 use crate::core::connections::*;
 use crate::core::probe::*;
 use crate::system_proxy::{
-    process_is_running, process_matches, process_name, terminate_process_if_matches, Platform,
-    SystemProxyManager,
+    process_is_running, process_matches, process_name, Platform, SystemProxyManager,
 };
 
 use crate::core::control::api::Controller;
@@ -220,6 +219,25 @@ struct CoreInner {
     crash_window_start: Option<Instant>,
     crash_restart_gen: u64,
     crash_restart_pending: bool,
+    exit_requested: bool,
+    active_probes: HashMap<u32, Option<String>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    core_job: Option<ProcessJobHandle>,
+}
+
+#[cfg(windows)]
+type ProcessJobHandle = crate::service::ProcessJobHandle;
+#[cfg(not(windows))]
+type ProcessJobHandle = ();
+
+#[cfg(windows)]
+fn assign_process_job(child: &tokio::process::Child) -> Option<ProcessJobHandle> {
+    crate::service::assign_process_job(child)
+}
+
+#[cfg(not(windows))]
+fn assign_process_job(_child: &tokio::process::Child) -> Option<ProcessJobHandle> {
+    None
 }
 
 #[derive(Clone)]
@@ -542,6 +560,9 @@ impl Default for CoreInner {
             crash_window_start: None,
             crash_restart_gen: 0,
             crash_restart_pending: false,
+            exit_requested: false,
+            active_probes: HashMap::new(),
+            core_job: None,
         }
     }
 }
@@ -692,6 +713,131 @@ impl MihomoCore {
         if let Err(error) = self.system_proxy.recover().await {
             self.add_log(&format!("系统代理还原失败：{}", error.message), "error");
         }
+    }
+
+    pub fn begin_exit(&self) {
+        let (probes, failover_cancel, failover_task) = {
+            let mut inner = self.lock();
+            inner.exit_requested = true;
+            inner.crash_restart_pending = false;
+            inner.crash_restart_gen = inner.crash_restart_gen.wrapping_add(1);
+            inner.failover_generation = inner.failover_generation.wrapping_add(1);
+            (
+                inner
+                    .active_probes
+                    .iter()
+                    .map(|(pid, process_start)| (*pid, process_start.clone()))
+                    .collect::<Vec<_>>(),
+                inner.failover_cancel.take(),
+                inner.failover_task.take(),
+            )
+        };
+        if let Some(cancel) = failover_cancel {
+            let _ = cancel.send(true);
+        }
+        if let Some(task) = failover_task {
+            task.abort();
+        }
+        for (pid, process_start) in probes {
+            crate::platform::process::kill_process_tree_if_matches(
+                pid,
+                process_start.as_deref(),
+            );
+        }
+    }
+
+    pub async fn ensure_exit_processes_stopped(&self) -> AppResult<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let entries: Vec<(u32, Option<String>)> = {
+                let inner = self.lock();
+                inner
+                    .active_probes
+                    .iter()
+                    .map(|(pid, process_start)| (*pid, process_start.clone()))
+                    .collect()
+            };
+            if entries.is_empty() {
+                return Ok(());
+            }
+            let mut alive = Vec::new();
+            let mut stopped = Vec::new();
+            for (pid, process_start) in entries {
+                if probe_process_alive(pid, process_start.as_deref()) {
+                    crate::platform::process::kill_process_tree_if_matches(
+                        pid,
+                        process_start.as_deref(),
+                    );
+                    alive.push((pid, process_start));
+                } else {
+                    stopped.push((pid, process_start));
+                }
+            }
+            if !stopped.is_empty() {
+                let mut inner = self.lock();
+                for (pid, process_start) in stopped {
+                    if inner.active_probes.get(&pid) == Some(&process_start) {
+                        inner.active_probes.remove(&pid);
+                    }
+                }
+            }
+            if alive.is_empty() {
+                let remaining = {
+                    let inner = self.lock();
+                    !inner.active_probes.is_empty()
+                };
+                if !remaining {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            if Instant::now() >= deadline {
+                let list = alive
+                    .iter()
+                    .map(|(pid, _)| pid.to_string())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                return Err(AppError::internal(format!(
+                    "测速子进程未能停止（PID {list}），无法退出 Web 服务"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub fn cancel_exit(self: &Arc<Self>) {
+        {
+            let mut inner = self.lock();
+            inner.exit_requested = false;
+        }
+        if self.is_running() {
+            self.start_failover_monitor();
+        }
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        self.lock().exit_requested
+    }
+
+    fn ensure_system_proxy_restored(&self) -> AppResult<()> {
+        if self.system_proxy.status().enabled {
+            return Err(AppError::internal(
+                "系统代理尚未确认还原，无法退出 Web 服务；请手动检查系统代理设置",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn restore_network_for_exit(self: &Arc<Self>) -> AppResult<()> {
+        if self.system_proxy.status().enabled {
+            self.system_proxy.recover().await.map_err(|error| {
+                AppError::internal(format!("系统代理还原失败：{}", error.message))
+            })?;
+        }
+        self.ensure_system_proxy_restored()?;
+        self.restore_tun_for_exit().await?;
+        self.ensure_system_proxy_restored()
     }
 
     fn rule_test_lock_path(&self) -> PathBuf {
@@ -1796,6 +1942,9 @@ impl MihomoCore {
     }
 
     pub async fn start(self: &Arc<Self>) -> AppResult<()> {
+        if self.is_exiting() {
+            return Err(AppError::conflict("vpn-cc 正在退出，无法启动核心"));
+        }
         if !self.is_running() && lock_store(&self.store).settings().proxies.is_empty() {
             return Err(AppError::conflict("请先导入订阅，再启动代理"));
         }
@@ -1839,6 +1988,9 @@ impl MihomoCore {
                 .await?;
         let generation = {
             let mut inner = self.lock();
+            if inner.exit_requested {
+                return Err(AppError::conflict("vpn-cc 正在退出，无法启动核心"));
+            }
             if inner.busy {
                 return Err(AppError::conflict("核心正忙，请稍后重试"));
             }
@@ -1892,6 +2044,7 @@ impl MihomoCore {
                     inner.pid = None;
                     inner.process_start = None;
                     inner.kill_tx = None;
+                    inner.core_job = None;
                     inner.secret.clear();
                 }
                 drop(inner);
@@ -2326,6 +2479,7 @@ impl MihomoCore {
             inner.pid = Some(pid);
             inner.process_start = process_start.clone();
             inner.kill_tx = Some(kill_tx);
+            inner.core_job = assign_process_job(&child);
             inner.xray_conns.clear();
             inner.xray_upload_total = 0;
             inner.xray_download_total = 0;
@@ -2624,6 +2778,7 @@ impl MihomoCore {
             inner.secret.clear();
             exited_kind = inner.running_kind;
             inner.kill_tx = None;
+            inner.core_job = None;
             inner.live_monitor_key = None;
             if let Some(cancel) = inner.traffic_cancel.take() {
                 let _ = cancel.send(true);
@@ -2959,9 +3114,10 @@ impl MihomoCore {
                         .map(|port| port.to_string())
                         .collect::<Vec<_>>()
                         .join("/");
-                    return Err(AppError::internal(format!(
-                        "本机端口 {port_list} 仍被占用，无法完成核心停止"
-                    )));
+                    eprintln!(
+                        "[vpn-cc] 本机端口 {port_list} 被其他进程占用，未发现核心进程占用，继续退出"
+                    );
+                    return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 continue;
@@ -2991,7 +3147,17 @@ impl MihomoCore {
                     left.pid == right.pid && left.process_start == right.process_start
                 });
                 let listening = Self::listening_ports(&ports).await;
-                if remaining.is_empty() && listening.is_empty() {
+                if remaining.is_empty() {
+                    if !listening.is_empty() {
+                        let port_list = listening
+                            .iter()
+                            .map(|port| port.to_string())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        eprintln!(
+                            "[vpn-cc] 本机端口 {port_list} 被其他进程占用，未发现核心进程占用，继续退出"
+                        );
+                    }
                     return Ok(());
                 }
                 let list = remaining
@@ -2999,22 +3165,14 @@ impl MihomoCore {
                     .map(|process| process.pid.to_string())
                     .collect::<Vec<_>>()
                     .join("、");
-                let listed = if listening.is_empty() {
-                    ports.clone()
-                } else {
-                    listening
-                };
-                let port_list = listed
+                let port_list = ports
                     .iter()
                     .map(|port| port.to_string())
                     .collect::<Vec<_>>()
                     .join("/");
-                let detail = if list.is_empty() {
-                    format!("本机端口 {port_list} 仍被占用，无法完成核心停止")
-                } else {
-                    format!("监听端口 {port_list} 仍被核心进程占用（PID {list}）")
-                };
-                return Err(AppError::internal(detail));
+                return Err(AppError::internal(format!(
+                    "监听端口 {port_list} 仍被核心进程占用（PID {list}）"
+                )));
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
@@ -3042,6 +3200,20 @@ impl MihomoCore {
         self.lock().stopping = true;
         self.controller_epoch.fetch_add(1, Ordering::SeqCst);
         StopTransitionGuard { core: self.clone() }
+    }
+
+    fn clear_stopped_core_state(inner: &mut CoreInner) {
+        inner.state = CoreState::Stopped;
+        inner.pid = None;
+        inner.process_start = None;
+        inner.busy = false;
+        inner.kill_tx = None;
+        inner.core_job = None;
+        inner.running_kind = None;
+        inner.running_port = None;
+        inner.running_mode = None;
+        inner.running_settings = None;
+        inner.secret.clear();
     }
 
     async fn stop_locked(self: &Arc<Self>, reset_capture_mode: bool) -> AppResult<()> {
@@ -3394,15 +3566,7 @@ impl MihomoCore {
         let release = self.release_proxy_port(&tracked, port).await;
         {
             let mut inner = self.lock();
-            inner.state = CoreState::Stopped;
-            inner.pid = None;
-            inner.process_start = None;
-            inner.busy = false;
-            inner.running_kind = None;
-            inner.running_port = None;
-            inner.running_mode = None;
-            inner.running_settings = None;
-            inner.secret.clear();
+            Self::clear_stopped_core_state(&mut inner);
             if let Err(error) = &release {
                 inner.last_error = error.message.clone();
             }
@@ -3569,6 +3733,44 @@ impl MihomoCore {
             )
             .await;
         }
+        if Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+            terminate_core(owner, owner_process_start.as_deref()).await;
+            graceful = Self::wait_owner_exit(
+                owner,
+                owner_process_start.as_deref(),
+                crate::daemon::FORCE_WAIT,
+            )
+            .await;
+        }
+        if Self::owner_process_verified(owner, owner_process_start.as_deref()) {
+            crate::daemon::clear_request_if_matches(&request, &written_request);
+            return Err(AppError::internal(format!(
+                "外部托管进程（PID {owner}）未能停止，无法退出 Web 服务"
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let remaining: Vec<u32> = loop {
+            let remaining = tracked
+                .iter()
+                .filter(|process| self.tracked_process_alive(process))
+                .map(|process| process.pid)
+                .collect::<Vec<_>>();
+            if remaining.is_empty() || Instant::now() >= deadline {
+                break remaining;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if !remaining.is_empty() {
+            crate::daemon::clear_request_if_matches(&request, &written_request);
+            let list = remaining
+                .iter()
+                .map(|pid| pid.to_string())
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(AppError::internal(format!(
+                "外部托管核心进程未能停止（PID {list}），无法退出 Web 服务"
+            )));
+        }
         crate::daemon::clear_request_if_matches(&request, &written_request);
         let _lifecycle =
             StartupLock::acquire_wait(&self.lifecycle_lock_path(), Duration::from_secs(180))
@@ -3614,15 +3816,7 @@ impl MihomoCore {
         }
         {
             let mut inner = self.lock();
-            inner.state = CoreState::Stopped;
-            inner.pid = None;
-            inner.process_start = None;
-            inner.busy = false;
-            inner.running_kind = None;
-            inner.running_port = None;
-            inner.running_mode = None;
-            inner.running_settings = None;
-            inner.secret.clear();
+            Self::clear_stopped_core_state(&mut inner);
             if let Err(error) = &release {
                 inner.last_error = error.message.clone();
             }
@@ -3770,12 +3964,41 @@ impl MihomoCore {
                     target.pid
                 )));
             }
-            let mut inner = self.lock();
-            if inner.pid == Some(target.pid) && inner.process_start == target.process_start {
-                inner.pid = None;
-                inner.process_start = None;
-                inner.kill_tx = None;
-                inner.secret.clear();
+            if target.can_terminate() {
+                let _ = crate::platform::process::kill_process_tree_if_matches(
+                    target.pid,
+                    target.process_start.as_deref(),
+                );
+            }
+            {
+                let mut inner = self.lock();
+                if inner.pid == Some(target.pid) && inner.process_start == target.process_start {
+                    inner.pid = None;
+                    inner.process_start = None;
+                    inner.kill_tx = None;
+                    inner.core_job = None;
+                    inner.secret.clear();
+                }
+            }
+            if target.can_terminate() {
+                for _ in 0..30 {
+                    if !crate::platform::process::process_tree_alive(
+                        target.pid,
+                        target.process_start.as_deref(),
+                    ) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if crate::platform::process::process_tree_alive(
+                    target.pid,
+                    target.process_start.as_deref(),
+                ) {
+                    return Err(AppError::internal(format!(
+                        "核心进程树（PID {}）在停止后仍存活",
+                        target.pid
+                    )));
+                }
             }
         }
         if let Some(target) = target.as_ref() {
@@ -3793,6 +4016,9 @@ impl MihomoCore {
 
     pub async fn restart(self: &Arc<Self>) -> AppResult<()> {
         let _transition = self.transition_lock.lock().await;
+        if self.lock().exit_requested {
+            return Err(AppError::conflict("vpn-cc 正在退出，无法重启核心"));
+        }
         Self::ensure_restart_ready(&self.lock())?;
         if !self.is_running() {
             return Ok(());
@@ -3881,6 +4107,9 @@ impl MihomoCore {
         }
         lock_store(&self.store).validate_core_kind(kind)?;
         let transition = self.transition_lock.lock().await;
+        if self.lock().exit_requested {
+            return Err(AppError::conflict("vpn-cc 正在退出，无法切换核心类型"));
+        }
         Self::ensure_restart_ready(&self.lock())?;
         let previous_kind = lock_store(&self.store).settings().core_type;
         if previous_kind == kind {
@@ -4161,6 +4390,7 @@ impl MihomoCore {
     }
 
     pub async fn shutdown(self: &Arc<Self>) -> AppResult<()> {
+        self.begin_exit();
         {
             let mut inner = self.lock();
             Self::request_stop(&mut inner);
@@ -4224,15 +4454,7 @@ impl MihomoCore {
         });
         {
             let mut inner = self.lock();
-            inner.state = CoreState::Stopped;
-            inner.busy = false;
-            inner.pid = None;
-            inner.process_start = None;
-            inner.running_kind = None;
-            inner.running_port = None;
-            inner.running_mode = None;
-            inner.running_settings = None;
-            inner.secret.clear();
+            Self::clear_stopped_core_state(&mut inner);
         }
         let tun_restored = self
             .cleanup_tun_after_stop("退出后清理 TUN 残留", was_tun)
@@ -5374,13 +5596,16 @@ impl MihomoCore {
     }
 
     pub(crate) async fn probe_failover_nodes(
-        &self,
+        self: &Arc<Self>,
         names: &[String],
     ) -> AppResult<HashMap<String, bool>> {
         let mut result: HashMap<String, bool> = names
             .iter()
             .map(|name| (name.clone(), false))
             .collect();
+        if self.is_exiting() {
+            return Err(AppError::conflict("vpn-cc 正在退出，已取消节点探测"));
+        }
         if names.is_empty() || !self.is_running() {
             return Ok(result);
         }
@@ -5509,6 +5734,9 @@ impl MihomoCore {
         name: &str,
         trigger: &str,
     ) -> AppResult<TestResult> {
+        if self.is_exiting() {
+            return Err(AppError::conflict("vpn-cc 正在退出，已取消节点测速"));
+        }
         self.ensure_running().await?;
         let (outcome, evaluate_failover) = {
             let _guard = self.acquire_delay_test_lock().await?;
@@ -5676,6 +5904,9 @@ impl MihomoCore {
     }
 
     pub async fn test_all(self: &Arc<Self>) -> AppResult<Vec<TestResult>> {
+        if self.is_exiting() {
+            return Err(AppError::conflict("vpn-cc 正在退出，已取消节点测速"));
+        }
         self.ensure_running().await?;
         let _guard = self.acquire_delay_test_lock().await?;
         let names: Vec<String> = {
@@ -5695,6 +5926,9 @@ impl MihomoCore {
         interval_secs: i64,
         trigger: &str,
     ) -> AppResult<Vec<TestResult>> {
+        if self.is_exiting() {
+            return Err(AppError::conflict("vpn-cc 正在退出，已取消节点测速"));
+        }
         self.ensure_running().await?;
         let _guard = self.acquire_delay_test_lock().await?;
         let all_names: Vec<String> = {
@@ -6224,6 +6458,9 @@ impl MihomoCore {
         names: &[String],
         trigger: &str,
     ) -> AppResult<Vec<TestResult>> {
+        if self.is_exiting() {
+            return Err(AppError::conflict("vpn-cc 正在退出，已取消节点测速"));
+        }
         let kind = self.core_kind();
         let proxies: Vec<crate::config::Proxy> = {
             let store = lock_store(&self.store);
@@ -6274,6 +6511,10 @@ impl MihomoCore {
         }
         let mut index = 0usize;
         while index < pending.len() {
+            if self.is_exiting() {
+                round.finish(self);
+                return Err(AppError::conflict("vpn-cc 正在退出，已取消节点测速"));
+            }
             let end = (index + EXTERNAL_PROBE_BATCH).min(pending.len());
             let batch: Vec<crate::config::Proxy> = pending[index..end].to_vec();
             index = end;
@@ -6330,7 +6571,7 @@ impl MihomoCore {
     }
 
     async fn external_probe_batch(
-        &self,
+        self: &Arc<Self>,
         kind: CoreKind,
         executable: &Path,
         proxies: &[crate::config::Proxy],
@@ -6340,6 +6581,9 @@ impl MihomoCore {
         concurrency: usize,
         mut on_result: impl FnMut(usize, Option<ProbeOutcome>) + Send,
     ) -> AppResult<Vec<Option<ProbeOutcome>>> {
+        if self.is_exiting() {
+            return Err(AppError::conflict("vpn-cc 正在退出，已取消节点测速"));
+        }
         let ports = allocate_ports(proxies.len())?;
         let bind_interface = self.probe_bind_interface().await;
         let config = match kind {
@@ -6389,6 +6633,10 @@ impl MihomoCore {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+        }
         #[cfg(windows)]
         {
             command.creation_flags(CREATE_NO_WINDOW);
@@ -6403,10 +6651,31 @@ impl MihomoCore {
                 )));
             }
         };
-        let mut instance = ProbeInstance { child, config_path };
+        let pid = child.id().unwrap_or(0);
+        let process_start = crate::daemon::process_start_key(pid);
+        let job = assign_process_job(&child);
+        let exiting = {
+            let mut inner = self.lock();
+            if pid != 0 {
+                inner.active_probes.insert(pid, process_start.clone());
+            }
+            inner.exit_requested
+        };
+        let instance = ProbeInstance {
+            child,
+            config_path,
+            pid,
+            process_start,
+            core: self.clone(),
+            armed: true,
+            job,
+        };
+        if exiting {
+            instance.terminate().await;
+            return Err(AppError::conflict("vpn-cc 正在退出，已取消节点测速"));
+        }
         if !wait_all_ready(&ports, Duration::from_secs(6)).await {
-            let _ = instance.child.start_kill();
-            let _ = instance.child.wait().await;
+            instance.terminate().await;
             return Err(AppError::internal(format!(
                 "{} 测速实例未能在超时前就绪",
                 kind.label()
@@ -6445,15 +6714,23 @@ impl MihomoCore {
             }
         }))
         .buffer_unordered(concurrency.max(1));
+        let mut cancelled = false;
         while let Some((index, outcome)) = probes.next().await {
+            if self.is_exiting() {
+                cancelled = true;
+                break;
+            }
             let stored = Some(outcome);
             if let Some(slot) = values.get_mut(index) {
                 *slot = stored;
             }
             on_result(index, stored);
         }
-        let _ = instance.child.start_kill();
-        let _ = instance.child.wait().await;
+        if cancelled {
+            instance.terminate().await;
+            return Err(AppError::conflict("vpn-cc 正在退出，已取消节点测速"));
+        }
+        instance.terminate().await;
         Ok(values)
     }
 
@@ -7052,7 +7329,10 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 async fn terminate_core(pid: u32, process_start: Option<&str>) {
     let process_start = process_start.map(str::to_string);
     let _ = tokio::task::spawn_blocking(move || {
-        terminate_process_if_matches(pid, process_start.as_deref())
+        crate::platform::process::terminate_process_tree_if_matches(
+            pid,
+            process_start.as_deref(),
+        )
     })
     .await;
 }
@@ -7169,13 +7449,76 @@ fn allocate_ports(count: usize) -> AppResult<Vec<u16>> {
 struct ProbeInstance {
     child: tokio::process::Child,
     config_path: PathBuf,
+    pid: u32,
+    process_start: Option<String>,
+    core: Arc<MihomoCore>,
+    armed: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    job: Option<ProcessJobHandle>,
+}
+
+impl ProbeInstance {
+    fn unregister_if_stopped(&self) {
+        if self.pid != 0 && !probe_process_alive(self.pid, self.process_start.as_deref()) {
+            self.core.lock().active_probes.remove(&self.pid);
+        }
+    }
+
+    fn close_job(&mut self) {
+        #[cfg(windows)]
+        let _job = self.job.take();
+        #[cfg(not(windows))]
+        let _ = &self.job;
+    }
+
+    async fn terminate(mut self) {
+        self.armed = false;
+        if self.pid != 0 {
+            crate::platform::process::signal_process_tree_if_matches(
+                self.pid,
+                self.process_start.as_deref(),
+            );
+        }
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.close_job();
+        if self.pid != 0 {
+            crate::system_proxy::terminate_process_tree_if_matches(
+                self.pid,
+                self.process_start.as_deref(),
+            );
+        }
+        self.unregister_if_stopped();
+        let _ = std::fs::remove_file(&self.config_path);
+    }
 }
 
 impl Drop for ProbeInstance {
     fn drop(&mut self) {
+        if self.armed && self.pid != 0 {
+            crate::platform::process::kill_process_tree_if_matches(
+                self.pid,
+                self.process_start.as_deref(),
+            );
+        }
         let _ = self.child.start_kill();
+        self.close_job();
+        if self.pid != 0 {
+            for _ in 0..30 {
+                let _ = self.child.try_wait();
+                if !probe_process_alive(self.pid, self.process_start.as_deref()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        self.unregister_if_stopped();
         let _ = std::fs::remove_file(&self.config_path);
     }
+}
+
+fn probe_process_alive(pid: u32, expected_start: Option<&str>) -> bool {
+    crate::platform::process::process_tree_alive(pid, expected_start)
 }
 
 async fn wait_all_ready(ports: &[u16], timeout: Duration) -> bool {

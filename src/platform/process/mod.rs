@@ -306,14 +306,38 @@ pub(crate) fn signal_group(pgid: u32, signal: i32) -> bool {
     unsafe { kill(-(pgid as i32), signal) == 0 }
 }
 
-pub fn terminate_process_tree_if_matches(pid: u32, expected_start: Option<&str>) -> bool {
+pub(crate) fn process_tree_alive(pid: u32, expected_start: Option<&str>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if process_is_running(pid) {
+        return expected_start.is_none_or(|expected| {
+            process_start_id(pid).as_deref() == Some(expected)
+        });
+    }
+    #[cfg(unix)]
+    {
+        return signal_group(pid, 0);
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub(crate) fn kill_process_tree_if_matches(pid: u32, expected_start: Option<&str>) -> bool {
     if pid == 0 {
         return false;
     }
     #[cfg(windows)]
     {
-        if expected_start.is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected))
+        if process_is_running(pid)
+            && expected_start
+                .is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected))
         {
+            return false;
+        }
+        if !process_is_running(pid) {
             return false;
         }
         windows_terminate(pid);
@@ -321,17 +345,140 @@ pub fn terminate_process_tree_if_matches(pid: u32, expected_start: Option<&str>)
     }
     #[cfg(unix)]
     {
+        if process_is_running(pid)
+            && expected_start
+                .is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected))
+        {
+            return false;
+        }
+        if signal_group(pid, 9) {
+            return true;
+        }
+        if !process_is_running(pid) {
+            return false;
+        }
+        kill_signal(pid, "-KILL");
+        true
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (pid, expected_start);
+        false
+    }
+}
+
+pub(crate) fn signal_process_tree_if_matches(pid: u32, expected_start: Option<&str>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if process_is_running(pid)
+            && expected_start
+                .is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected))
+        {
+            return false;
+        }
+        if !process_is_running(pid) {
+            return false;
+        }
+        windows_terminate(pid);
+        true
+    }
+    #[cfg(unix)]
+    {
+        if process_is_running(pid)
+            && expected_start
+                .is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected))
+        {
+            return false;
+        }
+        if signal_group(pid, 15) {
+            return true;
+        }
+        if !process_is_running(pid) {
+            return false;
+        }
+        kill_signal(pid, "-TERM");
+        true
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (pid, expected_start);
+        false
+    }
+}
+
+pub fn terminate_process_tree_if_matches(pid: u32, expected_start: Option<&str>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if process_is_running(pid)
+            && expected_start.is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected))
+        {
+            return false;
+        }
+        if !process_is_running(pid) {
+            return true;
+        }
+        windows_terminate(pid);
+        for _ in 0..30 {
+            if !process_is_running(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+    #[cfg(unix)]
+    {
         let leader_reused = || {
-            expected_start.is_some_and(|expected| {
-                process_is_running(pid) && process_start_id(pid).as_deref() != Some(expected)
-            })
+            process_is_running(pid)
+                && expected_start
+                    .is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected))
         };
         if leader_reused() {
             return false;
         }
-        let _ = signal_group(pid, 15);
+        let has_group = signal_group(pid, 0);
+        let group_dead = || !signal_group(pid, 0);
+        if has_group {
+            let _ = signal_group(pid, 15);
+            for _ in 0..10 {
+                if group_dead() && !process_is_running(pid) {
+                    return true;
+                }
+                if leader_reused() {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if leader_reused() {
+                return false;
+            }
+            let _ = signal_group(pid, 9);
+            for _ in 0..30 {
+                if group_dead() && !process_is_running(pid) {
+                    return true;
+                }
+                if leader_reused() {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return false;
+        }
+        if !process_is_running(pid) {
+            return true;
+        }
+        if expected_start.is_some_and(|expected| process_start_id(pid).as_deref() != Some(expected)) {
+            return false;
+        }
+        kill_signal(pid, "-TERM");
         for _ in 0..10 {
-            if !signal_group(pid, 0) {
+            if !process_is_running(pid) {
                 return true;
             }
             if leader_reused() {
@@ -342,8 +489,17 @@ pub fn terminate_process_tree_if_matches(pid: u32, expected_start: Option<&str>)
         if leader_reused() {
             return false;
         }
-        let _ = signal_group(pid, 9);
-        true
+        kill_signal(pid, "-KILL");
+        for _ in 0..30 {
+            if !process_is_running(pid) {
+                return true;
+            }
+            if leader_reused() {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
     }
     #[cfg(not(any(windows, unix)))]
     {

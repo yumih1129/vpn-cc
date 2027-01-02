@@ -120,20 +120,25 @@ pub(super) async fn auth_middleware(State(state): State<WebState>, request: Requ
             .into_response();
     }
     let path = request.uri().path();
-    if state.exit.is_exiting()
-        && request.method() != Method::GET
-        && !path.ends_with("/web/exit")
-        && !path.ends_with("/web/exit/confirm")
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "ok": false,
-                "error": { "code": 409, "message": "Web 服务正在退出，已停止接收新的操作请求" }
-            })),
-        )
-            .into_response();
-    }
+    let is_exit_endpoint =
+        path.ends_with("/web/exit") || path.ends_with("/web/exit/confirm");
+    let _mutation_guard = if request.method() != Method::GET && !is_exit_endpoint {
+        match state.exit.enter_mutation() {
+            Some(guard) => Some(guard),
+            None => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "error": { "code": 409, "message": "Web 服务正在退出，已停止接收新的操作请求" }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
     if crate::storage::restart_required()
         && request.method() != Method::GET
         && !path.ends_with("/storage")

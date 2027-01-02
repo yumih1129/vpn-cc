@@ -571,8 +571,13 @@ async fn serve_daemon(core: Arc<MihomoCore>, store: Arc<Mutex<Store>>) -> AppRes
             )));
         }
         serve_control(core.clone(), store.clone(), owner).await;
+        core.begin_exit();
         reload_cli_store_from_disk(&store, "[daemon]");
-        core.stop().await
+        let result = core.stop().await;
+        if result.is_err() {
+            let _ = core.shutdown().await;
+        }
+        result
     }
     .await;
     paths::reclaim_helper_ownership(&paths::layout_root());
@@ -1489,6 +1494,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
                 println!("提示：{hint}");
             }
             wait_foreground(&core, &store).await?;
+            core.begin_exit();
             if let Err(error) = core.stop().await {
                 if core.status().state == CoreState::Stopped {
                     let (message, proxy_restored, _) = stop_report(&core, false);
@@ -1535,6 +1541,7 @@ pub async fn run(cli: Cli) -> AppResult<()> {
         Command::Serve => serve_daemon(core, store).await,
         Command::Stop => {
             let daemon_hosted = core.hosted_by_daemon();
+            core.begin_exit();
             if let Err(error) = core.stop().await {
                 let status = core.status();
                 if status.state == CoreState::Stopped {

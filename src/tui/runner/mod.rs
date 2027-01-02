@@ -341,7 +341,7 @@ fn spawn_install(
                 *slot = process_start.clone();
             }
             #[cfg(windows)]
-            let download_job = crate::service::assign_download_job(&child);
+            let download_job = crate::service::assign_process_job(&child);
             #[cfg(windows)]
             if download_job.is_none() {
                 crate::service::terminate_download_tree_verified(pid, process_start.as_deref());

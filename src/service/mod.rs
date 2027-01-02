@@ -16,4 +16,4 @@ pub(crate) use control::{
 };
 
 #[cfg(windows)]
-pub(crate) use control::assign_download_job;
+pub(crate) use control::{assign_process_job, ProcessJobHandle};
