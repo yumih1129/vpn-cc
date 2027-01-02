@@ -1219,7 +1219,6 @@ export function CoreView({
                     <TableRow
                       key={core.kind}
                       ref={index === selectedIndex ? selectedListRowRef : undefined}
-                      className={cn(index === selectedIndex && 'bg-muted/60')}
                     >
                       <TableCell className="text-center align-middle">
                         <div className="flex items-center justify-center">
@@ -1352,7 +1351,6 @@ export function CoreView({
                 })}
                 <TableRow
                   ref={coreList.length === selectedIndex ? selectedListRowRef : undefined}
-                  className={cn(coreList.length === selectedIndex && 'bg-muted/60')}
                 >
                   <TableCell className="text-center align-middle">
                     <div className="flex items-center justify-center">

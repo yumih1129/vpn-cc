@@ -783,10 +783,7 @@ export function SubscriptionView({
                     const expire = formatExpireTime(entry.traffic)
                     const expired = trafficExpired(entry.traffic)
                     return (
-                      <TableRow
-                        key={entry.id || entry.url}
-                        className={cn(isCurrent && 'bg-muted/40')}
-                      >
+                      <TableRow key={entry.id || entry.url}>
                         <TableCell className="font-mono">
                           <div className="flex min-w-0 items-center gap-2">
                             {currentMarker}

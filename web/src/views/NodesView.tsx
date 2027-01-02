@@ -505,10 +505,6 @@ export function NodesView({
                       <TableRow
                         key={node.name}
                         ref={index === activeIndex ? activeRowRef : undefined}
-                        className={cn(
-                          node.selected && 'bg-primary/5',
-                          index === activeIndex && 'bg-muted/60',
-                        )}
                       >
                         <TableCell>
                           <div className="flex min-w-0 items-center gap-2">

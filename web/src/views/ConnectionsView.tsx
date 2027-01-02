@@ -34,7 +34,6 @@ import {
 } from '@/components/table-empty-illustrations'
 import { useConnectionRates } from '@/lib/connections-topology'
 import { formatBytes, formatClock } from '@/lib/format'
-import { cn } from '@/lib/utils'
 import type { ViewProps } from './types'
 
 type ConnectionsViewProps = ViewProps & {
@@ -418,7 +417,6 @@ export function ConnectionsView({
                       <TableRow
                         key={row.id}
                         ref={index === activeIndex ? activeRowRef : undefined}
-                        className={cn(index === activeIndex && 'bg-muted/60')}
                       >
                         <TableCell className="truncate text-left font-mono">
                           {row.host}:{row.port}
